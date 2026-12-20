@@ -1,0 +1,44 @@
+name: JS
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'bin/**'
+      - 'package.json'
+      - 'scripts/test-redact-parity.mjs'
+      - 'src/redact.rs'
+      - 'src/proxy.rs'
+      - 'tests/redact_parity_cases.json'
+      - '.github/workflows/js.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'bin/**'
+      - 'package.json'
+      - 'scripts/test-redact-parity.mjs'
+      - 'src/redact.rs'
+      - 'src/proxy.rs'
+      - 'tests/redact_parity_cases.json'
+      - '.github/workflows/js.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  parity:
+    name: JS redaction parity & wrapper
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check CLI wrapper syntax
+        run: node --check bin/sekans.mjs
+      - name: Run JS redaction parity tests
+        run: node scripts/test-redact-parity.mjs
