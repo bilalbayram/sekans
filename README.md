@@ -1,13 +1,23 @@
 <div align="center">
 
-# Sekans
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/media/sekans-logo-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./docs/media/sekans-logo-light.svg" />
+  <img alt="Sekans" src="./docs/media/sekans-logo-light.svg" height="44" />
+</picture>
+
+<br />
 
 **Live screen-sequence review studio, React-Grab & native iOS Simulator inspector, and bidirectional MCP workbench — shipped as a single Rust binary.**
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-111113.svg)](./LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Swift 6](https://img.shields.io/badge/SekansKit-Swift%206-F05138.svg)](./Package.swift)
-[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB.svg)](#connect-your-agent-30-second-onboarding)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB.svg)](#3-connect-your-agent-30-second-onboarding)
+
+<br />
+
+<img src="./docs/media/sekans-workflow.png" alt="Sekans 6-step workflow: Gallery, Sequence, Pin feedback, Source context, Agent handoff, and Live review" width="100%" />
 
 </div>
 
@@ -97,7 +107,7 @@ Once your agent makes its first MCP call, Studio's footer updates automatically 
 
 ---
 
-## Gallery & Studio Overview
+## Inside Sekans Studio
 
 ![Sekans Gallery overview inspecting Northwall screens](./docs/media/sekans-gallery.png)
 
@@ -195,11 +205,18 @@ checklist = [
 
 ## Architecture & Security Model
 
-```text
-Browser Studio (127.0.0.1:7777)  ◄── SSE /api/events ──►  Sekans Rust Server
-  ├── Web Target Proxy (127.0.0.1:7778+)  ◄── HTTP + WS/HMR + SSE ──►  Local Dev Server
-  ├── iOS Target                          ◄── AXe MJPEG/AX + simctl + SekansKit WS
-  └── MCP Endpoint (/mcp)                 ◄── Streamable HTTP ──────►  Any MCP Coding Agent
+```mermaid
+flowchart LR
+  Studio["Browser Studio<br/>127.0.0.1:7777"]
+  Server["Sekans Server<br/>Single Rust Binary"]
+  Web["Web Target Proxy<br/>:7778+ · HTTP · WS/HMR · SSE"]
+  iOS["iOS Simulator<br/>AXe MJPEG · AX Tree · SekansKit"]
+  Agent["Any MCP Coding Agent<br/>Streamable HTTP · /mcp"]
+
+  Studio <-->|"SSE /api/events"| Server
+  Server <-->|"Proxy"| Web
+  Server <-->|"Stream + WS"| iOS
+  Server <-->|"MCP"| Agent
 ```
 
 - **Strict Loopback & Origin/Host Enforcement:** Studio and target proxies bind to `127.0.0.1`. Host header validation blocks DNS rebinding; browser `Origin` validation and CORS restrict `/api/*`, `/mcp`, and WebSocket upgrades strictly to Studio's own origin (proxied apps communicate only via origin-verified `postMessage`).
@@ -209,14 +226,14 @@ Browser Studio (127.0.0.1:7777)  ◄── SSE /api/events ──►  Sekans Rus
 
 | Shortcut | Action |
 | :--- | :--- |
-| `⌘K` / `Ctrl+K` | Quick screen search & jump |
-| `[` / `]` or `Alt+←` / `Alt+→` | Previous / Next screen |
-| `P` / `Option+Click` / `Right-Click` | Grab component & drop inline pin (Web iframe & iOS stream) |
-| `G` | Toggle Sequence ↔ Gallery view |
-| `F` | Toggle Focus Mode (hide/show sidebars) |
-| `B` / `I` | Toggle Left sidebar / Right inspector |
-| `R` | Reload live preview / Relaunch iOS app |
-| `⌘+Enter` | Save pin & copy prompt from inline pin popover |
+| <kbd>⌘</kbd> <kbd>K</kbd> / <kbd>Ctrl</kbd> <kbd>K</kbd> | Quick screen search & jump |
+| <kbd>[</kbd> / <kbd>]</kbd> or <kbd>Alt</kbd> <kbd>←</kbd> / <kbd>Alt</kbd> <kbd>→</kbd> | Previous / Next screen |
+| <kbd>P</kbd> / <kbd>⌥</kbd> + Click / Right-Click | Grab component & drop inline pin (Web iframe & iOS stream) |
+| <kbd>G</kbd> | Toggle Sequence ↔ Gallery view |
+| <kbd>F</kbd> | Toggle Focus Mode (hide/show sidebars) |
+| <kbd>B</kbd> / <kbd>I</kbd> | Toggle Left sidebar / Right inspector |
+| <kbd>R</kbd> | Reload live preview / Relaunch iOS app |
+| <kbd>⌘</kbd> <kbd>↵</kbd> | Save pin & copy prompt from inline pin popover |
 
 ## License
 
