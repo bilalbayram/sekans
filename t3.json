@@ -1,0 +1,39 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Studio",
+      "command": "cargo run -- --config examples/sekans.example.toml",
+      "icon": "play",
+      "previewUrl": "http://127.0.0.1:7777",
+      "autoOpenPreview": true,
+      "stopOnSettle": true
+    },
+    {
+      "name": "Test",
+      "command": "cargo test && node --check bin/sekans.mjs && node scripts/test-redact-parity.mjs",
+      "icon": "test"
+    },
+    {
+      "name": "Test Swift",
+      "command": "swift test",
+      "icon": "test"
+    },
+    {
+      "name": "Lint",
+      "command": "cargo clippy --all-targets -- -D warnings",
+      "icon": "lint"
+    },
+    {
+      "name": "Build Release",
+      "command": "cargo build --release",
+      "icon": "build"
+    },
+    {
+      "name": "Clean",
+      "command": "cargo clean && rm -rf .build",
+      "icon": "build",
+      "runOnSettle": true
+    }
+  ]
+}

@@ -1,0 +1,774 @@
+{
+  "cases": [
+    {
+      "input": "https://example.test/cb?token=abcd&code=exposed#fragment",
+      "expected": "https://example.test/cb"
+    },
+    {
+      "input": "/login?code=exposed",
+      "expected": "/login"
+    },
+    {
+      "input": "GET ./checkout?code=PRIVATE",
+      "expected": "GET ./checkout"
+    },
+    {
+      "input": "GET checkout?code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "Is this ready? yes && foo?.bar",
+      "expected": "Is this ready? yes && foo?.bar"
+    },
+    {
+      "input": "Failed to fetch 'https://bob:O'PRIVATE@host/path'",
+      "expected": "Failed to fetch 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "Failed to fetch 'https://host/a?name=O'Neil&code=PRIVATE'",
+      "expected": "Failed to fetch 'https://host/a'"
+    },
+    {
+      "input": "https://alice:p@host/a,next=https://bob:PRIVATE@host/b",
+      "expected": "https://[REDACTED]@host/a,next=https://[REDACTED]@host/b"
+    },
+    {
+      "input": "https://alice:p@host/a;next=//bob:PRIVATE@host/b",
+      "expected": "https://[REDACTED]@host/a;next=//[REDACTED]@host/b"
+    },
+    {
+      "input": "https://alice:p@host/a|//bob:PRIVATE@host/b",
+      "expected": "https://[REDACTED]@host/a|//[REDACTED]@host/b"
+    },
+    {
+      "input": "https://alice:p@host/a(https://bob:PRIVATE@host/b)",
+      "expected": "https://[REDACTED]@host/a(https://[REDACTED]@host/b)"
+    },
+    {
+      "input": "https://alice:p@host|https://bob:PRIVATE@host/b",
+      "expected": "https://[REDACTED]@host|https://[REDACTED]@host/b"
+    },
+    {
+      "input": "https://alice:p@host→https://bob:PRIVATE@host/b",
+      "expected": "https://[REDACTED]@host→https://[REDACTED]@host/b"
+    },
+    {
+      "input": "\"https://alice:p@host/a,https://bob:PRIVATE@host/b\"",
+      "expected": "\"https://[REDACTED]@host/a,https://[REDACTED]@host/b\""
+    },
+    {
+      "input": "https://host/a?dest=https://a.example,https://b.example/path&code=PRIVATE",
+      "expected": "https://host/a"
+    },
+    {
+      "input": "/café?code=PRIVATE#PRIVATE",
+      "expected": "/café"
+    },
+    {
+      "input": "https://host/ürün?code=PRIVATE",
+      "expected": "https://host/ürün"
+    },
+    {
+      "input": "https://host/a?filter=x|y&code=PRIVATE",
+      "expected": "https://host/a"
+    },
+    {
+      "input": "🔗https://alice:private@service.test/login?code=private-value",
+      "expected": "🔗https://[REDACTED]@service.test/login"
+    },
+    {
+      "input": "<button>https://alice:private@service.test/login?code=private-value</button>",
+      "expected": "<button>https://[REDACTED]@service.test/login</button>"
+    },
+    {
+      "input": "https://alice:one,two=three@service.test/login",
+      "expected": "https://[REDACTED]@service.test/login"
+    },
+    {
+      "input": "https://alice:one,(two)@service.test/login",
+      "expected": "https://[REDACTED]@service.test/login"
+    },
+    {
+      "input": "https://alice:1234,password=three@service.test/login",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "url=https://service.test:8080,password=name@private.value",
+      "expected": "url=https://[REDACTED]"
+    },
+    {
+      "input": "url='https://a.test:80,password=name@PRIVATE.value'",
+      "expected": "url='https://[REDACTED]'"
+    },
+    {
+      "input": "url=https://service.test,password=name@private-value",
+      "expected": "url=https://service.test,password=[REDACTED]"
+    },
+    {
+      "input": "{'url':'https://service.test','password':'name@private-value'}",
+      "expected": "{'url':'https://service.test','password':'[REDACTED]'}"
+    },
+    {
+      "input": "{\"url\":\"https://service.test\",\"password\":\"name@private-value\"}",
+      "expected": "{\"url\":\"https://service.test\",\"password\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: {\"headers\":\"Cookie: sid=\\\"PRIVATE\\\"; theme=dark\"}",
+      "expected": "Error: {\"headers\":\"Cookie: [REDACTED]\"}"
+    },
+    {
+      "input": "Cookie: sid=\"PRIVATE\"; theme=dark",
+      "expected": "Cookie: [REDACTED]"
+    },
+    {
+      "input": "Set-Cookie: sid=\"PRIVATE\"; Path=/",
+      "expected": "Set-Cookie: [REDACTED]"
+    },
+    {
+      "input": "Authorization: ApiKey PRIVATE",
+      "expected": "Authorization: [REDACTED]"
+    },
+    {
+      "input": "Error: {\"credentials\":\"PRIVATE\",\"passwordConfirmation\":\"PRIVATE\"}",
+      "expected": "Error: {\"credentials\":\"[REDACTED]\",\"passwordConfirmation\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: password=O'PRIVATE",
+      "expected": "Error: password=[REDACTED]"
+    },
+    {
+      "input": "Error: privateKey=\"abc\nPRIVATE\nxyz\"",
+      "expected": "Error: privateKey=\"[REDACTED]\""
+    },
+    {
+      "input": "Request failed {\"data\":\"{\\\"password\\\":\\\"first\\\\\\\"PRIVATE\\\"}\"}",
+      "expected": "Request failed {\"data\":\"{\\\"password\\\":\\\"[REDACTED]\\\"}\"}"
+    },
+    {
+      "input": "Error: apiKey=PRIVATE",
+      "expected": "Error: apiKey=[REDACTED]"
+    },
+    {
+      "input": "url:/login?code=private-value",
+      "expected": "url:/login"
+    },
+    {
+      "input": "route:/checkout#private-value",
+      "expected": "route:/checkout"
+    },
+    {
+      "input": "Error: 'https://bob:O',PRIVATE@host/path'",
+      "expected": "Error: 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "Error: 'https://bob:PRIVATE';X@host/path'",
+      "expected": "Error: 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "GET checkout?preview&code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "GET ?code=PRIVATE",
+      "expected": "GET "
+    },
+    {
+      "input": "Error: callback#code=PRIVATE",
+      "expected": "Error: callback"
+    },
+    {
+      "input": "Error: {\"credentials\":[\"PRIVATE\",\"PRIVATE\"]}",
+      "expected": "Error: {\"credentials\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: privateKey=\"abc\nPRIVATE\nxyz",
+      "expected": "Error: privateKey=\"[REDACTED]\""
+    },
+    {
+      "input": "Error: password=`PRIVATE`",
+      "expected": "Error: password=`[REDACTED]`"
+    },
+    {
+      "input": "Error: 'https://bob:O'=PRIVATE@host/path'",
+      "expected": "Error: 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "Error: 'https://bob:PRIVATE':X@host/path'",
+      "expected": "Error: 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "Error: 'https://bob:O')PRIVATE@host/path'",
+      "expected": "Error: 'https://[REDACTED]@host/path'"
+    },
+    {
+      "input": "Error: #code=PRIVATE",
+      "expected": "Error: "
+    },
+    {
+      "input": "GET _callback?code=PRIVATE",
+      "expected": "GET _callback"
+    },
+    {
+      "input": "Error: 'https://host/a?name=O',Neil&code=PRIVATE'",
+      "expected": "Error: 'https://host/a'"
+    },
+    {
+      "input": "Error: {\"data\":\"{\\\"credentials\\\":[\\\"PRIVATE\\\",\\\"PRIVATE\\\"]}\"}",
+      "expected": "Error: {\"data\":\"{\\\"credentials\\\":\\\"[REDACTED]\\\"}\"}"
+    },
+    {
+      "input": "Error: privateKey=\"abc\\\nPRIVATE\nxyz\"",
+      "expected": "Error: privateKey=\"[REDACTED]\""
+    },
+    {
+      "input": "Error: {\"veryLongApplicationSpecificConfigurationPrefixToken\":\"PRIVATE\"}",
+      "expected": "Error: {\"veryLongApplicationSpecificConfigurationPrefixToken\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxToken=PRIVATE",
+      "expected": "Error: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxToken=[REDACTED]"
+    },
+    {
+      "input": "Error: {\"password\":123456}",
+      "expected": "Error: {\"password\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: (https://bob:O)PRIVATE@host/path)",
+      "expected": "Error: (https://[REDACTED]@host/path)"
+    },
+    {
+      "input": "Error: {\"password\":\n  \"PRIVATE\"}",
+      "expected": "Error: {\"password\":\n  \"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: {\"auth.password\":\"PRIVATE\"}",
+      "expected": "Error: {\"auth.password\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: {\"user[password]\":\"PRIVATE\"}",
+      "expected": "Error: {\"user[password]\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: {\"password confirmation\":\"PRIVATE\"}",
+      "expected": "Error: {\"password confirmation\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: {\"data\":\"{\\\"credentials\\\":[\\\"x\\\\\\\\\\\",\\\"]\\\",\\\"PRIVATE\\\"]}\"}",
+      "expected": "Error: {\"data\":\"{\\\"credentials\\\":\\\"[REDACTED]\\\"}\"}"
+    },
+    {
+      "input": "Error: 'https://host/a?name=O'=Neil&code=PRIVATE'",
+      "expected": "Error: 'https://host/a'"
+    },
+    {
+      "input": "GET -callback?code=PRIVATE",
+      "expected": "GET -callback"
+    },
+    {
+      "input": "GET ~user?code=PRIVATE",
+      "expected": "GET ~user"
+    },
+    {
+      "input": "GET checkout?preview#code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "Error: aaaaaaaaaaaaaaaaaaaaaaaaa://bob:PRIVATE@host/path",
+      "expected": "Error: aaaaaaaaaaaaaaaaaaaaaaaaa://[REDACTED]@host/path"
+    },
+    {
+      "input": "Error: (https://host/a?filter=x)y&code=PRIVATE)",
+      "expected": "Error: (https://host/a)"
+    },
+    {
+      "input": "Error: 'https://host/a?name=O')Neil&code=PRIVATE'",
+      "expected": "Error: 'https://host/a'"
+    },
+    {
+      "input": "Error: {\"data\":\"{\\n  \\\"password\\\":\\n  \\\"PRIVATE\\\"\\n}\"}",
+      "expected": "Error: {\"data\":\"{\\n  \\\"password\\\":\\n  \\\"[REDACTED]\\\"\\n}\"}"
+    },
+    {
+      "input": "Error: {\"url\":\"https:\\/\\/bob:PRIVATE@host\\/path\"}",
+      "expected": "Error: {\"url\":\"https://[REDACTED]@host/path\"}"
+    },
+    {
+      "input": "Error: {\"url\":\"https:\\u002f\\u002fbob:PRIVATE\\u0040host\\u002fpath\\u003fcode=PRIVATE\"}",
+      "expected": "Error: {\"url\":\"https://[REDACTED]@host/path\"}"
+    },
+    {
+      "input": "Error: {\"url\":\"https:\\/\\/bob:PRIVATE@host\\/path?code=PRIVATE",
+      "expected": "Error: {\"url\":\"https://[REDACTED]@host/path"
+    },
+    {
+      "input": "Error: {\"data\":\"{\\\"password\\\"\\n: \\\"PRIVATE\\\"}\"}",
+      "expected": "Error: {\"data\":\"{\\\"password\\\"\\n: \\\"[REDACTED]\\\"}\"}"
+    },
+    {
+      "input": "Error: {\"api key\":\"PRIVATE\",\"private key\":\"PRIVATE\",\"api.key\":\"PRIVATE\",\"access token\":\"PRIVATE\"}",
+      "expected": "Error: {\"api key\":\"[REDACTED]\",\"private key\":\"[REDACTED]\",\"api.key\":\"[REDACTED]\",\"access token\":\"[REDACTED]\"}"
+    },
+    {
+      "input": "Error: (https://host/a?filter=x))&code=PRIVATE)",
+      "expected": "Error: (https://host/a)"
+    },
+    {
+      "input": "Error: ((https://host/a?code=PRIVATE))",
+      "expected": "Error: ((https://host/a))"
+    },
+    {
+      "input": "GET checkout?preview,yes&code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "Error: 'https://host/a?name=O'),Neil&code=PRIVATE'",
+      "expected": "Error: 'https://host/a'"
+    },
+    {
+      "input": "GET /search?ids=[1]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET /search?q={\"a\":1}&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "Error: {\"msg\":\"Error: password=\\\"PRIVATE\\\"\"}",
+      "expected": "Error: {\"msg\":\"Error: password=\\\"[REDACTED]\\\"\"}"
+    },
+    {
+      "input": "password=[\"PRIVATE\"]",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "password={\"value\":\"PRIVATE\"}",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "Error: {\"credentials\":{\"user\":\"PRIVATE\"}",
+      "expected": "Error: {\"credentials\":\"[REDACTED]\""
+    },
+    {
+      "input": "{\"https://bob:PRIVATE@host/path?code=PRIVATE\":\"failed\"}",
+      "expected": "{\"https://[REDACTED]@host/path\":\"failed\"}"
+    },
+    {
+      "input": "{\"https://a:PRIVATE1@host/p\":\"x\",\"https://b:PRIVATE2@host/p\":\"y\"}",
+      "expected": "{\"https://[REDACTED]@host/p\":\"x\",\"https://[REDACTED]@host/p [2]\":\"y\"}"
+    },
+    {
+      "input": "Error: {\"pass\\u0077ord\":\"PRIVATE\",\"trail\":\"aaaa",
+      "expected": "Error: {\"pass\\u0077ord\":\"[REDACTED]\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "Error: {\"url\":\"https:\\u002f\\u002fbob:PRIVATE\\u0040host\\u002fpath\",\"trail\":\"aaaa",
+      "expected": "Error: {\"url\":\"https://[REDACTED]@host/path\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "api.key=PRIVATE",
+      "expected": "api.key=[REDACTED]"
+    },
+    {
+      "input": "API Key: PRIVATE",
+      "expected": "API Key: [REDACTED]"
+    },
+    {
+      "input": "GET /search?q={\"a\":[1]}&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET /search?ids=[\"a\"]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET checkout?O'Neil&code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "password=[{\"value\":\"PRIVATE\"}]",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "password=\"abc[1]PRIVATE\"",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "Error: {\"credentials\":[{\"value\":\"PRIVATE\"}],\"trail\":\"aaaa",
+      "expected": "Error: {\"credentials\":\"[REDACTED]\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "Error: {\"url\":\"https://bob:PRIVATE\\u0040host/pathaaaaaaaa",
+      "expected": "Error: {\"url\":\"https://[REDACTED]@host/pathaaaaaaaa"
+    },
+    {
+      "input": "GET checkout?O'Neil&ids=[1]&code=PRIVATE",
+      "expected": "GET checkout"
+    },
+    {
+      "input": "GET /search?q=[\"]\"]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "API  Key: PRIVATE",
+      "expected": "API  Key: [REDACTED]"
+    },
+    {
+      "input": "API\tKey: PRIVATE",
+      "expected": "API\tKey: [REDACTED]"
+    },
+    {
+      "input": "password=\nPRIVATE",
+      "expected": "password=\n[REDACTED]"
+    },
+    {
+      "input": ".password=PRIVATE",
+      "expected": ".password=[REDACTED]"
+    },
+    {
+      "input": "{\"https://h/p?code=PRIVATE\":\"first\",\"https://h/p\":\"second\"}",
+      "expected": "{\"https://h/p\":\"first\",\"https://h/p [2]\":\"second\"}"
+    },
+    {
+      "input": "{\"msg\":\"password=\\\"PRIVATE\\\"\",\"trail\":\"aaaa",
+      "expected": "{\"msg\":\"password=\\\"[REDACTED]\\\"\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "password=abc[1]PRIVATE",
+      "expected": "password=[REDACTED]"
+    },
+    {
+      "input": "user[password]=PRIVATE",
+      "expected": "user[password]=[REDACTED]"
+    },
+    {
+      "input": "password=\u00a0PRIVATE",
+      "expected": "password=\u00a0[REDACTED]"
+    },
+    {
+      "input": "GET /search?name=O',Neil&ids=[1]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET /search?q=[\"x y\"]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET 'https://host/search?ids=[\"a\"]&code=PRIVATE'",
+      "expected": "GET 'https://host/search'"
+    },
+    {
+      "input": "password=[\"\\é\"]",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "GET /search?q=[\"\\é\"]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "{\"msg\":\"password=\\t\\\"PRIVATE\\\"\",\"trail\":\"aaaa",
+      "expected": "{\"msg\":\"password=\\t\\\"[REDACTED]\\\"\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "{\"msg\":\"password=\\n\\\"PRIVATE\\\"\",\"trail\":\"aaaa",
+      "expected": "{\"msg\":\"password=\\n\\\"[REDACTED]\\\"\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "password[]=PRIVATE",
+      "expected": "password[]=[REDACTED]"
+    },
+    {
+      "input": "user[\"password\"]=PRIVATE",
+      "expected": "user[\"password\"]=[REDACTED]"
+    },
+    {
+      "input": "password=[1]PRIVATE",
+      "expected": "password=\"[REDACTED]\""
+    },
+    {
+      "input": "API Key\u00a0: PRIVATE",
+      "expected": "API Key\u00a0: [REDACTED]"
+    },
+    {
+      "input": "GET /search?ids=[1, 2]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET /search?q=\"x\"&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "GET /search?ids=[\"<\"]&code=PRIVATE",
+      "expected": "GET /search"
+    },
+    {
+      "input": "https://bob:\u00a0PRIVATE@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "{\"password\":\"x\",\"msg\":\"user[\\\"password\\\"]=PRIVATE\",\"trail\":\"aaaa",
+      "expected": "{\"password\":\"[REDACTED]\",\"msg\":\"user[\\\"password\\\"]=[REDACTED]\",\"trail\":\"aaaa"
+    },
+    {
+      "input": "user [\"password\"] = PRIVATE",
+      "expected": "user [\"password\"] = [REDACTED]"
+    },
+    {
+      "input": "user [\"password\"][0] = PRIVATE",
+      "expected": "user [\"password\"][0] = [REDACTED]"
+    },
+    {
+      "input": "GET \"/search?ids=[1, 2]&code=PRIVATE\"",
+      "expected": "GET \"/search\""
+    },
+    {
+      "input": "https://bob:[1]PRIVATE@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "https://bob:O'PRIVATE[1]@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "password=[REDACTED]PRIVATE",
+      "expected": "password=[REDACTED]"
+    },
+    {
+      "input": "password=[REDACTED]-PRIVATE",
+      "expected": "password=[REDACTED]"
+    },
+    {
+      "input": "user [\t\"password\"\t] = PRIVATE",
+      "expected": "user [\t\"password\"\t] = [REDACTED]"
+    },
+    {
+      "input": "user [\u00a0\"password\"\u00a0] = PRIVATE",
+      "expected": "user [\u00a0\"password\"\u00a0] = [REDACTED]"
+    },
+    {
+      "input": "GET \"/search?ids=(1, 2)&code=PRIVATE\"",
+      "expected": "GET \"/search\""
+    },
+    {
+      "input": "https://bob:abc'\u00a0PRIVATE@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "https://bob:do{PRIVATE}@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "https://bob:{\"a\":1}PRIVATE@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "{\"password\":\"x\",\"msg\":\"user[\\\"password\\\"]=PRIVATE\\ud83d",
+      "expected": "{\"password\":\"[REDACTED]\",\"msg\":\"user[\\\"password\\\"]=[REDACTED]"
+    },
+    {
+      "input": "GET /path?ids=(\"1\", \"2\")&code=PRIVATE",
+      "expected": "GET /path"
+    },
+    {
+      "input": "https://bob:PRIVATE'}a@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "https://bob:PRIVATE'>a@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "user[\"p\\u0061ssword\"]=PRIVATE",
+      "expected": "user[\"p\\u0061ssword\"]=[REDACTED]"
+    },
+    {
+      "input": "password\u0085=PRIVATE",
+      "expected": "password\u0085=[REDACTED]"
+    },
+    {
+      "input": "password\ufeff=PRIVATE",
+      "expected": "password\ufeff=[REDACTED]"
+    },
+    {
+      "input": "password\u000b=PRIVATE",
+      "expected": "password\u000b=[REDACTED]"
+    },
+    {
+      "input": "user [\u000c\"password\"\u000c] = PRIVATE",
+      "expected": "user [\u000c\"password\"\u000c] = [REDACTED]"
+    },
+    {
+      "input": "Authorization=Bearer PRIVATE",
+      "expected": "Authorization=[REDACTED]"
+    },
+    {
+      "input": "authorization=Basic PRIVATE",
+      "expected": "authorization=[REDACTED]"
+    },
+    {
+      "input": "Bearer\u0085PRIVATE",
+      "expected": "Bearer [REDACTED]"
+    },
+    {
+      "input": "Bearer\ufeffPRIVATE",
+      "expected": "Bearer [REDACTED]"
+    },
+    {
+      "input": "GET /path?id=1\u000bPRIVATE",
+      "expected": "GET /path\u000bPRIVATE"
+    },
+    {
+      "input": "user[\"p\\u{61}ssword\"]=PRIVATE",
+      "expected": "user[\"p\\u{61}ssword\"]=[REDACTED]"
+    },
+    {
+      "input": "user[\"p\\x61ssword\"]=PRIVATE",
+      "expected": "user[\"p\\x61ssword\"]=[REDACTED]"
+    },
+    {
+      "input": "GET \"/path?ids=(\"1\", \"2\")&code=PRIVATE\"",
+      "expected": "GET \"/path\""
+    },
+    {
+      "input": "\"Authorization\": Bearer PRIVATE",
+      "expected": "\"Authorization\": [REDACTED]"
+    },
+    {
+      "input": "headers[\"Authorization\"] = Bearer PRIVATE",
+      "expected": "headers[\"Authorization\"] = [REDACTED]"
+    },
+    {
+      "input": "authHeader=Bearer PRIVATE",
+      "expected": "authHeader=[REDACTED]"
+    },
+    {
+      "input": "headers[\"Cookie\"]=sid=ok; session=PRIVATE",
+      "expected": "headers[\"Cookie\"]=[REDACTED]"
+    },
+    {
+      "input": "GET \"/path?ids=(\"1\", \" 2\")&code=PRIVATE\"",
+      "expected": "GET \"/path\""
+    },
+    {
+      "input": "GET \"/path?filter={\"name\":\" John\"}&code=PRIVATE\"",
+      "expected": "GET \"/path\""
+    },
+    {
+      "input": "https:///bob:PRIVATE@host/path",
+      "expected": "https:///[REDACTED]@host/path"
+    },
+    {
+      "input": "https:////bob:PRIVATE@host/path",
+      "expected": "https:////[REDACTED]@host/path"
+    },
+    {
+      "input": "https://bob:PRIVATE foo@host/path",
+      "expected": "https://[REDACTED]@host/path"
+    },
+    {
+      "input": "Error: https://service.test:8080 email=user@example.com",
+      "expected": "Error: https://service.test:8080 email=user@example.com"
+    },
+    {
+      "input": "user[\"p\\u{0000061}ssword\"]=PRIVATE",
+      "expected": "user[\"p\\u{0000061}ssword\"]=[REDACTED]"
+    },
+    {
+      "input": "日志Bearer PRIVATE",
+      "expected": "日志Bearer [REDACTED]"
+    },
+    {
+      "input": "警告Authorization=Bearer PRIVATE",
+      "expected": "警告Authorization=[REDACTED]"
+    },
+    {
+      "input": "éghp_1234567890123456",
+      "expected": "é[REDACTED_KEY]"
+    },
+    {
+      "input": "Cookie: prefs={}; sid=PRIVATE",
+      "expected": "Cookie: [REDACTED]"
+    },
+    {
+      "input": "headers[\"Cookie\"]=prefs={}; sid=PRIVATE",
+      "expected": "headers[\"Cookie\"]=[REDACTED]"
+    },
+    {
+      "input": "authHeader=Digest realm=\"{}\", response=\"PRIVATE\"",
+      "expected": "authHeader=[REDACTED]"
+    },
+    {
+      "input": "{Authorization: Bearer PRIVATE}",
+      "expected": "{Authorization: [REDACTED]}"
+    },
+    {
+      "input": "GET \"/path?q=foo bar&code=PRIVATE\"",
+      "expected": "GET \"/path\""
+    },
+    {
+      "input": "GET \"/path?ids=(\"1\",\u00a0\" 2\")&code=PRIVATE\"",
+      "expected": "GET \"/path\""
+    },
+    {
+      "input": "https://bob:abc, PRIVATE@host/p",
+      "expected": "https://[REDACTED]@host/p"
+    },
+    {
+      "input": "Baſic PRIVATE",
+      "expected": "Baſic PRIVATE"
+    },
+    {
+      "input": "ToKen PRIVATE",
+      "expected": "ToKen PRIVATE"
+    },
+    {
+      "input": "Bearer KPRIVATE",
+      "expected": "Bearer KPRIVATE"
+    }
+  ],
+  "truncated_cases": [
+    {
+      "input": "https://bob:PRIVATExxxx",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:O'PRIVATEaaaa",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "{\"url\":\"https:\\/\\/bob:PRIVATE",
+      "expected": "{\"url\":\"https://[REDACTED]"
+    },
+    {
+      "input": "{\"url\":\"https:\\u002f\\u002fbob:PRIVATE",
+      "expected": "{\"url\":\"https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:\u00a0PRIVATE",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:do{PRIVATE",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:PRIVATE}abc",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:PRIVATE<abc",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "https://bob:PRIVATE fooaaaa",
+      "expected": "https://[REDACTED]"
+    },
+    {
+      "input": "İİİİİİİİİİİİİ https:\\u002f\\u002fbob:PRIVATE",
+      "expected": "İİİİİİİİİİİİİ https:\\u002f\\u002f[REDACTED]"
+    },
+    {
+      "input": "{\"password\":\"x\",\"msg\":\"user[\\\"password\\\"]=PRIVATE\\ud83d",
+      "expected": "{\"password\":\"[REDACTED]\",\"msg\":\"user[\\\"password\\\"]=[REDACTED]"
+    }
+  ]
+}

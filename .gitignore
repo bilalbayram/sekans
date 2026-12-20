@@ -1,0 +1,6 @@
+/target
+.sekans/
+.build/
+.swiftpm/
+*.swp
+.DS_Store

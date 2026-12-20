@@ -1,0 +1,40 @@
+{
+  "name": "sekans",
+  "version": "0.4.0",
+  "description": "Screen sequence reviewer, live React-Grab & native iOS Simulator studio, and bidirectional MCP workbench",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Bilal Bayram",
+  "homepage": "https://github.com/bilalbayram/sekans#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bilalbayram/sekans.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bilalbayram/sekans/issues"
+  },
+  "keywords": [
+    "sekans",
+    "mcp",
+    "react-grab",
+    "ios-simulator",
+    "swiftui",
+    "ui-review",
+    "devtools"
+  ],
+  "bin": {
+    "sekans": "./bin/sekans.mjs"
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "Cargo.toml",
+    "Cargo.lock",
+    "bin/",
+    "examples/",
+    "src/"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

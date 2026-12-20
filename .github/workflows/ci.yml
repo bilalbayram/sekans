@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (test & clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run cargo test
+        run: cargo test
+      - name: Run JS redaction parity & CLI wrapper checks
+        run: |
+          node --check bin/sekans.mjs
+          node scripts/test-redact-parity.mjs
+
+  msrv:
+    name: Rust MSRV (1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check MSRV build
+        run: cargo check --all-targets
+
+  swift:
+    name: SekansKit (Swift 6)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run SwiftPM tests
+        run: swift test

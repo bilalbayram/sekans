@@ -1,0 +1,106 @@
+# Example Sekans Studio configuration (copy to `sekans.toml` in your project root)
+
+[project]
+name = "Acme Storefront"
+root = "."
+# state_file = ".sekans/state.json"      # Must stay within project root
+# capture_response_body = false          # Opt-in: capture bounded 4xx/5xx excerpts
+
+# Optional: outbound CLI agent dispatch (receives formatted prompt on stdin + SEKANS_MCP_URL)
+# Requires local trust approval in Studio (Agent tab) or launching Sekans with `--trust`.
+# [agent]
+# label = "Codex"
+# command = ["codex", "exec"]
+# timeout_secs = 30
+
+# Optional: Forgejo / Gitea issue export
+# [forgejo]
+# base_url = "https://git.example.com"
+# repo = "acme/storefront"
+# token_env = "FORGEJO_TOKEN"
+# labels = ["sekans", "ui"]
+
+# Web target (transparent HTTP + WebSocket/HMR + SSE reverse proxy)
+[targets.web]
+label = "Web App (Vite / Next.js)"
+url = "http://127.0.0.1:5173"
+# proxy_port = 7778
+
+# Optional: Native iOS Simulator target (Zero-SDK via AXe + optional SekansKit)
+[targets.ios]
+kind = "ios"
+label = "iOS App (Simulator)"
+bundle_id = "com.acme.storefront"
+scheme = "acmeshop"
+xcode_project = "ios/AcmeStorefront.xcodeproj"
+# udid = "booted"
+
+# =========================================================
+# Web Screens
+# =========================================================
+
+[[screens]]
+id = "home"
+group = "Storefront"
+title = "Home"
+target = "web"
+path = "/"
+files = ["src/routes/index.tsx", "src/components/Hero.tsx"]
+checklist = [
+  "Page loads with zero console or network errors",
+  "No horizontal overflow on desktop and mobile (390px)",
+  "Primary CTA navigates to the catalog",
+]
+
+[[screens]]
+id = "product-detail"
+group = "Storefront"
+title = "Product Detail"
+target = "web"
+path = "/products/starter-kit"
+files = ["src/routes/products/$slug.tsx", "src/components/AddToCart.tsx"]
+checklist = [
+  "Gallery images, price formatting, and variant selector render cleanly",
+  "Adding to cart updates badge count and shows feedback",
+]
+
+[[screens]]
+id = "checkout"
+group = "Checkout"
+title = "Checkout"
+target = "web"
+path = "/checkout"
+files = ["src/routes/checkout.tsx", "src/components/PaymentForm.tsx"]
+checklist = [
+  "Inline validation messages display on empty submission",
+  "Order summary totals match cart items",
+]
+
+# =========================================================
+# Native iOS Screens
+# =========================================================
+
+[[screens]]
+id = "ios-home"
+group = "iOS"
+title = "Home (iOS)"
+target = "ios"
+path = "/home"
+files = ["ios/Sources/Features/Home/HomeView.swift"]
+checklist = [
+  "No text truncation at Dynamic Type XL / XXXL",
+  "Light and Dark Mode contrast meets accessibility targets",
+  "Safe Area and Dynamic Island insets are preserved",
+]
+
+[[screens]]
+id = "ios-checkout"
+group = "iOS"
+title = "Checkout (iOS)"
+target = "ios"
+path = "acmeshop://checkout"
+files = ["ios/Sources/Features/Checkout/CheckoutView.swift"]
+checklist = [
+  "VoiceOver labels and >=44pt tap targets are valid",
+  "Keyboard avoidance keeps primary action reachable",
+]
