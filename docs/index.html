@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sekans — Live UI review for web &amp; iOS, wired to your coding agent</title>
+  <meta name="description" content="Live screen-sequence review studio, React-Grab &amp; native iOS Simulator inspector, and bidirectional Streamable HTTP MCP workbench — shipped as a single Rust binary." />
+  <link rel="canonical" href="https://sekans.si/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://sekans.si/" />
+  <meta property="og:title" content="Sekans — Live UI review for web &amp; iOS" />
+  <meta property="og:description" content="Step through screens, right-click to pin feedback with component and file:line context, and let any MCP coding agent resolve pins live." />
+  <meta property="og:image" content="https://sekans.si/media/sekans-workflow.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Sekans — Live UI review for web &amp; iOS" />
+  <meta name="twitter:description" content="Live screen-sequence review studio &amp; bidirectional MCP workbench for web and iOS." />
+  <meta name="twitter:image" content="https://sekans.si/media/sekans-workflow.png" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='9' fill='%2309090b'/%3E%3Crect x='18' y='8.8' width='13' height='13' rx='1.6' transform='rotate(45 18 8.8)' fill='%23fafafa'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #09090b;
+      --surface: #111114;
+      --surface-2: #18181c;
+      --border: rgba(255, 255, 255, 0.09);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #fafafa;
+      --muted: #a1a1aa;
+      --dim: #71717a;
+      --accent: #3b82f6;
+      --green: #22c55e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+
+    html {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+    }
+
+    a { color: inherit; text-decoration: none; }
+
+    .wrap {
+      width: 100%;
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      background: rgba(9, 9, 11, 0.82);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      height: 60px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 17px;
+      letter-spacing: -0.03em;
+    }
+
+    .brand svg {
+      width: 24px;
+      height: 24px;
+      display: block;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    .nav-links a:hover { color: var(--text); }
+
+    .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 13px;
+      border-radius: 8px;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 13px;
+      font-weight: 600;
+      transition: opacity 120ms ease;
+    }
+
+    .nav-cta:hover { opacity: 0.88; color: var(--bg); }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 40px;
+      text-align: center;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      font-family: var(--mono);
+      color: var(--muted);
+      margin-bottom: 20px;
+    }
+
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.7);
+    }
+
+    h1 {
+      margin: 0 auto 16px;
+      max-width: 820px;
+      font-size: clamp(32px, 5vw, 52px);
+      font-weight: 800;
+      line-height: 1.08;
+      letter-spacing: -0.04em;
+      text-wrap: balance;
+    }
+
+    .sub {
+      margin: 0 auto 28px;
+      max-width: 600px;
+      font-size: 16.5px;
+      color: var(--muted);
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      margin-bottom: 40px;
+    }
+
+    .cmd-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px 9px 15px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      font-family: var(--mono);
+      font-size: 13px;
+      color: var(--text);
+      max-width: 100%;
+    }
+
+    .cmd-box code {
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .cmd-prefix { color: var(--dim); user-select: none; }
+
+    .btn-copy {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: color 120ms, border-color 120ms, background 120ms;
+      flex-shrink: 0;
+    }
+
+    .btn-copy:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13.5px;
+      font-weight: 600;
+      transition: background 120ms ease;
+    }
+
+    .btn-secondary:hover { background: var(--surface-2); }
+
+    .hero-media {
+      width: 100%;
+      display: block;
+      border-radius: 16px;
+    }
+
+    /* Sections */
+    section {
+      padding: 48px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    .sec-label {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--dim);
+      margin-bottom: 8px;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: clamp(22px, 3vw, 28px);
+      font-weight: 750;
+      letter-spacing: -0.03em;
+    }
+
+    .sec-desc {
+      margin: 0 0 24px;
+      max-width: 600px;
+      font-size: 15px;
+      color: var(--muted);
+    }
+
+    .studio-shot {
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: #0d0d10;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+
+    .studio-shot img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+
+    .features {
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      padding: 18px 20px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .card h3 {
+      margin: 0 0 6px;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+    }
+
+    /* Onboarding */
+    .endpoint-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      margin-bottom: 16px;
+    }
+
+    .endpoint-bar code {
+      font-family: var(--mono);
+      font-size: 14px;
+      color: var(--text);
+    }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    .tab {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .tab.active {
+      background: var(--text);
+      color: var(--bg);
+      border-color: var(--text);
+      font-weight: 600;
+    }
+
+    .code-panel {
+      position: relative;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 16px 18px;
+    }
+
+    .code-panel pre {
+      margin: 0;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 13px;
+      line-height: 1.55;
+      color: #e4e4e7;
+    }
+
+    .code-panel .btn-copy {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+    }
+
+    /* Quick start steps */
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .step-num {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--dim);
+      margin-bottom: 6px;
+    }
+
+    .step pre {
+      margin: 10px 0 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 12px;
+      overflow-x: auto;
+      color: #e4e4e7;
+    }
+
+    footer {
+      padding: 32px 0 48px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--dim);
+    }
+
+    footer a:hover { color: var(--text); }
+
+    .footer-links {
+      display: flex;
+      gap: 18px;
+    }
+
+    @media (max-width: 720px) {
+      .hero { padding: 44px 0 28px; }
+      .features, .steps { grid-template-columns: 1fr; }
+      .nav-links a.hide-sm { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#">
+        <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect width="36" height="36" rx="9" fill="#FAFAFA"/>
+          <rect x="18" y="8.8" width="13" height="13" rx="1.6" transform="rotate(45 18 8.8)" fill="#09090B"/>
+        </svg>
+        <span>Sekans</span>
+      </a>
+      <nav class="nav-links">
+        <a class="hide-sm" href="#studio">Studio</a>
+        <a class="hide-sm" href="#mcp">MCP</a>
+        <a class="hide-sm" href="#start">Install</a>
+        <a class="nav-cta" href="https://github.com/bilalbayram/sekans" target="_blank" rel="noopener">GitHub →</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="hero">
+      <div class="pill">
+        <span class="pill-dot"></span>
+        <span>Single Rust binary · Web &amp; iOS · Streamable HTTP MCP</span>
+      </div>
+      <h1>Review every screen live.<br />Hand pins straight to your agent.</h1>
+      <p class="sub">
+        Sekans turns multi-screen React, Next.js, Vite, and native Swift / iOS Simulator apps into a live review studio connected to any MCP coding agent.
+      </p>
+      <div class="actions">
+        <div class="cmd-box">
+          <code><span class="cmd-prefix">$ </span>sekans --open</code>
+          <button class="btn-copy" data-copy="sekans --open">Copy</button>
+        </div>
+        <a class="btn-secondary" href="https://github.com/bilalbayram/sekans" target="_blank" rel="noopener">View source on GitHub</a>
+      </div>
+      <img
+        class="hero-media"
+        src="./media/sekans-workflow.png"
+        alt="Sekans 6-step workflow: Gallery, Sequence, Pin feedback, Source context, Agent handoff, and Live review"
+      />
+    </div>
+
+    <section id="studio">
+      <div class="sec-label">Inside Studio</div>
+      <h2>Gallery triage, Sequence focus, and exact source context</h2>
+      <p class="sec-desc">
+        Scan every screen at once, press <strong>P</strong> or right-click any element to drop an inline pin with React Fiber or iOS accessibility-tree metadata, and watch your agent fix and reload it live.
+      </p>
+      <div class="studio-shot">
+        <img src="./media/sekans-gallery.png" alt="Sekans Studio Gallery view inspecting Northwall iOS screens" />
+      </div>
+      <div class="features">
+        <div class="card">
+          <h3>Zero-Config Discovery</h3>
+          <p>Auto-discovers Next.js, TanStack Router, Vite, and Xcode/SwiftPM SwiftUI screens — or run <code>sekans init</code> for a tailored <code>sekans.toml</code>.</p>
+        </div>
+        <div class="card">
+          <h3>React Grab &amp; Inline Pins</h3>
+          <p>Captures component chains, sanitized props, <code>file:line</code> source locations, stable CSS selectors, breadcrumbs, and failing HTTP requests.</p>
+        </div>
+        <div class="card">
+          <h3>Native iOS Simulator + SekansKit</h3>
+          <p>Live MJPEG Simulator stream via AXe with touch/text input, Light/Dark &amp; Dynamic Type toggles, AX hit-testing, and optional Swift 6 source mapping.</p>
+        </div>
+        <div class="card">
+          <h3>Privacy-First &amp; Loopback-Only</h3>
+          <p>Binds strictly to <code>127.0.0.1</code> with Origin/Host checks. Form values, URL credentials, query strings, and error response bodies are redacted by default.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="mcp">
+      <div class="sec-label">Agent-Agnostic · 30-Second Setup</div>
+      <h2>Connect any MCP coding agent</h2>
+      <p class="sec-desc">
+        Sekans serves standard Streamable HTTP MCP on loopback. Point Codex, Cursor, Windsurf, or any MCP client at one URL.
+      </p>
+      <div class="endpoint-bar">
+        <code>http://127.0.0.1:7777/mcp</code>
+        <button class="btn-copy" data-copy="http://127.0.0.1:7777/mcp">Copy Endpoint</button>
+      </div>
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="codex" role="tab" aria-selected="true">Codex CLI</button>
+        <button class="tab" data-tab="cursor" role="tab" aria-selected="false">Cursor</button>
+        <button class="tab" data-tab="windsurf" role="tab" aria-selected="false">Windsurf</button>
+        <button class="tab" data-tab="generic" role="tab" aria-selected="false">Generic HTTP MCP</button>
+      </div>
+      <div class="code-panel">
+        <button class="btn-copy" id="copy-recipe">Copy</button>
+        <pre id="recipe-code"></pre>
+      </div>
+    </section>
+
+    <section id="start">
+      <div class="sec-label">Quick Start</div>
+      <h2>Up and running in 60 seconds</h2>
+      <p class="sec-desc">Requires Rust 1.89+. For native iOS Simulator mode on macOS, also install AXe (<code>brew install cameroncooke/axe/axe</code>).</p>
+      <div class="steps">
+        <div class="card step">
+          <div class="step-num">01 / INSTALL</div>
+          <h3>Build single binary</h3>
+          <pre>cargo install --git \
+  https://github.com/bilalbayram/sekans</pre>
+        </div>
+        <div class="card step">
+          <div class="step-num">02 / LAUNCH</div>
+          <h3>Open your project</h3>
+          <pre>cd ~/Developer/my-app
+sekans --open</pre>
+        </div>
+        <div class="card step">
+          <div class="step-num">03 / PIN &amp; RESOLVE</div>
+          <h3>Let your agent fix it</h3>
+          <pre># Drop a pin in Studio (P)
+# Agent calls sekans_list_pins
+# &amp; sekans_resolve_pin</pre>
+        </div>
+      </div>
+    </section>
+
+    <footer>
+      <span>Sekans · MIT + NO CLAUDE License (MITNC-1.0)</span>
+      <div class="footer-links">
+        <a href="https://github.com/bilalbayram/sekans" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/bilalbayram/sekans/blob/main/LICENSE" target="_blank" rel="noopener">License</a>
+        <a href="https://github.com/bilalbayram/sekans#mcp-tools" target="_blank" rel="noopener">MCP Tools</a>
+      </div>
+    </footer>
+  </main>
+
+  <script>
+    const recipes = {
+      codex: `codex mcp add sekans --url http://127.0.0.1:7777/mcp`,
+      cursor: `// .cursor/mcp.json\n{\n  "mcpServers": {\n    "sekans": {\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`,
+      windsurf: `// ~/.codeium/windsurf/mcp_config.json\n{\n  "mcpServers": {\n    "sekans": {\n      "serverUrl": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`,
+      generic: `{\n  "mcpServers": {\n    "sekans": {\n      "type": "http",\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`
+    };
+
+    const recipeEl = document.getElementById('recipe-code');
+    const copyRecipeBtn = document.getElementById('copy-recipe');
+    let currentTab = 'codex';
+
+    function selectTab(key) {
+      currentTab = key;
+      recipeEl.textContent = recipes[key];
+      document.querySelectorAll('.tab').forEach((btn) => {
+        const on = btn.dataset.tab === key;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-selected', String(on));
+      });
+    }
+
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => selectTab(btn.dataset.tab));
+    });
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      } catch (_) {}
+    }
+
+    document.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', () => copyText(btn.dataset.copy, btn));
+    });
+
+    copyRecipeBtn.addEventListener('click', () => copyText(recipes[currentTab], copyRecipeBtn));
+    selectTab('codex');
+  </script>
+</body>
+</html>
