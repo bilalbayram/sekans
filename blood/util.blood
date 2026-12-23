@@ -1,0 +1,285 @@
+namespace sekans.util
+
+@derive(std.Eq, std.Show)
+pub struct SekansError {
+    pub message: str,
+}
+
+pub fn err(move message: str) -> SekansError {
+    SekansError { message }
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn take_chars(s: str, max_chars: u64) -> str {
+    if max_chars == 0u64 || s.is_empty() {
+        return ""
+    }
+    let idx: u64 = 0u64
+    let count: u64 = 0u64
+    loop (pos: u64 = idx, n: u64 = count) {
+        if pos >= s.len() || n >= max_chars {
+            break s[0..pos].clone()
+        }
+        let dec = std.text.decode_char(s, pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        continue(pos + step, n + 1u64)
+    }
+}
+
+pub fn char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for _c in s.chars() {
+        count += 1u64
+    }
+    count
+}
+
+pub fn html_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 {
+            out.push_str("&quot;")
+        } else if b == 39u8 {
+            out.push_str("&#39;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+pub fn slugify(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dash = true
+    for ch in raw.chars() {
+        let mapped: u32 = if ch == 231u32 || ch == 199u32 {
+            99u32 // ç/Ç -> c
+        } else if ch == 287u32 || ch == 286u32 {
+            103u32 // ğ/Ğ -> g
+        } else if ch == 305u32 || ch == 304u32 {
+            105u32 // ı/İ -> i
+        } else if ch == 246u32 || ch == 214u32 {
+            111u32 // ö/Ö -> o
+        } else if ch == 351u32 || ch == 350u32 {
+            115u32 // ş/Ş -> s
+        } else if ch == 252u32 || ch == 220u32 {
+            117u32 // ü/Ü -> u
+        } else if ch >= 65u32 && ch <= 90u32 {
+            ch + 32u32
+        } else {
+            ch
+        }
+        let is_alnum = (mapped >= 97u32 && mapped <= 122u32) || (mapped >= 48u32 && mapped <= 57u32)
+        if is_alnum {
+            out.push_byte(mapped.to_u8())
+            prev_dash = false
+        } else if !prev_dash {
+            out.push_byte(45u8)
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    let trimmed_end = if s.ends_with("-") {
+        s[0..(s.len() - 1u64)].clone()
+    } else {
+        move s
+    }
+    if trimmed_end.is_empty() {
+        "screen"
+    } else {
+        trimmed_end
+    }
+}
+
+pub fn is_valid_pin_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_hex_str(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    sha256_hex(bytes.view_of())
+}
+
+pub fn uuid_v4() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { .. } => []
+    }
+    let b: Vec<u8> = if raw.len() == 16u64 {
+        raw
+    } else {
+        let zeros: Vec<u8> = Vec.with_capacity(16u64)
+        for _i in 0..16u64 {
+            zeros.push(0u8)
+        }
+        zeros
+    }
+    // Set version 4 and RFC 4122 variant
+    let b6 = (b[6] & 0x0fu8) | 0x40u8
+    let b8 = (b[8] & 0x3fu8) | 0x80u8
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte(45u8)
+        }
+        let v: u8 = if i == 6u64 {
+            b6
+        } else if i == 8u64 {
+            b8
+        } else {
+            b[i]
+        }
+        out.push_byte(std.enc.hex_digit_lower((v >> 4u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((v & 0x0fu8).to_u64()))
+    }
+    out.to_str() catch { std.Malformed { .. } => "00000000-0000-4000-8000-000000000000" }
+}
+
+pub fn utc_now_rfc3339() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.at_offset(ts, 0i64)
+    std.time.format_datetime_utc(dt)
+}
+
+pub fn write_atomic_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { SekansError } {
+    let parent = std.path.parent(path) catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail err("Failed to create parent directory for $path: ${std.text.show(kind)}")
+        }
+    }
+    std.sys.Fs.write_atomic(path, bytes) catch {
+        std.sys.IoError { kind, .. } => fail err("Failed to write $path: ${std.text.show(kind)}")
+    }
+}
+
+pub fn is_path_within(child: str, root: str) -> bool {
+    let n_child = std.path.normalize(child)
+    let n_root = std.path.normalize(root)
+    if n_child == n_root {
+        return true
+    }
+    if n_root == "/" {
+        return n_child.starts_with("/")
+    }
+    if n_child.starts_with(n_root) && n_child.len() > n_root.len() {
+        return n_child.byte(n_root.len()) == 47u8
+    }
+    false
+}
+
+/// Safely joins `rel` under `root`, rejecting absolute paths, `..` traversal,
+/// escaping symlinks, escaping ancestors, and dangling leaf symlinks.
+pub fn safe_join(root: str, rel: str) -> str needs { std.sys.Fs } fails { SekansError } {
+    let trimmed = rel.trim()
+    if trimmed.is_empty() {
+        fail err("Empty relative path")
+    }
+    if trimmed.starts_with("/") || std.path.has_win_prefix(trimmed) {
+        fail err("Path must be relative: $rel")
+    }
+    let canon_root = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => std.path.normalize(root)
+    }
+    let parts = trimmed.split("/")
+    let cur = canon_root.clone()
+    for part in parts {
+        if part.is_empty() || part == "." {
+            // skip
+        } else if part == ".." {
+            fail err("Parent directory traversal not allowed: $rel")
+        } else {
+            cur = std.path.join(cur, part)
+            let st_opt: Option<std.sys.Stat> = try {
+                Option.Some(std.sys.Fs.lstat(cur)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if st_opt is .Some(st) {
+                if st.kind == std.sys.FileKind.Symlink {
+                    let resolved = std.sys.Fs.resolve(cur) catch {
+                        std.sys.IoError { .. } => fail err("Dangling or unreadable symlink: $cur")
+                    }
+                    // Verify symlink target actually exists (not dangling)
+                    let target_exists = std.sys.Fs.exists(resolved) catch {
+                        std.sys.IoError { .. } => false
+                    }
+                    if !target_exists {
+                        fail err("Dangling symlink rejected: $cur")
+                    }
+                    if !is_path_within(resolved, canon_root) {
+                        fail err("Symlink escapes project root: $cur")
+                    }
+                    cur = resolved
+                }
+            }
+        }
+    }
+    if !is_path_within(cur, canon_root) {
+        fail err("Resolved path escapes project root: $rel")
+    }
+    cur
+}
+
+pub fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+pub fn json_push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .Some(s) => json_push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn json_push_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        json_push_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+}
+
+pub fn sort_strs(mut xs: Vec<str>) {
+    xs.sort()
+}

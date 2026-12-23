@@ -2,5 +2,7 @@
 .sekans/
 .build/
 .swiftpm/
+/blood/.blood/
+/blood/sekans
 *.swp
 .DS_Store

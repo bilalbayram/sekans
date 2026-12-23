@@ -1,0 +1,347 @@
+namespace sekans.types
+
+// =========================================================================
+// Configuration types (mirrors src/config.rs)
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TargetKind {
+    Web,
+    Ios,
+}
+
+pub fn TargetKind.is_web(k: TargetKind) -> bool {
+    k == TargetKind.Web
+}
+
+pub fn TargetKind.as_str(k: TargetKind) -> str {
+    match k {
+        TargetKind.Web => "web",
+        TargetKind.Ios => "ios",
+    }
+}
+
+pub fn TargetKind.from_str(s: str) -> Option<TargetKind> {
+    if s == "web" {
+        Option.Some(TargetKind.Web)
+    } else if s == "ios" {
+        Option.Some(TargetKind.Ios)
+    } else {
+        Option.None
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProjectConfig {
+    pub name: str,
+    pub root: str = ".",
+    pub state_file: Option<str> = Option.None,
+    pub capture_response_body: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AgentConfig {
+    pub label: Option<str> = Option.None,
+    pub command: Vec<str> = [],
+    pub timeout_secs: Option<u64> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ForgejoConfig {
+    pub base_url: str,
+    pub repo: str,
+    pub token_env: str = "FORGEJO_TOKEN",
+    pub labels: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct TargetConfig {
+    pub kind: TargetKind = TargetKind.Web,
+    pub url: str = "",
+    pub label: Option<str> = Option.None,
+    pub proxy_port: Option<u16> = Option.None,
+    pub udid: Option<str> = Option.None,
+    pub bundle_id: Option<str> = Option.None,
+    pub scheme: Option<str> = Option.None,
+    pub xcode_project: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct IosOverrides {
+    pub enabled: bool = false,
+    pub udid: Option<str> = Option.None,
+    pub bundle_id: Option<str> = Option.None,
+    pub scheme: Option<str> = Option.None,
+}
+
+pub fn IosOverrides.any_set(o: IosOverrides) -> bool {
+    o.enabled || o.udid.is_some() || o.bundle_id.is_some() || o.scheme.is_some()
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScreenConfig {
+    pub id: str,
+    pub group: str,
+    pub title: str,
+    pub target: str,
+    pub path: str,
+    pub description: Option<str> = Option.None,
+    pub thumbnail: Option<str> = Option.None,
+    pub files: Vec<str> = [],
+    pub checklist: Vec<str> = [],
+    pub viewport: Option<str> = Option.None,
+    pub launch_args: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct SekansConfig {
+    pub project: ProjectConfig,
+    pub agent: Option<AgentConfig> = Option.None,
+    pub forgejo: Option<ForgejoConfig> = Option.None,
+    pub targets: Map<str, TargetConfig> = Map.new(),
+    pub screens: Vec<ScreenConfig> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct ResolvedConfig {
+    pub raw: SekansConfig,
+    pub config_path: str,
+    pub project_root: str,
+    pub state_path: str,
+    pub is_ephemeral: bool,
+    pub ephemeral_screen_ids: Set<str> = Set.new(),
+}
+
+// =========================================================================
+// State types (mirrors src/state.rs)
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ScreenStatus {
+    Pending,
+    Flagged,
+    Approved,
+}
+
+pub fn ScreenStatus.as_str(s: ScreenStatus) -> str {
+    match s {
+        ScreenStatus.Pending => "pending",
+        ScreenStatus.Flagged => "flagged",
+        ScreenStatus.Approved => "approved",
+    }
+}
+
+pub fn ScreenStatus.from_str(s: str) -> Option<ScreenStatus> {
+    if s == "pending" {
+        Option.Some(ScreenStatus.Pending)
+    } else if s == "flagged" {
+        Option.Some(ScreenStatus.Flagged)
+    } else if s == "approved" {
+        Option.Some(ScreenStatus.Approved)
+    } else {
+        Option.None
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct ScreenReview {
+    pub status: ScreenStatus = ScreenStatus.Pending,
+    pub checks: Map<u64, bool> = Map.new(),
+    pub updated_at: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct NewPinInput {
+    pub screen_id: str,
+    pub note: str,
+    pub x: Option<f64> = Option.None,
+    pub y: Option<f64> = Option.None,
+    pub selector: Option<str> = Option.None,
+    pub element_tag: Option<str> = Option.None,
+    pub element_text: Option<str> = Option.None,
+    pub component_stack: Option<str> = Option.None,
+    pub component_props: Option<str> = Option.None,
+    pub source_location: Option<str> = Option.None,
+    pub html_snippet: Option<str> = Option.None,
+    pub page_url: Option<str> = Option.None,
+    pub viewport: Option<str> = Option.None,
+    pub breadcrumbs: Vec<str> = [],
+    pub failed_requests: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct Pin {
+    pub id: str,
+    pub screen_id: str,
+    pub note: str,
+    pub x: Option<f64> = Option.None,
+    pub y: Option<f64> = Option.None,
+    pub selector: Option<str> = Option.None,
+    pub element_tag: Option<str> = Option.None,
+    pub element_text: Option<str> = Option.None,
+    pub component_stack: Option<str> = Option.None,
+    pub component_props: Option<str> = Option.None,
+    pub source_location: Option<str> = Option.None,
+    pub html_snippet: Option<str> = Option.None,
+    pub page_url: Option<str> = Option.None,
+    pub viewport: Option<str> = Option.None,
+    pub breadcrumbs: Vec<str> = [],
+    pub failed_requests: Vec<str> = [],
+    pub resolved: bool = false,
+    pub forgejo_issue_url: Option<str> = Option.None,
+    pub forgejo_issue_number: Option<u64> = Option.None,
+    pub agent_task_id: Option<str> = Option.None,
+    pub agent_task_link: Option<str> = Option.None,
+    pub created_at: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AgentDispatchRecord {
+    pub id: str,
+    pub screen_id: str,
+    pub task_id: str,
+    pub link: Option<str> = Option.None,
+    pub title: str,
+    pub prompt: str,
+    pub pin_count: u64,
+    pub adapter: Option<str> = Option.None,
+    pub created_at: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SekansState {
+    pub reviews: Map<str, ScreenReview> = Map.new(),
+    pub pins: Vec<Pin> = [],
+    pub agent_dispatches: Vec<AgentDispatchRecord> = [],
+}
+
+// =========================================================================
+// Telemetry, Agent, MCP, Events, and iOS shared types
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub struct RuntimeErrorEntry {
+    pub screen_id: Option<str> = Option.None,
+    pub kind: str,
+    pub message: str,
+    pub source: Option<str> = Option.None,
+    pub timestamp: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct NetworkEntry {
+    pub screen_id: Option<str> = Option.None,
+    pub kind: str,
+    pub method: str,
+    pub url: str,
+    pub status: u16,
+    pub ok: bool,
+    pub duration_ms: Option<u64> = Option.None,
+    pub error_body: Option<str> = Option.None,
+    pub page_url: Option<str> = Option.None,
+    pub timestamp: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BreadcrumbEntry {
+    pub screen_id: Option<str> = Option.None,
+    pub kind: str,
+    pub label: str,
+    pub url: Option<str> = Option.None,
+    pub timestamp: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct TelemetryStore {
+    pub errors: Vec<RuntimeErrorEntry> = [],
+    pub network: Vec<NetworkEntry> = [],
+    pub breadcrumbs: Vec<BreadcrumbEntry> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct McpClientInfo {
+    pub name: str,
+    pub version: Option<str> = Option.None,
+    pub protocol_version: Option<str> = Option.None,
+    pub initialized: bool = false,
+    pub connected_at: str,
+    pub last_seen_at: str,
+    pub last_tool: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AgentDispatchStatus {
+    pub available: bool,
+    pub mode: str,
+    pub label: str,
+    pub configured: bool,
+    pub trusted: bool,
+    pub command_preview: Option<str> = Option.None,
+    pub fingerprint: Option<str> = Option.None,
+    pub detail: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum StudioEvent {
+    SyncState,
+    TelemetryUpdated,
+    Navigate {
+        screen_id: Option<str>,
+        viewport: Option<str>,
+        reload: bool,
+        skip_ios_action: bool,
+    },
+    IosRouteChanged {
+        target: str,
+        path: str,
+        screen_id: Option<str>,
+    },
+}
+
+@derive(std.Eq, std.Show)
+pub struct IosDevice {
+    pub udid: str,
+    pub name: str,
+    pub state: str,
+    pub runtime: str,
+    pub platform: str,
+    pub is_physical: bool,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct AxFrame {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SourceMapEntry {
+    pub view_name: str,
+    pub file: str,
+    pub line: u64,
+    pub props: Vec<(str, str)> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct AxNode {
+    pub id: Option<str> = Option.None,
+    pub role: str,
+    pub label: Option<str> = Option.None,
+    pub value: Option<str> = Option.None,
+    pub frame: AxFrame,
+    pub depth: u64,
+    pub path: str,
+    pub source_location: Option<str> = Option.None,
+    pub component_stack: Option<str> = Option.None,
+    pub component_props: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProxyInfo {
+    pub target: str,
+    pub upstream_url: str,
+    pub proxy_port: u16,
+    pub proxy_url: str,
+}
