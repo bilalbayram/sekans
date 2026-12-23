@@ -1,0 +1,109 @@
+namespace sekans.runtime
+
+priv fn make_test_core(root: str, state_path: str) -> AppCore {
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    targets.insert("web", sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Web,
+        url: "http://127.0.0.1:5173",
+    })
+    let screens: Vec<sekans.types.ScreenConfig> = [
+        sekans.types.ScreenConfig {
+            id: "home",
+            group: "Main",
+            title: "Home",
+            target: "web",
+            path: "/",
+        },
+        sekans.types.ScreenConfig {
+            id: "checkout",
+            group: "Main",
+            title: "Checkout",
+            target: "web",
+            path: "/checkout",
+        },
+    ]
+    let cfg = sekans.types.ResolvedConfig {
+        raw: sekans.types.SekansConfig {
+            project: sekans.types.ProjectConfig {
+                name: "Demo",
+                root: ".",
+                capture_response_body: true,
+            },
+            targets,
+            screens,
+        },
+        config_path: std.path.join(root, "sekans.toml"),
+        project_root: root.clone(),
+        state_path: state_path.clone(),
+        is_ephemeral: false,
+    }
+    let proxies: Vec<sekans.types.ProxyInfo> = [
+        sekans.types.ProxyInfo {
+            target: "web",
+            upstream_url: "http://127.0.0.1:5173",
+            proxy_port: 7778u16,
+            proxy_url: "http://127.0.0.1:7778",
+        },
+    ]
+    AppCore.new(move cfg, sekans.types.SekansState {}, move proxies, 7777u16, false)
+}
+
+test "event ring buffers up to 64 and skips lagged events" {
+    let core = make_test_core("/tmp", "/tmp/state.json")
+    for _i in 0..70u64 {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    assert core.events.len() == 64u64
+    let res = poll_events_since(core, 0u64)
+    assert res.0 == 70u64
+    assert res.1.len() == 64u64
+    assert res.1[0] == "{\"type\":\"sync_state\"}"
+}
+
+test "create_pin_tx auto-flags pending review and prepare_agent_task rejects cross-screen pins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-rt-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let root = tmp.path().clone()
+        let sp = tmp.join("state.json")?
+        let core = make_test_core(root, sp)
+
+        let pin = create_pin_tx(
+            mut core,
+            sekans.types.NewPinInput { screen_id: "home", note: "Fix padding" },
+            true,
+        )?
+        assert core.state.reviews.get_view("home") is .Some(r) && r.status == sekans.types.ScreenStatus.Flagged
+
+        let ok_task = prepare_agent_task(core, "home", Option.None, Option.Some([pin.id.clone()]), true, [])?
+        assert ok_task.pins.len() == 1u64
+
+        let cross_err = try {
+            let _ = prepare_agent_task(core, "checkout", Option.None, Option.Some([pin.id.clone()]), true, [])?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert cross_err
+
+        let unknown_err = try {
+            let _ = prepare_agent_task(core, "home", Option.None, Option.Some(["missing-id"]), true, [])?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert unknown_err
+    }
+}
+
+test "loopback host and origin guards" {
+    assert is_allowed_loopback_host("127.0.0.1:7777", 7777u16)
+    assert is_allowed_loopback_host("localhost:7777", 7777u16)
+    assert is_allowed_loopback_host("[::1]:7777", 7777u16)
+    assert !is_allowed_loopback_host("evil.com:7777", 7777u16)
+    assert !is_allowed_loopback_host("127.0.0.1:8888", 7777u16)
+
+    assert is_allowed_origin_for_port("http://127.0.0.1:7777", 7777u16)
+    assert !is_allowed_origin_for_port("https://127.0.0.1:7777", 7777u16)
+    assert !is_allowed_origin_for_port("http://evil.com:7777", 7777u16)
+}

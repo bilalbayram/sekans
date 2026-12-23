@@ -1,0 +1,721 @@
+namespace sekans.runtime
+
+pub const EVENT_RING_CAPACITY: u64 = 64u64
+pub const MAX_RUNTIME_ERRORS: u64 = 100u64
+pub const MAX_NETWORK_ENTRIES: u64 = 150u64
+pub const MAX_BREADCRUMBS: u64 = 60u64
+
+/// Shared in-memory runtime state for Studio HTTP, SSE, MCP, and iOS bridge.
+/// All fields are non-linear (`Portable`), so `AppCore` fits cleanly inside `Shared<Mutex<AppCore>>`.
+pub struct AppCore {
+    pub config: sekans.types.ResolvedConfig,
+    pub state: sekans.types.SekansState,
+    pub telemetry: sekans.types.TelemetryStore,
+    pub proxies: Vec<sekans.types.ProxyInfo>,
+    pub studio_port: u16,
+    pub session_trust: bool,
+    pub mcp_client: Option<sekans.types.McpClientInfo>,
+    pub mcp_last_broadcast_ns: u64,
+    pub ios_hub: sekans.ios.IosBridgeHub,
+    pub events: Vec<(u64, str)>,
+    pub next_event_seq: u64,
+}
+
+pub fn AppCore.new(
+    move config: sekans.types.ResolvedConfig,
+    move state: sekans.types.SekansState,
+    move proxies: Vec<sekans.types.ProxyInfo>,
+    studio_port: u16,
+    session_trust: bool,
+) -> AppCore {
+    AppCore {
+        config,
+        state,
+        telemetry: sekans.types.TelemetryStore {},
+        proxies,
+        studio_port,
+        session_trust,
+        mcp_client: Option.None,
+        mcp_last_broadcast_ns: 0u64,
+        ios_hub: sekans.ios.IosBridgeHub.new(),
+        events: [],
+        next_event_seq: 1u64,
+    }
+}
+
+// =========================================================================
+// Loopback Host & Origin guards (shared by Studio and Proxy)
+// =========================================================================
+
+pub fn is_allowed_loopback_host(host_header: str, port: u16) -> bool {
+    let host = sekans.util.to_ascii_lower(host_header.trim())
+    if port == 0u16 {
+        return host == "127.0.0.1"
+            || host == "localhost"
+            || host == "[::1]"
+            || host.starts_with("127.0.0.1:")
+            || host.starts_with("localhost:")
+            || host.starts_with("[::1]:")
+    }
+    let p = std.text.show(port)
+    host == "127.0.0.1:$p" || host == "localhost:$p" || host == "[::1]:$p"
+}
+
+pub fn is_allowed_origin_for_port(origin: str, port: u16) -> bool {
+    let o = sekans.util.to_ascii_lower(origin.trim())
+    if port == 0u16 {
+        return o.starts_with("http://127.0.0.1:")
+            || o.starts_with("http://localhost:")
+            || o.starts_with("http://[::1]:")
+    }
+    let p = std.text.show(port)
+    o == "http://127.0.0.1:$p" || o == "http://localhost:$p" || o == "http://[::1]:$p"
+}
+
+pub fn is_allowed_proxy_origin(origin: str, proxies: Vec<sekans.types.ProxyInfo>) -> bool {
+    for p in proxies {
+        if is_allowed_origin_for_port(origin, p.proxy_port) {
+            return true
+        }
+    }
+    false
+}
+
+// =========================================================================
+// StudioEvent encoding & bounded broadcast ring (64-event capacity)
+// =========================================================================
+
+pub fn studio_event_to_json(ev: sekans.types.StudioEvent) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    match ev {
+        sekans.types.StudioEvent.SyncState => {
+            out.push_str("{\"type\":\"sync_state\"}")
+        }
+        sekans.types.StudioEvent.TelemetryUpdated => {
+            out.push_str("{\"type\":\"telemetry_updated\"}")
+        }
+        sekans.types.StudioEvent.Navigate { screen_id, viewport, reload, skip_ios_action } => {
+            out.push_str("{\"type\":\"navigate\",\"screen_id\":")
+            sekans.util.json_push_opt_str(mut out, screen_id)
+            out.push_str(",\"viewport\":")
+            sekans.util.json_push_opt_str(mut out, viewport)
+            out.push_str(",\"reload\":")
+            out.push_str(if reload { "true" } else { "false" })
+            out.push_str(",\"skip_ios_action\":")
+            out.push_str(if skip_ios_action { "true" } else { "false" })
+            out.push_byte(125u8)
+        }
+        sekans.types.StudioEvent.IosRouteChanged { target, path, screen_id } => {
+            out.push_str("{\"type\":\"ios_route_changed\",\"target\":")
+            sekans.util.json_push_str(mut out, target)
+            out.push_str(",\"path\":")
+            sekans.util.json_push_str(mut out, path)
+            out.push_str(",\"screen_id\":")
+            sekans.util.json_push_opt_str(mut out, screen_id)
+            out.push_byte(125u8)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn publish_event(mut core: AppCore, ev: sekans.types.StudioEvent) {
+    let seq = core.next_event_seq
+    core.next_event_seq = seq + 1u64
+    let payload = studio_event_to_json(ev)
+    core.events.push((seq, move payload))
+    if core.events.len() > EVENT_RING_CAPACITY {
+        let drop_n = core.events.len() - EVENT_RING_CAPACITY
+        let kept: Vec<(u64, str)> = Vec.with_capacity(EVENT_RING_CAPACITY)
+        for i in drop_n..core.events.len() {
+            kept.push(core.events[i].clone())
+        }
+        core.events = kept
+    }
+}
+
+/// Returns `(new_cursor, payloads)` for all events with `seq > last_seq`.
+/// Lagged events older than the 64-event ring are skipped without replay.
+pub fn poll_events_since(core: AppCore, last_seq: u64) -> (u64, Vec<str>) {
+    let out: Vec<str> = []
+    let cursor = last_seq
+    for item in core.events {
+        if item.0 > cursor {
+            out.push(item.1.clone())
+            cursor = item.0
+        }
+    }
+    (cursor, out)
+}
+
+pub fn current_event_cursor(core: AppCore) -> u64 {
+    if core.next_event_seq > 0u64 {
+        core.next_event_seq - 1u64
+    } else {
+        0u64
+    }
+}
+
+// =========================================================================
+// URL & lookup helpers on AppCore
+// =========================================================================
+
+pub fn mcp_url(core: AppCore) -> str {
+    "http://127.0.0.1:${std.text.show(core.studio_port)}/mcp"
+}
+
+pub fn studio_origin(core: AppCore) -> str {
+    "http://127.0.0.1:${std.text.show(core.studio_port)}"
+}
+
+pub fn find_screen(core: AppCore, screen_id: str) -> Option<sekans.types.ScreenConfig> {
+    for sc in core.config.raw.screens {
+        if sc.id == screen_id {
+            return Option.Some(sc.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn target_kind_for(core: AppCore, target_name: str) -> sekans.types.TargetKind {
+    if core.config.raw.targets.get_view(target_name) is .Some(t) {
+        t.kind
+    } else {
+        sekans.types.TargetKind.Web
+    }
+}
+
+pub fn proxy_for_target(core: AppCore, target: str) -> Option<sekans.types.ProxyInfo> {
+    for p in core.proxies {
+        if p.target == target {
+            return Option.Some(p.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn screen_live_url(core: AppCore, screen: sekans.types.ScreenConfig) -> str {
+    let kind = target_kind_for(core, screen.target)
+    if kind == sekans.types.TargetKind.Ios {
+        return "/api/ios/${screen.target}/stream"
+    }
+    if proxy_for_target(core, screen.target) is .Some(p) {
+        let base = p.proxy_url.clone()
+        let path = screen.path.clone()
+        if path.starts_with("/") {
+            return "$base$path"
+        }
+        return "$base/$path"
+    }
+    if core.config.raw.targets.get_view(screen.target) is .Some(t) {
+        let raw_base = t.url.trim()
+        let base = if raw_base.ends_with("/") {
+            raw_base[0..(raw_base.len() - 1u64)].clone()
+        } else {
+            raw_base
+        }
+        if base.is_empty() {
+            return screen.path.clone()
+        }
+        if screen.path.starts_with("/") {
+            return "$base${screen.path}"
+        }
+        return "$base/${screen.path}"
+    }
+    screen.path.clone()
+}
+
+// =========================================================================
+// Telemetry ingestion, bounds, redaction, and JSON encoding
+// =========================================================================
+
+priv fn clean_opt_cap(v: Option<str>, max_chars: u64) -> Option<str> {
+    match v {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                Option.None
+            } else {
+                let r = sekans.redact.redact_text(trimmed)
+                let c = sekans.util.take_chars(r, max_chars)
+                if c.is_empty() { Option.None } else { Option.Some(c) }
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn clean_opt_url(v: Option<str>, max_chars: u64) -> Option<str> {
+    match v {
+        .Some(raw) => {
+            let s = sekans.redact.sanitize_url(raw)
+            let c = sekans.util.take_chars(s, max_chars)
+            if c.is_empty() { Option.None } else { Option.Some(c) }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn clean_screen_id(v: Option<str>) -> Option<str> {
+    match v {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                Option.None
+            } else {
+                Option.Some(sekans.util.take_chars(trimmed, 128u64))
+            }
+        }
+        .None => Option.None,
+    }
+}
+
+priv fn ensure_timestamp(ts: Option<str>) -> str needs { std.sys.Clock } {
+    match ts {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.is_empty() { sekans.util.utc_now_rfc3339() } else { t }
+        }
+        .None => sekans.util.utc_now_rfc3339(),
+    }
+}
+
+pub fn push_runtime_error(
+    mut core: AppCore,
+    kind: str,
+    message: str,
+    source: Option<str>,
+    screen_id: Option<str>,
+    timestamp: Option<str>,
+) needs { std.sys.Clock } {
+    let k = sekans.util.take_chars(kind.trim(), 64u64)
+    let clean_kind = if k.is_empty() { "error" } else { k }
+    let clean_msg = sekans.util.take_chars(sekans.redact.redact_text(message.trim()), 600u64)
+    let entry = sekans.types.RuntimeErrorEntry {
+        screen_id: clean_screen_id(screen_id),
+        kind: clean_kind,
+        message: clean_msg,
+        source: clean_opt_url(source, 260u64),
+        timestamp: ensure_timestamp(timestamp),
+    }
+    core.telemetry.errors.push(move entry)
+    if core.telemetry.errors.len() > MAX_RUNTIME_ERRORS {
+        let drop_n = core.telemetry.errors.len() - MAX_RUNTIME_ERRORS
+        let kept: Vec<sekans.types.RuntimeErrorEntry> = Vec.with_capacity(MAX_RUNTIME_ERRORS)
+        for i in drop_n..core.telemetry.errors.len() {
+            kept.push(core.telemetry.errors[i].clone())
+        }
+        core.telemetry.errors = kept
+    }
+}
+
+pub fn push_network_entry(
+    mut core: AppCore,
+    kind: str,
+    method: str,
+    url: str,
+    status: u16,
+    ok: bool,
+    duration_ms: Option<u64>,
+    error_body: Option<str>,
+    error_body_truncated: bool,
+    page_url: Option<str>,
+    screen_id: Option<str>,
+    timestamp: Option<str>,
+) needs { std.sys.Clock } {
+    let k = sekans.util.take_chars(kind.trim(), 64u64)
+    let clean_kind = if k.is_empty() { "fetch" } else { k }
+    let m = sekans.util.take_chars(method.trim(), 32u64)
+    let clean_method = if m.is_empty() { "GET" } else { m }
+    let clean_url = sekans.util.take_chars(sekans.redact.sanitize_url(url), 512u64)
+    let capture = core.config.raw.project.capture_response_body
+    let clean_body: Option<str> = if capture {
+        match error_body {
+            .Some(raw) => {
+                let t = raw.trim()
+                if t.is_empty() {
+                    Option.None
+                } else {
+                    let was_trunc = error_body_truncated || t.len() >= 512u64
+                    let red = sekans.redact.redact_text_truncated(t, was_trunc)
+                    let capped = sekans.util.take_chars(red, 400u64)
+                    if capped.is_empty() { Option.None } else { Option.Some(capped) }
+                }
+            }
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let entry = sekans.types.NetworkEntry {
+        screen_id: clean_screen_id(screen_id),
+        kind: clean_kind,
+        method: clean_method,
+        url: clean_url,
+        status,
+        ok,
+        duration_ms,
+        error_body: clean_body,
+        page_url: clean_opt_url(page_url, 260u64),
+        timestamp: ensure_timestamp(timestamp),
+    }
+    core.telemetry.network.push(move entry)
+    if core.telemetry.network.len() > MAX_NETWORK_ENTRIES {
+        let drop_n = core.telemetry.network.len() - MAX_NETWORK_ENTRIES
+        let kept: Vec<sekans.types.NetworkEntry> = Vec.with_capacity(MAX_NETWORK_ENTRIES)
+        for i in drop_n..core.telemetry.network.len() {
+            kept.push(core.telemetry.network[i].clone())
+        }
+        core.telemetry.network = kept
+    }
+}
+
+pub fn push_breadcrumb(
+    mut core: AppCore,
+    kind: str,
+    label: str,
+    url: Option<str>,
+    screen_id: Option<str>,
+    timestamp: Option<str>,
+) needs { std.sys.Clock } {
+    let k = sekans.util.take_chars(kind.trim(), 64u64)
+    let clean_kind = if k.is_empty() { "action" } else { k }
+    let clean_label = sekans.util.take_chars(sekans.redact.redact_text(label.trim()), 240u64)
+    let entry = sekans.types.BreadcrumbEntry {
+        screen_id: clean_screen_id(screen_id),
+        kind: clean_kind,
+        label: clean_label,
+        url: clean_opt_url(url, 260u64),
+        timestamp: ensure_timestamp(timestamp),
+    }
+    core.telemetry.breadcrumbs.push(move entry)
+    if core.telemetry.breadcrumbs.len() > MAX_BREADCRUMBS {
+        let drop_n = core.telemetry.breadcrumbs.len() - MAX_BREADCRUMBS
+        let kept: Vec<sekans.types.BreadcrumbEntry> = Vec.with_capacity(MAX_BREADCRUMBS)
+        for i in drop_n..core.telemetry.breadcrumbs.len() {
+            kept.push(core.telemetry.breadcrumbs[i].clone())
+        }
+        core.telemetry.breadcrumbs = kept
+    }
+}
+
+pub fn clear_telemetry(mut core: AppCore, screen_id: Option<str>) {
+    match screen_id {
+        .None => {
+            core.telemetry.errors.clear()
+            core.telemetry.network.clear()
+            core.telemetry.breadcrumbs.clear()
+        }
+        .Some(sid) => {
+            let keep_err: Vec<sekans.types.RuntimeErrorEntry> = []
+            for e in core.telemetry.errors {
+                if e.screen_id != Option.Some(sid.clone()) {
+                    keep_err.push(e.clone())
+                }
+            }
+            core.telemetry.errors = keep_err
+
+            let keep_net: Vec<sekans.types.NetworkEntry> = []
+            for n in core.telemetry.network {
+                if n.screen_id != Option.Some(sid.clone()) {
+                    keep_net.push(n.clone())
+                }
+            }
+            core.telemetry.network = keep_net
+
+            let keep_bc: Vec<sekans.types.BreadcrumbEntry> = []
+            for b in core.telemetry.breadcrumbs {
+                if b.screen_id != Option.Some(sid.clone()) {
+                    keep_bc.push(b.clone())
+                }
+            }
+            core.telemetry.breadcrumbs = keep_bc
+        }
+    }
+}
+
+pub fn encode_runtime_error_json(mut out: std.bytes.Bytes, e: sekans.types.RuntimeErrorEntry) {
+    out.push_str("{\"kind\":")
+    sekans.util.json_push_str(mut out, e.kind)
+    out.push_str(",\"message\":")
+    sekans.util.json_push_str(mut out, e.message)
+    out.push_str(",\"source\":")
+    sekans.util.json_push_opt_str(mut out, e.source)
+    out.push_str(",\"screen_id\":")
+    sekans.util.json_push_opt_str(mut out, e.screen_id)
+    out.push_str(",\"timestamp\":")
+    sekans.util.json_push_str(mut out, e.timestamp)
+    out.push_byte(125u8)
+}
+
+pub fn encode_network_entry_json(mut out: std.bytes.Bytes, n: sekans.types.NetworkEntry) {
+    out.push_str("{\"kind\":")
+    sekans.util.json_push_str(mut out, n.kind)
+    out.push_str(",\"method\":")
+    sekans.util.json_push_str(mut out, n.method)
+    out.push_str(",\"url\":")
+    sekans.util.json_push_str(mut out, n.url)
+    out.push_str(",\"status\":")
+    out.push_u64(n.status.to_u64())
+    out.push_str(",\"ok\":")
+    out.push_str(if n.ok { "true" } else { "false" })
+    out.push_str(",\"duration_ms\":")
+    out.push_u64(n.duration_ms ?? 0u64)
+    out.push_str(",\"error_body\":")
+    sekans.util.json_push_opt_str(mut out, n.error_body)
+    out.push_str(",\"page_url\":")
+    sekans.util.json_push_opt_str(mut out, n.page_url)
+    out.push_str(",\"screen_id\":")
+    sekans.util.json_push_opt_str(mut out, n.screen_id)
+    out.push_str(",\"timestamp\":")
+    sekans.util.json_push_str(mut out, n.timestamp)
+    out.push_byte(125u8)
+}
+
+pub fn encode_breadcrumb_json(mut out: std.bytes.Bytes, b: sekans.types.BreadcrumbEntry) {
+    out.push_str("{\"kind\":")
+    sekans.util.json_push_str(mut out, b.kind)
+    out.push_str(",\"label\":")
+    sekans.util.json_push_str(mut out, b.label)
+    out.push_str(",\"url\":")
+    sekans.util.json_push_opt_str(mut out, b.url)
+    out.push_str(",\"screen_id\":")
+    sekans.util.json_push_opt_str(mut out, b.screen_id)
+    out.push_str(",\"timestamp\":")
+    sekans.util.json_push_str(mut out, b.timestamp)
+    out.push_byte(125u8)
+}
+
+// =========================================================================
+// Shared durable review / pin transactions (rollback on persistence failure)
+// =========================================================================
+
+pub fn update_review_tx(
+    mut core: AppCore,
+    screen_id: str,
+    status: Option<sekans.types.ScreenStatus>,
+    check_index: Option<u64>,
+    checked: Option<bool>,
+    broadcast: bool,
+) -> sekans.types.ScreenReview needs { std.sys.Fs, std.sys.Clock } fails { sekans.util.SekansError } {
+    let found = find_screen(core, screen_id)
+    if found.is_none() {
+        fail sekans.util.err("Unknown screen: $screen_id")
+    }
+    let snapshot = core.state.clone()
+    let rev: sekans.types.ScreenReview = match core.state.reviews.get_view(screen_id) {
+        .Some(existing) => existing.to_owned(),
+        .None => sekans.types.ScreenReview {},
+    }
+    if status is .Some(st) {
+        rev.status = st
+    }
+    if check_index is .Some(idx) {
+        let is_checked = checked ?? true
+        rev.checks.insert(idx, is_checked)
+    }
+    rev.updated_at = Option.Some(sekans.util.utc_now_rfc3339())
+    let result_rev = rev.clone()
+    core.state.reviews.insert(screen_id.clone(), move rev)
+    sekans.state.save_state(core.state, core.config.state_path) catch {
+        sekans.util.SekansError { message } => {
+            core.state = snapshot
+            fail sekans.util.err(message)
+        }
+    }
+    if broadcast {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    result_rev
+}
+
+pub fn create_pin_tx(
+    mut core: AppCore,
+    input: sekans.types.NewPinInput,
+    broadcast: bool,
+) -> sekans.types.Pin needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sekans.util.SekansError } {
+    if find_screen(core, input.screen_id).is_none() {
+        fail sekans.util.err("Unknown screen: ${input.screen_id}")
+    }
+    if input.note.trim().is_empty() {
+        fail sekans.util.err("Pin note cannot be empty")
+    }
+    let snapshot = core.state.clone()
+    let sid = input.screen_id.clone()
+    let pin = sekans.state.new_pin(input)
+    let out_pin = pin.clone()
+    core.state.pins.push(move pin)
+    // Auto-flag pending screen review when a pin is created
+    let rev: sekans.types.ScreenReview = match core.state.reviews.get_view(sid) {
+        .Some(existing) => existing.to_owned(),
+        .None => sekans.types.ScreenReview {},
+    }
+    if rev.status == sekans.types.ScreenStatus.Pending {
+        rev.status = sekans.types.ScreenStatus.Flagged
+        rev.updated_at = Option.Some(sekans.util.utc_now_rfc3339())
+        core.state.reviews.insert(sid, move rev)
+    }
+    sekans.state.save_state(core.state, core.config.state_path) catch {
+        sekans.util.SekansError { message } => {
+            core.state = snapshot
+            fail sekans.util.err(message)
+        }
+    }
+    if broadcast {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    out_pin
+}
+
+pub fn update_pin_tx(
+    mut core: AppCore,
+    pin_id: str,
+    note: Option<str>,
+    resolved: Option<bool>,
+    broadcast: bool,
+) -> sekans.types.Pin needs { std.sys.Fs, std.sys.Random } fails { sekans.util.SekansError } {
+    let idx_opt: Option<u64> = Option.None
+    for i in 0..core.state.pins.len() {
+        if core.state.pins[i].id == pin_id {
+            idx_opt = Option.Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else {
+        fail sekans.util.err("Unknown pin: $pin_id")
+    }
+    if note is .Some(new_note) {
+        if new_note.trim().is_empty() {
+            fail sekans.util.err("Pin note cannot be empty")
+        }
+    }
+    let snapshot = core.state.clone()
+    let updated = core.state.pins[idx].clone()
+    if note is .Some(new_note) {
+        updated.note = new_note.clone()
+    }
+    if resolved is .Some(r) {
+        updated.resolved = r
+    }
+    sekans.state.sanitize_pin(mut updated)
+    let out_pin = updated.clone()
+    let _ = std.Vec.replace(mut core.state.pins, idx, move updated) catch {
+        NotFound { .. } => fail sekans.util.err("Unknown pin: $pin_id")
+    }
+    sekans.state.save_state(core.state, core.config.state_path) catch {
+        sekans.util.SekansError { message } => {
+            core.state = snapshot
+            fail sekans.util.err(message)
+        }
+    }
+    if broadcast {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    out_pin
+}
+
+pub fn delete_pin_tx(
+    mut core: AppCore,
+    pin_id: str,
+    broadcast: bool,
+) -> bool needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let found = false
+    let kept: Vec<sekans.types.Pin> = []
+    for p in core.state.pins {
+        if p.id == pin_id {
+            found = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    if !found {
+        return false
+    }
+    let snapshot = core.state.clone()
+    core.state.pins = kept
+    sekans.state.save_state(core.state, core.config.state_path) catch {
+        sekans.util.SekansError { message } => {
+            core.state = snapshot
+            fail sekans.util.err(message)
+        }
+    }
+    if broadcast {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    true
+}
+
+// =========================================================================
+// Shared Agent task preparation (enforces single-screen pin validation)
+// =========================================================================
+
+pub struct PreparedAgentTask {
+    pub screen: sekans.types.ScreenConfig,
+    pub target_kind: sekans.types.TargetKind,
+    pub pins: Vec<sekans.types.Pin>,
+    pub prompt: str,
+}
+
+pub fn prepare_agent_task(
+    core: AppCore,
+    screen_id: str,
+    user_prompt: Option<str>,
+    pin_ids: Option<Vec<str>>,
+    include_open_pins: bool,
+    console_errors: Vec<str>,
+) -> PreparedAgentTask fails { sekans.util.SekansError } {
+    let .Some(screen) = find_screen(core, screen_id) else {
+        fail sekans.util.err("Unknown screen: $screen_id")
+    }
+    let selected: Vec<sekans.types.Pin> = []
+    match pin_ids {
+        .Some(ids) => {
+            for pid in ids {
+                let matched: Option<sekans.types.Pin> = Option.None
+                for p in core.state.pins {
+                    if p.id == pid {
+                        matched = Option.Some(p.clone())
+                        break
+                    }
+                }
+                let .Some(pin) = matched else {
+                    fail sekans.util.err("Unknown pin: $pid")
+                }
+                if pin.screen_id != screen_id {
+                    fail sekans.util.err("Pin $pid does not belong to screen $screen_id")
+                }
+                selected.push(move pin)
+            }
+        }
+        .None => {
+            if include_open_pins {
+                for p in core.state.pins {
+                    if p.screen_id == screen_id && !p.resolved {
+                        selected.push(p.clone())
+                    }
+                }
+            }
+        }
+    }
+    // Latest 10 supplied errors in chronological order
+    let start_err = if console_errors.len() > 10u64 { console_errors.len() - 10u64 } else { 0u64 }
+    let recent_errs: Vec<str> = []
+    for i in start_err..console_errors.len() {
+        recent_errs.push(console_errors[i].clone())
+    }
+    let kind = target_kind_for(core, screen.target)
+    let prompt = sekans.agent.format_agent_prompt(
+        core.config.raw.project.name,
+        screen,
+        kind,
+        mcp_url(core),
+        user_prompt,
+        selected,
+        recent_errs,
+    )
+    PreparedAgentTask {
+        screen,
+        target_kind: kind,
+        pins: selected,
+        prompt,
+    }
+}

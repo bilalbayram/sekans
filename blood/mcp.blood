@@ -1,0 +1,32 @@
+namespace sekans.mcp
+
+// Wave 1.5 stable interface stub; full MCP Streamable HTTP server implemented in Wave 2A.
+
+@derive(std.Eq, std.Show)
+pub struct McpHttpResponse {
+    pub status: u16,
+    pub content_type: Option<str> = Option.None,
+    pub body: str = "",
+    pub allow_header: Option<str> = Option.None,
+}
+
+pub fn handle_mcp_http(
+    mut _core: sekans.runtime.AppCore,
+    method: str,
+    _protocol_header: Option<str>,
+    _body: str,
+) -> McpHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if method != "POST" {
+        return McpHttpResponse {
+            status: 405u16,
+            content_type: Option.Some("application/json"),
+            body: "{\"error\":\"Method not allowed\"}",
+            allow_header: Option.Some("POST"),
+        }
+    }
+    McpHttpResponse {
+        status: 200u16,
+        content_type: Option.Some("application/json"),
+        body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}",
+    }
+}
