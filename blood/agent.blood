@@ -1,0 +1,353 @@
+namespace sekans.agent
+
+@derive(Copy, std.Eq, std.Show)
+pub enum TrustScope {
+    AgentCommand,
+    Forgejo,
+}
+
+pub fn TrustScope.as_str(scope: TrustScope) -> str {
+    match scope {
+        .AgentCommand => "agent_command",
+        .Forgejo => "forgejo",
+    }
+}
+
+pub fn TrustScope.from_str(s: str) -> Option<TrustScope> {
+    if s == "agent_command" { .Some(.AgentCommand) }
+    else if s == "forgejo" { .Some(.Forgejo) }
+    else { .None }
+}
+
+@derive(std.Json)
+priv struct TrustEntry {
+    fingerprint: str,
+    summary: str,
+    approved_at: str,
+}
+
+@derive(std.Json)
+priv struct TrustStore {
+    entries: Map<str, TrustEntry> = Map.new(),
+}
+
+pub fn trust_store_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("SEKANS_TRUST_STORE") is .Some(path) {
+        if !path.trim().is_empty() { return .Some(path.trim()) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) {
+        if !dir.trim().is_empty() { return .Some(std.path.join(dir.trim(), "sekans/trust.json")) }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".config/sekans/trust.json"))
+    }
+    .None
+}
+
+pub fn agent_command_fingerprint(command: Vec<str>) -> str {
+    let joined = std.text.join(command, "\0")
+    sekans.util.sha256_hex_str("agent-command:$joined")
+}
+
+pub fn forgejo_fingerprint(cfg: sekans.types.ForgejoConfig) -> str {
+    let base = sekans.forgejo.normalized_base_url(cfg.base_url)
+    sekans.util.sha256_hex_str("forgejo:$base\0${cfg.repo.trim()}\0${cfg.token_env.trim()}")
+}
+
+priv fn trust_key(root: str, scope: TrustScope) -> str needs { std.sys.Fs } {
+    let canon = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+    "$canon::${scope.as_str()}"
+}
+
+priv fn load_store(path: str) -> TrustStore needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return TrustStore {} }
+    std.json.decode_bytes(bytes.view_of()) catch { std.json.Bad { .. } => TrustStore {} }
+}
+
+pub fn is_trusted(project_root: str, scope: TrustScope, fingerprint: str, session_trust: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if session_trust { return true }
+    let .Some(path) = trust_store_path() else { return false }
+    let store = load_store(path)
+    let .Some(entry) = store.entries.get_view(trust_key(project_root, scope)) else { return false }
+    entry.fingerprint == fingerprint
+}
+
+pub fn set_trust(project_root: str, scope: TrustScope, fingerprint: str, summary: str, approve: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { sekans.util.SekansError } {
+    let .Some(path) = trust_store_path() else {
+        if !approve { return false }
+        fail sekans.util.err("Unable to determine local config directory for Sekans trust store.")
+    }
+    let store = load_store(path)
+    let key = trust_key(project_root, scope)
+    if approve {
+        store.entries.insert(move key, TrustEntry {
+            fingerprint: fingerprint.clone(), summary: summary.clone(), approved_at: sekans.util.utc_now_rfc3339(),
+        })
+    } else if store.entries.remove(key).is_none() {
+        return false
+    }
+    let bytes = std.bytes.of_str(std.json.encode_pretty(store))
+    sekans.util.write_atomic_file(path, bytes.view_of())?
+    approve
+}
+
+priv fn mcp_only() -> sekans.types.AgentDispatchStatus {
+    sekans.types.AgentDispatchStatus {
+        available: false, mode: "mcp_only", label: "MCP", configured: false, trusted: false,
+        detail: "Streamable HTTP MCP is active. Connect any MCP-compatible agent or copy structured prompts directly.",
+    }
+}
+
+pub fn resolve_dispatch_status(cfg: sekans.types.ResolvedConfig, session_trust: bool) -> sekans.types.AgentDispatchStatus needs { std.sys.Fs, std.sys.Env } {
+    let .Some(agent) = cfg.raw.agent else { return mcp_only() }
+    if agent.command.is_empty() || agent.command[0].trim().is_empty() { return mcp_only() }
+    let label = match agent.label {
+        .Some(s) if !s.trim().is_empty() => s.trim(),
+        _ => "Agent CLI",
+    }
+    let fingerprint = agent_command_fingerprint(agent.command)
+    let preview = std.text.join(agent.command, " ")
+    let trusted = is_trusted(cfg.project_root, .AgentCommand, fingerprint, session_trust)
+    let detail = if trusted {
+        "Outbound dispatch runs `$preview` with the structured prompt on stdin."
+    } else {
+        "Outbound command `$preview` requires local trust approval before execution."
+    }
+    sekans.types.AgentDispatchStatus {
+        available: trusted, mode: "command", label, configured: true, trusted,
+        command_preview: .Some(move preview), fingerprint: .Some(move fingerprint), detail,
+    }
+}
+
+priv fn append_pin(mut text: str, number: u64, pin: sekans.types.Pin) {
+    text.push("\n### Pin $number (id: `${pin.id}`)\n- **Note:** ${sekans.redact.redact_text(pin.note)}")
+    if pin.viewport is .Some(vp) { text.push("\n- **Viewport:** `$vp`") }
+    if pin.page_url is .Some(url) { text.push("\n- **Live URL:** `${sekans.redact.sanitize_url(url)}`") }
+    if pin.component_stack is .Some(comp) {
+        if !comp.trim().is_empty() { text.push("\n- **Component Stack:** `${sekans.redact.redact_text(comp)}`") }
+    }
+    if pin.component_props is .Some(props) {
+        if !props.trim().is_empty() { text.push("\n- **Props:** `${sekans.redact.redact_text(props)}`") }
+    }
+    if pin.source_location is .Some(loc) {
+        if !loc.trim().is_empty() { text.push("\n- **Source Location:** `$loc`") }
+    }
+    if pin.selector is .Some(sel) { text.push("\n- **Selector:** `$sel`") }
+    if pin.element_tag is .Some(tag) { text.push("\n- **Element:** `<$tag>`") }
+    if pin.element_text is .Some(s) {
+        if !s.trim().is_empty() {
+            let snippet = sekans.util.take_chars(sekans.redact.redact_text(s.trim()), 160)
+            text.push("\n- **Text:** `$snippet`")
+        }
+    }
+    if pin.html_snippet is .Some(s) {
+        if !s.trim().is_empty() {
+            let snippet = sekans.util.take_chars(sekans.redact.redact_text(s.trim()), 400)
+            text.push("\n- **HTML:**\n```html\n$snippet\n```")
+        }
+    }
+    if !pin.breadcrumbs.is_empty() {
+        text.push("\n- **User Actions Leading Here (Breadcrumbs):**")
+        for b in pin.breadcrumbs { text.push("\n  - ${sekans.redact.redact_text(b)}") }
+    }
+    if !pin.failed_requests.is_empty() {
+        text.push("\n- **Failed Network Requests:**")
+        for r in pin.failed_requests { text.push("\n  - `${sekans.redact.redact_text(r)}`") }
+    }
+}
+
+pub fn format_agent_prompt(project_name: str, screen: sekans.types.ScreenConfig, target_kind: sekans.types.TargetKind, mcp_url: str, user_prompt: Option<str>, pins: Vec<sekans.types.Pin>, console_errors: Vec<str>) -> str {
+    let kind = if target_kind.is_web() { "Web" } else { "iOS Simulator" }
+    let text = "# Sekans Visual Task: ${screen.title}\n\n- **Project:** `$project_name`"
+    text.push("\n- **Screen:** `${screen.title}` (`${screen.id}`)\n- **Target:** `${screen.target}` ($kind)")
+    text.push("\n- **Route:** `${sekans.redact.sanitize_url(screen.path)}`\n- **Sekans MCP:** `$mcp_url`")
+    if !screen.files.is_empty() {
+        text.push("\n\n## Related Source Files")
+        for file in screen.files { text.push("\n- `$file`") }
+    }
+    if user_prompt is .Some(prompt) {
+        if !prompt.trim().is_empty() {
+            text.push("\n\n## Instructions\n${sekans.redact.redact_text(prompt.trim())}")
+        }
+    }
+    if !pins.is_empty() {
+        text.push("\n\n## Pinned UI Elements & Feedback")
+        for i in 0..pins.len() { append_pin(mut text, i + 1, pins[i]) }
+    }
+    if !console_errors.is_empty() {
+        text.push("\n\n## Recent Console / Network Errors")
+        for e in console_errors { text.push("\n- ${sekans.redact.redact_text(e)}") }
+    }
+    text.push("\n\n## Verification Loop")
+    if target_kind.is_web() {
+        text.push("\n1. Inspect the relevant source files above.\n2. Apply the fix.")
+        text.push("\n3. Verify in Sekans Studio via MCP: call `sekans_navigate(screen_id=\"${screen.id}\", reload=true)`.")
+    } else {
+        text.push("\n1. Inspect the relevant Swift/SwiftUI source files above.\n2. Apply the fix and rebuild/relaunch the app in iOS Simulator if needed.")
+        text.push("\n3. Confirm visually via Sekans MCP: call `sekans_navigate(screen_id=\"${screen.id}\", reload=true)` then `sekans_ios_inspect(target=\"${screen.target}\", capture_screenshot=true)`.")
+    }
+    text.push("\n4. Resolve each fixed pin via `sekans_resolve_pin(pin_id=\"...\")`.")
+    text
+}
+
+@derive(std.Eq, std.Show)
+pub struct DispatchResult {
+    pub task_id: str,
+    pub link: Option<str>,
+    pub summary: str,
+    pub adapter: str,
+}
+
+priv fn dispatch_env(root: str, screen: sekans.types.ScreenConfig, title: str, mcp_url: str) -> Vec<str> needs { std.sys.Env } {
+    let safe: Vec<str> = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"]
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if safe.contains(key) || key.starts_with("LC_") { env.push("$key=$value") }
+    }
+    env.push("SEKANS_MCP_URL=$mcp_url")
+    env.push("SEKANS_PROJECT_ROOT=$root")
+    env.push("SEKANS_SCREEN_ID=${screen.id}")
+    env.push("SEKANS_SCREEN_PATH=${sekans.redact.sanitize_url(screen.path)}")
+    env.push("SEKANS_TITLE=$title")
+    env
+}
+
+priv fn timeout_seconds(configured: Option<u64>) -> u64 {
+    match configured {
+        .None => 30,
+        .Some(n) if n < 1 => 1,
+        .Some(n) if n > 300 => 300,
+        .Some(n) => n,
+    }
+}
+
+priv struct Capture {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    truncated: bool = false,
+    eof: bool = false,
+}
+
+// A zero-time poll reads at most one chunk. Keep servicing both pipes even
+// after their prefixes fill, without buffering the rest of either stream.
+priv fn drain(mut child: std.sys.IoChild, mut capture: Capture, mut chunk: std.bytes.Bytes, stderr: bool) -> bool fails { std.sys.IoError } {
+    if capture.eof { return false }
+    chunk.clear()
+    let count = try {
+        if stderr { child.read_stderr_within(mut chunk, 0)? }
+        else { child.read_stdout_within(mut chunk, 0)? }
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        _ => ?
+    }
+    if count == 0 {
+        capture.eof = true
+        return true
+    }
+    let room = 65536u64 - capture.bytes.len()
+    if count > room { capture.truncated = true }
+    let take = if count < room { count } else { room }
+    capture.bytes.push_bytes(chunk.view_of()[0..take])
+    true
+}
+
+priv fn pump(mut child: std.sys.IoChild, input: [u8], mut stdout: Capture, mut stderr: Capture, budget: u64) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let offset: u64 = 0
+    let chunk = std.bytes.Bytes.new()
+    let closed = false
+    while !closed || !stdout.eof || !stderr.eof {
+        if std.sys.Clock.now() - start >= budget {
+            fail std.sys.IoError { kind: .TimedOut, path: "" }
+        }
+        let before = offset
+        if offset < input.len() {
+            let written = child.write_some(input[offset..input.len()]) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                std.sys.IoError { kind: .BrokenPipe, .. } => input.len() - offset,
+                _ => ?
+            }
+            offset += written
+        }
+        if !closed && offset == input.len() {
+            child.close_stdin()
+            closed = true
+        }
+        let read_out = drain(mut child, mut stdout, mut chunk, false)?
+        let read_err = drain(mut child, mut stderr, mut chunk, true)?
+        if !read_out && !read_err && offset == before { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+}
+
+priv fn command_error(program: str, seconds: u64, kind: std.sys.IoKind) -> sekans.util.SekansError {
+    if kind == std.sys.IoKind.TimedOut {
+        sekans.util.err("Agent command `$program` timed out after ${seconds}s and was terminated.")
+    } else {
+        sekans.util.err("Failed running agent command `$program`: ${std.text.show(kind)}")
+    }
+}
+
+priv fn run_agent(cmd: std.sys.Command, prompt: str, seconds: u64, mut stdout: Capture, mut stderr: Capture) -> std.sys.Exit needs { std.sys.Process, std.sys.Clock } fails { sekans.util.SekansError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to spawn agent command `${cmd.program}`: ${std.text.show(kind)}")
+    }
+    let input = std.bytes.of_str(prompt)
+    pump(mut child, input.view_of(), mut stdout, mut stderr, cmd.timeout_ns) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.IoChild.abort(move child)
+            fail command_error(cmd.program, seconds, kind)
+        }
+    }
+    // wait enforces the remaining command budget, killing and reaping on timeout.
+    std.sys.IoChild.wait(move child) catch {
+        std.sys.IoError { kind, .. } => fail command_error(cmd.program, seconds, kind)
+    }
+}
+
+pub fn dispatch_command(cfg: sekans.types.ResolvedConfig, screen: sekans.types.ScreenConfig, title: str, prompt: str, mcp_url: str, session_trust: bool) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sekans.util.SekansError } {
+    let status = resolve_dispatch_status(cfg, session_trust)
+    if !status.configured {
+        fail sekans.util.err("No outbound agent command is configured. Connect your agent to $mcp_url or copy the prompt from Studio.")
+    }
+    if !status.trusted {
+        fail sekans.util.err("Project agent command is not locally trusted yet. Approve it in Studio (Agent tab) or launch Sekans with --trust.")
+    }
+    let .Some(agent) = cfg.raw.agent else { fail sekans.util.err("Missing agent configuration") }
+    let seconds = timeout_seconds(agent.timeout_secs)
+    let cmd = std.sys.command(agent.command[0])
+    for i in 1..agent.command.len() { cmd.args.push(agent.command[i].clone()) }
+    cmd.cwd = cfg.project_root.clone()
+    cmd.env = .Some(dispatch_env(cfg.project_root, screen, title, mcp_url))
+    cmd.timeout_ns = seconds * 1000000000
+    let stdout = Capture {}
+    let stderr = Capture {}
+    let exit = run_agent(cmd, prompt, seconds, mut stdout, mut stderr)?
+    let out = sekans.redact.redact_text_truncated(std.text.from_utf8_lossy(stdout.bytes.view_of()), stdout.truncated)
+    let err = sekans.redact.redact_text_truncated(std.text.from_utf8_lossy(stderr.bytes.view_of()), stderr.truncated)
+    if exit != std.sys.Exit.Code(0) {
+        let reason = match exit {
+            .Code(code) => "exit status: $code",
+            .Signal(sig) => "signal: $sig",
+            .Unknown => "unknown status",
+        }
+        let message = "Agent command `${cmd.program}` exited with $reason"
+        if stderr.truncated || stdout.truncated { message.push(" (output truncated)") }
+        let detail = if err.trim().is_empty() { out.trim() } else { err.trim() }
+        if !detail.is_empty() { message.push(": ${sekans.util.take_chars(detail, 320)}") }
+        fail sekans.util.err(move message)
+    }
+    let summary = ""
+    for line in out.lines() {
+        if !line.trim().is_empty() {
+            summary = sekans.util.take_chars(line.trim(), 180)
+            break
+        }
+    }
+    let link: Option<str> = if summary.starts_with("https://") || summary.starts_with("http://") {
+        Option.Some(summary.clone())
+    } else { Option.None }
+    let id = sekans.util.uuid_v4()
+    DispatchResult { task_id: "cmd-${id[0..8]}", link, summary, adapter: status.label }
+}

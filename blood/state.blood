@@ -1,0 +1,327 @@
+namespace sekans.state
+
+priv fn clean_text(value: Option<str>, limit: u64) -> Option<str> {
+    let .Some(s) = value else { return .None }
+    let text = sekans.util.take_chars(sekans.redact.redact_text(s.trim()), limit)
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+priv fn clean_url(value: Option<str>) -> Option<str> {
+    let .Some(s) = value else { return .None }
+    let url = sekans.redact.sanitize_url(s)
+    if url.is_empty() { .None } else { .Some(move url) }
+}
+
+priv fn coord(value: Option<f64>) -> Option<f64> {
+    let .Some(n) = value else { return .None }
+    if !std.f64.is_finite(n) { return .None }
+    .Some(if n < 0.0 { 0.0 } else if n > 1.0 { 1.0 } else { n })
+}
+
+priv fn clean_history(items: Vec<str>, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if out.len() == 16 { break }
+        out.push(sekans.util.take_chars(sekans.redact.redact_text(item), limit))
+    }
+    out
+}
+
+pub fn sanitize_pin(mut pin: sekans.types.Pin) needs { std.sys.Random } {
+    if !sekans.util.is_valid_pin_id(pin.id) {
+        pin.id = sekans.util.uuid_v4()
+    }
+    pin.note = sekans.redact.redact_text(pin.note.trim())
+    pin.x = coord(pin.x)
+    pin.y = coord(pin.y)
+    pin.selector = clean_text(pin.selector, 280)
+    pin.element_tag = clean_text(pin.element_tag, 64)
+    pin.element_text = clean_text(pin.element_text, 240)
+    pin.component_stack = clean_text(pin.component_stack, 400)
+    pin.component_props = clean_text(pin.component_props, 400)
+    pin.source_location = clean_text(pin.source_location, 280)
+    pin.html_snippet = clean_text(pin.html_snippet, 800)
+    pin.viewport = clean_text(pin.viewport, 64)
+    pin.page_url = clean_url(pin.page_url)
+    pin.forgejo_issue_url = clean_url(pin.forgejo_issue_url)
+    pin.agent_task_link = clean_url(pin.agent_task_link)
+    pin.breadcrumbs = clean_history(pin.breadcrumbs, 200)
+    pin.failed_requests = clean_history(pin.failed_requests, 260)
+}
+
+pub fn new_pin(input: sekans.types.NewPinInput) -> sekans.types.Pin needs { std.sys.Random, std.sys.Clock } {
+    let pin = sekans.types.Pin {
+        id: sekans.util.uuid_v4(),
+        screen_id: input.screen_id.clone(),
+        note: input.note.clone(),
+        x: input.x,
+        y: input.y,
+        selector: input.selector.clone(),
+        element_tag: input.element_tag.clone(),
+        element_text: input.element_text.clone(),
+        component_stack: input.component_stack.clone(),
+        component_props: input.component_props.clone(),
+        source_location: input.source_location.clone(),
+        html_snippet: input.html_snippet.clone(),
+        page_url: input.page_url.clone(),
+        viewport: input.viewport.clone(),
+        breadcrumbs: input.breadcrumbs.clone(),
+        failed_requests: input.failed_requests.clone(),
+        created_at: sekans.util.utc_now_rfc3339(),
+    }
+    sanitize_pin(mut pin)
+    pin
+}
+
+// Keep aliases and missing-field defaults local to the on-disk format.
+@derive(std.Json)
+priv struct PinJson {
+    id: str,
+    screen_id: str,
+    note: str,
+    @std.Json(default: true) x: Option<f64>,
+    @std.Json(default: true) y: Option<f64>,
+    @std.Json(default: true) selector: Option<str>,
+    @std.Json(default: true) element_tag: Option<str>,
+    @std.Json(default: true) element_text: Option<str>,
+    @std.Json(default: true) component_stack: Option<str>,
+    @std.Json(default: true) component_props: Option<str>,
+    @std.Json(default: true) source_location: Option<str>,
+    @std.Json(default: true) html_snippet: Option<str>,
+    @std.Json(default: true) page_url: Option<str>,
+    @std.Json(default: true) viewport: Option<str>,
+    @std.Json(default: true) breadcrumbs: Vec<str>,
+    @std.Json(default: true) failed_requests: Vec<str>,
+    @std.Json(default: true) resolved: bool,
+    @std.Json(default: true) forgejo_issue_url: Option<str>,
+    @std.Json(default: true) forgejo_issue_number: Option<u64>,
+    @std.Json(default: true, alias: "t3_thread_id") agent_task_id: Option<str>,
+    @std.Json(default: true, alias: "t3_thread_link") agent_task_link: Option<str>,
+    created_at: str,
+}
+
+priv fn encode_pin(x: sekans.types.Pin) -> PinJson {
+    PinJson {
+        id: x.id.clone(),
+        screen_id: x.screen_id.clone(),
+        note: x.note.clone(),
+        x: x.x,
+        y: x.y,
+        selector: x.selector.clone(),
+        element_tag: x.element_tag.clone(),
+        element_text: x.element_text.clone(),
+        component_stack: x.component_stack.clone(),
+        component_props: x.component_props.clone(),
+        source_location: x.source_location.clone(),
+        html_snippet: x.html_snippet.clone(),
+        page_url: x.page_url.clone(),
+        viewport: x.viewport.clone(),
+        breadcrumbs: x.breadcrumbs.clone(),
+        failed_requests: x.failed_requests.clone(),
+        resolved: x.resolved,
+        forgejo_issue_url: x.forgejo_issue_url.clone(),
+        forgejo_issue_number: x.forgejo_issue_number,
+        agent_task_id: x.agent_task_id.clone(),
+        agent_task_link: x.agent_task_link.clone(),
+        created_at: x.created_at.clone(),
+    }
+}
+
+priv fn decode_pin(move x: PinJson) -> sekans.types.Pin {
+    sekans.types.Pin {
+        id: x.id,
+        screen_id: x.screen_id,
+        note: x.note,
+        x: x.x,
+        y: x.y,
+        selector: x.selector,
+        element_tag: x.element_tag,
+        element_text: x.element_text,
+        component_stack: x.component_stack,
+        component_props: x.component_props,
+        source_location: x.source_location,
+        html_snippet: x.html_snippet,
+        page_url: x.page_url,
+        viewport: x.viewport,
+        breadcrumbs: x.breadcrumbs,
+        failed_requests: x.failed_requests,
+        resolved: x.resolved,
+        forgejo_issue_url: x.forgejo_issue_url,
+        forgejo_issue_number: x.forgejo_issue_number,
+        agent_task_id: x.agent_task_id,
+        agent_task_link: x.agent_task_link,
+        created_at: x.created_at,
+    }
+}
+
+pub fn pin_to_json(x: sekans.types.Pin) -> str {
+    std.json.encode(encode_pin(x))
+}
+
+@derive(std.Json)
+priv struct AgentDispatchRecordJson {
+    id: str,
+    screen_id: str,
+    @std.Json(alias: "thread_id") task_id: str,
+    @std.Json(default: true) link: Option<str>,
+    title: str,
+    prompt: str,
+    pin_count: u64,
+    @std.Json(default: true) adapter: Option<str>,
+    created_at: str,
+}
+
+priv fn encode_dispatch(x: sekans.types.AgentDispatchRecord) -> AgentDispatchRecordJson {
+    AgentDispatchRecordJson {
+        id: x.id.clone(),
+        screen_id: x.screen_id.clone(),
+        task_id: x.task_id.clone(),
+        link: x.link.clone(),
+        title: x.title.clone(),
+        prompt: x.prompt.clone(),
+        pin_count: x.pin_count,
+        adapter: x.adapter.clone(),
+        created_at: x.created_at.clone(),
+    }
+}
+
+priv fn decode_dispatch(move x: AgentDispatchRecordJson) -> sekans.types.AgentDispatchRecord {
+    sekans.types.AgentDispatchRecord {
+        id: x.id,
+        screen_id: x.screen_id,
+        task_id: x.task_id,
+        link: x.link,
+        title: x.title,
+        prompt: x.prompt,
+        pin_count: x.pin_count,
+        adapter: x.adapter,
+        created_at: x.created_at,
+    }
+}
+
+pub fn dispatch_to_json(x: sekans.types.AgentDispatchRecord) -> str {
+    std.json.encode(encode_dispatch(x))
+}
+
+@derive(Copy, std.Json, std.Default)
+@std.Json(rename_all: "snake_case")
+priv enum StatusJson {
+    @std.Default(default) Pending,
+    Flagged,
+    Approved,
+}
+
+@derive(std.Json)
+priv struct ReviewJson {
+    @std.Json(default: true) status: StatusJson,
+    @std.Json(default: true) checks: Map<str, bool>,
+    @std.Json(default: true) updated_at: Option<str>,
+}
+
+@derive(std.Json)
+priv struct StateJson {
+    @std.Json(default: true) reviews: Map<str, ReviewJson>,
+    @std.Json(default: true) pins: Vec<PinJson>,
+    @std.Json(default: true, alias: "t3_launches") agent_dispatches: Vec<AgentDispatchRecordJson>,
+}
+
+priv fn encode_review(review: sekans.types.ScreenReview) -> ReviewJson {
+    let checks: Map<str, bool> = Map.new()
+    for (key, value) in review.checks.entries() {
+        checks.insert("$key", value)
+    }
+    let status: StatusJson = match review.status {
+        .Pending => .Pending,
+        .Flagged => .Flagged,
+        .Approved => .Approved,
+    }
+    ReviewJson { status, checks, updated_at: review.updated_at.clone() }
+}
+
+pub fn review_to_json(review: sekans.types.ScreenReview) -> str {
+    std.json.encode(encode_review(review))
+}
+
+priv fn encode_state(state: sekans.types.SekansState) -> StateJson {
+    let reviews: Map<str, ReviewJson> = Map.new()
+    for (key, review) in state.reviews.entries() {
+        reviews.insert(key.clone(), encode_review(review))
+    }
+    StateJson {
+        reviews,
+        pins: state.pins.map { p => encode_pin(p) },
+        agent_dispatches: state.agent_dispatches.map { d => encode_dispatch(d) },
+    }
+}
+
+pub fn state_to_json(state: sekans.types.SekansState) -> str {
+    std.json.encode(encode_state(state))
+}
+
+pub fn state_to_json_pretty(state: sekans.types.SekansState) -> str {
+    std.json.encode_pretty(encode_state(state))
+}
+
+priv fn validate_time(value: str) fails { sekans.util.SekansError } {
+    let _ = std.time.parse_rfc3339(value) catch {
+        std.Malformed { .. } => fail sekans.util.err("Invalid timestamp in state JSON")
+    }
+}
+
+pub fn state_from_json(raw: str) -> sekans.types.SekansState fails { sekans.util.SekansError } {
+    let data: StateJson = std.json.decode(raw) catch {
+        e => fail sekans.util.err("Invalid state JSON: ${e.format()}")
+    }
+    let state = sekans.types.SekansState {}
+    for (key, review) in data.reviews.entries() {
+        let status: sekans.types.ScreenStatus = match review.status {
+            .Pending => .Pending,
+            .Flagged => .Flagged,
+            .Approved => .Approved,
+        }
+        let checks: Map<u64, bool> = Map.new()
+        for (index, checked) in review.checks.entries() {
+            let n = std.num.parse_u64(index) catch {
+                std.Malformed { .. } => fail sekans.util.err("Invalid checklist index"),
+                std.Overflow { .. } => fail sekans.util.err("Checklist index out of range"),
+            }
+            checks.insert(n, checked)
+        }
+        if review.updated_at is .Some(ts) { validate_time(ts)? }
+        state.reviews.insert(key.clone(), sekans.types.ScreenReview { status, checks, updated_at: review.updated_at.clone() })
+    }
+    for pin in move data.pins {
+        validate_time(pin.created_at)?
+        state.pins.push(decode_pin(move pin))
+    }
+    for item in move data.agent_dispatches {
+        validate_time(item.created_at)?
+        state.agent_dispatches.push(decode_dispatch(move item))
+    }
+    state
+}
+
+pub fn load_state(path: str) -> sekans.types.SekansState needs { std.sys.Fs, std.sys.Random } fails { sekans.util.SekansError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return sekans.types.SekansState {},
+        std.sys.IoError { .. } => fail sekans.util.err("Failed to read state file: $path"),
+        std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in state file: $path"),
+    }
+    let state = state_from_json(raw) catch {
+        sekans.util.SekansError { message } => fail sekans.util.err("$message ($path)")
+    }
+    for pin in mut state.pins {
+        sanitize_pin(mut pin)
+    }
+    for item in mut state.agent_dispatches {
+        item.title = sekans.redact.redact_text(item.title.trim())
+        item.prompt = sekans.redact.redact_text(item.prompt.trim())
+        item.link = clean_url(item.link)
+    }
+    state
+}
+
+pub fn save_state(state: sekans.types.SekansState, path: str) needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let bytes = std.bytes.of_str(state_to_json_pretty(state))
+    sekans.util.write_atomic_file(path, bytes.view_of())?
+}

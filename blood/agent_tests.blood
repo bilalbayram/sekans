@@ -1,0 +1,202 @@
+namespace sekans.agent
+
+priv fn screen_fixture() -> sekans.types.ScreenConfig {
+    sekans.types.ScreenConfig {
+        id: "home", group: "Main", title: "Home", target: "app", path: "/home?secret=1#frag", files: ["Home.tsx"],
+    }
+}
+
+priv fn config_fixture(root: str, argv: Vec<str>) -> sekans.types.ResolvedConfig {
+    sekans.types.ResolvedConfig {
+        raw: sekans.types.SekansConfig {
+            project: sekans.types.ProjectConfig { name: "Demo" },
+            agent: .Some(sekans.types.AgentConfig { command: argv.clone(), timeout_secs: .Some(2) }),
+        },
+        config_path: "", project_root: root.clone(), state_path: "", is_ephemeral: false,
+    }
+}
+
+test "trust fingerprints match SHA-256 vectors with embedded NUL separators" {
+    assert agent_command_fingerprint(["agent", "exec"]) == "54ba5921e0755f183285593319a744dabedef5b136e1e836c34733c6d69a0cc7"
+    assert agent_command_fingerprint(["agent exec"]) != agent_command_fingerprint(["agent", "exec"])
+    let forge = sekans.types.ForgejoConfig { base_url: " https://forge.test/// ", repo: " org/repo ", token_env: " TOKEN " }
+    assert forgejo_fingerprint(forge) == "4156149f2541cf9efd41f86345fed6f80a393a6200853a162dc47392a64c39e6"
+    assert TrustScope.from_str("forgejo") == Option.Some(TrustScope.Forgejo)
+    assert TrustScope.from_str("agent_command") == Option.Some(TrustScope.AgentCommand)
+    assert TrustScope.from_str("unknown").is_none()
+}
+
+test "trust path uses XDG and HOME fallbacks" {
+    let map = std.sys.EnvMap.from([("SEKANS_TRUST_STORE", " "), ("XDG_CONFIG_HOME", " /xdg "), ("HOME", "/home")])?
+    provide { std.sys.Env.Fixed(move map) } {
+        assert trust_store_path() == Option.Some("/xdg/sekans/trust.json")
+    }
+    let home = std.sys.EnvMap.from([("HOME", "/home")])?
+    provide { std.sys.Env.Fixed(move home) } {
+        assert trust_store_path() == Option.Some("/home/.config/sekans/trust.json")
+    }
+    provide { std.sys.Env.Empty } {
+        assert trust_store_path().is_none()
+    }
+}
+
+test "trust store isolates roots and scopes, rejects stale fingerprints and revokes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-trust-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let root = tmp.join("project")?
+        std.sys.Fs.make_dir_all(root)?
+        let alias = tmp.join("alias")?
+        std.sys.Fs.symlink(root, alias)?
+        let path = tmp.join("config/trust.json")?
+        let env = std.sys.EnvMap.from([("SEKANS_TRUST_STORE", " $path "), ("HOME", "/home")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert trust_store_path() == Option.Some(path.clone())
+            assert !is_trusted(root, .AgentCommand, "abc", false)
+            assert is_trusted(root, .AgentCommand, "abc", true)
+            assert !std.sys.Fs.exists(path)?
+            assert set_trust(root, .AgentCommand, "abc", "agent exec", true)?
+            assert std.sys.Fs.read_text(path)?.contains("$root::agent_command")
+            assert is_trusted(alias, .AgentCommand, "abc", false)
+            assert !is_trusted(root, .AgentCommand, "xyz", false)
+            assert !is_trusted("/elsewhere", .AgentCommand, "abc", false)
+            assert !is_trusted(root, .Forgejo, "abc", false)
+            assert set_trust(root, .Forgejo, "abc", "org/repo", true)?
+            assert !set_trust(root, .AgentCommand, "abc", "", false)?
+            assert !is_trusted(root, .AgentCommand, "abc", false)
+            assert is_trusted(root, .Forgejo, "abc", false)
+            std.sys.write_text(path, "{")?
+            assert !is_trusted(root, .Forgejo, "abc", false)
+        }
+    }
+}
+
+test "dispatch resolution defaults to MCP and gates configured commands" {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Empty } {
+            let cfg = config_fixture(".", ["/bin/sh", "-c", "echo hi"])
+            let status = resolve_dispatch_status(cfg, false)
+            assert status.configured && !status.available && !status.trusted
+            assert status.mode == "command" && status.label == "Agent CLI"
+            assert status.command_preview == Option.Some("/bin/sh -c echo hi")
+            assert resolve_dispatch_status(cfg, true).available
+            let failure = try {
+                let _ = dispatch_command(cfg, screen_fixture(), "", "", "", false)?
+                ""
+            } catch { sekans.util.SekansError { message } => message }
+            assert failure.contains("not locally trusted")
+            cfg.raw.agent = .None
+            let mcp = resolve_dispatch_status(cfg, true)
+            assert mcp.mode == "mcp_only" && mcp.label == "MCP" && !mcp.available && !mcp.configured
+            assert !resolve_dispatch_status(config_fixture(".", [" "]), true).configured
+            assert !resolve_dispatch_status(config_fixture(".", []), true).configured
+        }
+    }
+    assert timeout_seconds(.None) == 30
+    assert timeout_seconds(.Some(0)) == 1
+    assert timeout_seconds(.Some(400)) == 300
+}
+
+test "prompt contains sanitized context and target-specific verification" {
+    let pin = sekans.types.Pin {
+        id: "p", screen_id: "home", note: "password=example", created_at: "",
+        viewport: .Some("mobile"), page_url: .Some("https://site.test/home?key=1"),
+        component_stack: .Some("App"), component_props: .Some("size=large"), source_location: .Some("Home.tsx:5"),
+        selector: .Some("#save"), element_tag: .Some("button"), element_text: .Some(" Save "),
+        html_snippet: .Some("<button>Save</button>"), breadcrumbs: ["click"], failed_requests: ["500 POST /save"],
+    }
+    let prompt = format_agent_prompt("Demo", screen_fixture(), .Web, "http://localhost/mcp", .Some("  Fix  "), [pin.clone()], ["error"])
+    assert prompt.starts_with("# Sekans Visual Task: Home\n\n- **Project:** `Demo`\n- **Screen:** `Home` (`home`)\n- **Target:** `app` (Web)\n- **Route:** `/home`")
+    assert prompt.contains("## Related Source Files\n- `Home.tsx`\n\n## Instructions\nFix\n\n## Pinned UI Elements & Feedback\n### Pin 1 (id: `p`)")
+    assert prompt.contains("- **Note:** ${sekans.redact.redact_text(pin.note)}")
+    assert prompt.contains("- **Live URL:** `https://site.test/home`")
+    assert prompt.contains("- **Element:** `<button>`\n- **Text:** `Save`\n- **HTML:**\n```html\n<button>Save</button>\n```")
+    assert prompt.contains("  - click\n- **Failed Network Requests:**\n  - `500 POST /save`\n\n## Recent Console / Network Errors\n- error")
+    assert prompt.contains("sekans_navigate(screen_id=\"home\", reload=true)")
+    assert !prompt.contains("sekans_ios_inspect")
+    let ios = format_agent_prompt("Demo", screen_fixture(), .Ios, "mcp", .None, [], [])
+    assert ios.contains("sekans_ios_inspect(target=\"app\", capture_screenshot=true)")
+    assert !ios.contains("## Instructions") && !ios.contains("### Pin")
+}
+
+test "dispatch writes stdin, sets cwd, clears environment and returns first nonblank URL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-command-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let root = tmp.join("project")?
+        std.sys.Fs.make_dir_all(root)?
+        let script = r#"cat > prompt
+printf '%s\n' "$SEKANS_PROJECT_ROOT" "$SEKANS_MCP_URL" "$SEKANS_SCREEN_ID" "$SEKANS_SCREEN_PATH" "$SEKANS_TITLE" "$LC_TEST" "$PRIVATE" "$1" > info
+printf '\n  https://site.test/task/1  \nmore\n'"#
+        let cfg = config_fixture(root, ["/bin/sh", "-c", script, "sh", "a b"])
+        let env = std.sys.EnvMap.from([("PATH", "/bin:/usr/bin"), ("LC_TEST", "ok"), ("PRIVATE", "secret")])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let result = dispatch_command(cfg, screen_fixture(), "Title", "Hello\nSekans", "mcp", true)?
+            assert result.link == Option.Some("https://site.test/task/1")
+            assert result.summary == "https://site.test/task/1" && result.adapter == "Agent CLI"
+            assert result.task_id.starts_with("cmd-") && result.task_id.len() == 12
+            assert std.sys.Fs.read_text("$root/prompt")? == "Hello\nSekans"
+            assert std.sys.Fs.read_text("$root/info")? == "$root\nmcp\nhome\n/home\nTitle\nok\n\na b\n"
+        }
+    }
+}
+
+test "dispatch drains both streams while writing a large prompt and caps retained bytes" {
+    provide { std.sys.Host } {
+        let script = "printf 'first\\n'; head -c 180000 /dev/zero; head -c 150000 /dev/zero >&2; cat >/dev/null"
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", script]
+        cmd.timeout_ns = 5000000000
+        let out = Capture {}
+        let err = Capture {}
+        let exit = run_agent(cmd, std.text.repeat("a", 200000), 5, mut out, mut err)?
+        assert exit == std.sys.Exit.Code(0)
+        assert out.truncated && err.truncated && out.eof && err.eof
+        assert out.bytes.len() == 65536 && err.bytes.len() == 65536
+        assert out.bytes.to_str()?.starts_with("first\n")
+    }
+}
+
+priv fn dispatch_failure(cfg: sekans.types.ResolvedConfig) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    try {
+        let _ = dispatch_command(cfg, screen_fixture(), "", "", "", true)?
+        ""
+    } catch { sekans.util.SekansError { message } => message }
+}
+
+test "dispatch reports spawn failure, stderr priority and stdout fallback" {
+    provide { std.sys.Host } {
+        assert dispatch_failure(config_fixture(".", ["/no/such/sekans-binary"])).contains("Failed to spawn")
+        let failure = dispatch_failure(config_fixture(".", ["/bin/sh", "-c", "echo out; echo detail >&2; exit 9"]))
+        assert failure.ends_with("exit status: 9: detail")
+        assert dispatch_failure(config_fixture(".", ["/bin/sh", "-c", "echo fallback; exit 1"])).ends_with(": fallback")
+    }
+}
+
+test "dispatch kills and reaps a timed-out command group" {
+    provide { std.sys.Host } {
+        let cfg = config_fixture(".", [])
+        cfg.raw.agent = .Some(sekans.types.AgentConfig { command: ["/bin/sh", "-c", "sleep 10"], timeout_secs: .Some(0) })
+        let start = std.sys.Clock.now()
+        assert dispatch_failure(cfg).contains("timed out after 1s")
+        assert std.sys.Clock.now() - start < 5000000000
+    }
+}
+
+test "dispatch bounds summary and error by characters after redaction" {
+    provide { std.sys.Host } {
+        let text = std.text.repeat("ö", 450)
+        let cfg = config_fixture(".", ["/bin/sh", "-c", "cat"])
+        let result = dispatch_command(cfg, screen_fixture(), "", text, "", true)?
+        assert result.summary == sekans.util.take_chars(text, 180) && result.link.is_none()
+        let secret = "password=example"
+        let redacted = dispatch_command(cfg, screen_fixture(), "", secret, "", true)?
+        assert redacted.summary == sekans.redact.redact_text_truncated(secret, false)
+        let fail_cfg = config_fixture(".", ["/bin/sh", "-c", "echo '$text' >&2; exit 1"])
+        let failure = dispatch_failure(fail_cfg)
+        let snippet = sekans.util.take_chars(text, 320)
+        assert failure.ends_with(": $snippet")
+        let overflow = config_fixture(".", ["/bin/sh", "-c", "head -c 70000 /dev/zero; echo message >&2; exit 1"])
+        assert dispatch_failure(overflow).ends_with("(output truncated): message")
+    }
+}

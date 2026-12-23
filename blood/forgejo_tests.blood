@@ -1,0 +1,108 @@
+namespace sekans.forgejo
+
+priv fn fixture_config() -> sekans.types.ForgejoConfig {
+    sekans.types.ForgejoConfig {
+        base_url: "https://forge.test///", repo: "team/ui", labels: ["BUG", "missing", "Studio"],
+    }
+}
+
+priv fn fixture_screen() -> sekans.types.ScreenConfig {
+    sekans.types.ScreenConfig {
+        id: "home", title: "Home", group: "Main", target: "web", path: "/home?code=hidden#top",
+        files: ["Home.tsx", "Save.tsx"],
+    }
+}
+
+priv fn fixture_pin() -> sekans.types.Pin {
+    sekans.types.Pin {
+        id: "p", screen_id: "home", note: "Fix button\nMore details", created_at: "",
+        viewport: .Some("desktop"), page_url: .Some("https://site.test/home?token=hidden"),
+        component_stack: .Some("Home > Save"), source_location: .Some("Save.tsx:1"),
+        selector: .Some("#save"), element_text: .Some(" Save "),
+    }
+}
+
+test "issue markdown matches Studio and caps title and text by Unicode character" {
+    let screen = fixture_screen()
+    let pin = fixture_pin()
+    assert format_issue_title(screen, pin) == "[Sekans · Home] Fix button"
+    assert format_issue_body(screen, .Web, "https://fallback.test", pin) == r#"### Screen: `Home` (Main)
+- **Route:** `/home` (`web`)
+- **Viewport:** `desktop`
+- **Live URL:** `https://site.test/home`
+- **Component:** `Home > Save`
+- **Source:** `Save.tsx:1`
+- **Selector:** `#save`
+- **Element Text:** `Save`
+- **Related Files:** `Home.tsx`, `Save.tsx`
+
+### Feedback
+Fix button
+More details
+
+---
+*Created via Sekans Studio.*"#
+    pin.note = std.text.repeat("ç", 130)
+    pin.element_text = .Some(pin.note.clone())
+    pin.page_url = .None
+    let expected = std.text.repeat("ç", 72)
+    assert format_issue_title(screen, pin) == "[Sekans · Home] $expected"
+    let text = std.text.repeat("ç", 120)
+    let body = format_issue_body(screen, .Web, "https://fallback.test/home?code=hidden", pin)
+    assert body.contains("**Element Text:** `$text`")
+    assert body.contains("**Live URL:** `https://fallback.test/home`")
+    pin.note = "password=example"
+    assert format_issue_title(screen, pin) == "[Sekans · Home] ${sekans.redact.redact_text(pin.note)}"
+}
+
+test "Forgejo maps labels in configured order and sends authenticated JSON" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let api = "https://forge.test/api/v1/repos/team/ui"
+        http.ClientStubCtrl.on(.Get, .Url("$api/labels?limit=100"), 200, r#"[{"name":"studio","id":9},{"name":"Bug","id":4},{"name":"bug","id":22}]"#)
+        http.ClientStubCtrl.on(.Post, .Url("$api/issues"), 201, r#"{"number":42,"html_url":"https://forge.test/team/ui/issues/42?x=1#top"}"#)
+        let result = create_issue(fixture_config(), "abc", fixture_screen(), .Web, "", fixture_pin())?
+        assert result.number == 42 && result.url == "https://forge.test/team/ui/issues/42"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2
+        for req in requests { assert req.headers.get("Authorization") == Option.Some("token abc") }
+        let .Json(data) = requests[1].body else { assert false; return }
+        let payload: IssueRequest = std.json.decode(data)?
+        assert payload.title == format_issue_title(fixture_screen(), fixture_pin())
+        assert payload.body == format_issue_body(fixture_screen(), .Web, "", fixture_pin())
+        assert payload.labels.len() == 2 && payload.labels[0] == 4 && payload.labels[1] == 9
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "Forgejo omits labels after unsuccessful or malformed label responses" {
+    for status in [403u16, 200u16] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let labels = if status == 403 { r#"[{"name":"Bug","id":4}]"# } else { r#"[{"id":"bad"}]"# }
+            http.ClientStubCtrl.on_get("/api/v1/repos/team/ui/labels", status, labels)
+            http.ClientStubCtrl.on_post("/api/v1/repos/team/ui/issues", 201, r#"{"number":1,"html_url":"https://forge.test/1"}"#)
+            let result = create_issue(fixture_config(), "abc", fixture_screen(), .Web, "", fixture_pin())?
+            assert result.number == 1
+            let requests = http.ClientStubCtrl.requests()
+            assert requests.len() == 2
+            let .Json(data) = requests[1].body else { assert false; return }
+            assert !data.contains(r#""labels""#)
+        }
+    }
+}
+
+test "Forgejo skips unconfigured labels and rejects HTTP and malformed issue responses" {
+    let cfg = fixture_config()
+    cfg.labels = []
+    for status in [422u16, 201u16] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+            http.ClientStubCtrl.on_post("/api/v1/repos/team/ui/issues", status, "invalid")
+            let failure = try {
+                let _ = create_issue(cfg, "abc", fixture_screen(), .Web, "", fixture_pin())?
+                ""
+            } catch { sekans.util.SekansError { message } => message }
+            assert http.ClientStubCtrl.request_count() == 1
+            if status == 422 { assert failure.contains("Forgejo HTTP 422") }
+            else { assert failure.contains("Failed to parse Forgejo response") }
+        }
+    }
+}

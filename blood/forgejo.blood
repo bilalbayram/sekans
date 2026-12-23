@@ -1,0 +1,115 @@
+namespace sekans.forgejo
+
+pub fn normalized_base_url(raw: str) -> str {
+    let base = raw.trim()
+    let end = base.len()
+    while end > 0 && base.byte(end - 1) == 47 {
+        end -= 1
+    }
+    base[0..end].clone()
+}
+
+@derive(std.Eq, std.Show)
+pub struct ForgejoIssueResult {
+    pub number: u64,
+    pub url: str,
+}
+
+@derive(std.Json)
+priv struct Label {
+    id: u64,
+    name: str,
+}
+
+@derive(std.Json)
+priv struct IssueRequest {
+    title: str,
+    body: str,
+    @std.Json(omit_empty: true) labels: Vec<u64>,
+}
+
+@derive(std.Json)
+priv struct CreatedIssue {
+    number: u64,
+    html_url: str,
+}
+
+pub fn format_issue_title(screen: sekans.types.ScreenConfig, pin: sekans.types.Pin) -> str {
+    let lines = pin.note.lines()
+    let first = if pin.note.is_empty() || lines.is_empty() { "Screen feedback" } else { lines[0].clone() }
+    let short = sekans.util.take_chars(sekans.redact.redact_text(first), 72)
+    "[Sekans · ${screen.title}] $short"
+}
+
+// The route annotation uses the configured target name for both web and iOS.
+pub fn format_issue_body(screen: sekans.types.ScreenConfig, _target_kind: sekans.types.TargetKind, live_url: str, pin: sekans.types.Pin) -> str {
+    let body = "### Screen: `${screen.title}` (${screen.group})"
+    body.push("\n- **Route:** `${sekans.redact.sanitize_url(screen.path)}` (`${screen.target}`)")
+    if pin.viewport is .Some(vp) { body.push("\n- **Viewport:** `$vp`") }
+    let url = match pin.page_url {
+        .Some(page) => sekans.redact.sanitize_url(page),
+        .None => sekans.redact.sanitize_url(live_url),
+    }
+    if !url.is_empty() { body.push("\n- **Live URL:** `$url`") }
+    if pin.component_stack is .Some(comp) {
+        if !comp.trim().is_empty() { body.push("\n- **Component:** `${sekans.redact.redact_text(comp)}`") }
+    }
+    if pin.source_location is .Some(loc) {
+        if !loc.trim().is_empty() { body.push("\n- **Source:** `$loc`") }
+    }
+    if pin.selector is .Some(sel) { body.push("\n- **Selector:** `$sel`") }
+    if pin.element_text is .Some(text) {
+        if !text.trim().is_empty() {
+            let snippet = sekans.util.take_chars(sekans.redact.redact_text(text.trim()), 120)
+            body.push("\n- **Element Text:** `$snippet`")
+        }
+    }
+    if !screen.files.is_empty() {
+        let files = screen.files.map { file => "`$file`" }
+        body.push("\n- **Related Files:** ${std.text.join(files, ", ")}")
+    }
+    body.push("\n\n### Feedback\n${sekans.redact.redact_text(pin.note)}\n\n---\n*Created via Sekans Studio.*")
+    body
+}
+
+priv fn send(move req: http.ClientRequest, token: str, failure: str) -> http.ClientResponse needs { http.Client } fails { sekans.util.SekansError } {
+    let authed = http.ClientRequest.with_header(move req, "Authorization", "token $token") catch {
+        _ => fail sekans.util.err("Invalid Forgejo authorization header")
+    }
+    http.Client.execute(authed) catch { _ => fail sekans.util.err(failure.clone()) }
+}
+
+priv fn label_ids(api: str, token: str, labels: Vec<str>) -> Vec<u64> needs { http.Client } fails { sekans.util.SekansError } {
+    if labels.is_empty() { return [] }
+    let resp = send(http.ClientRequest.get("$api/labels?limit=100"), token, "Failed to fetch Forgejo labels")?
+    if !resp.is_ok() { return [] }
+    let existing: Vec<Label> = std.json.decode_bytes(resp.bytes()) catch { std.json.Bad { .. } => return [] }
+    let ids: Vec<u64> = []
+    for wanted in labels {
+        let key = sekans.util.to_ascii_lower(wanted)
+        for label in existing {
+            if sekans.util.to_ascii_lower(label.name) == key {
+                ids.push(label.id)
+                break
+            }
+        }
+    }
+    ids
+}
+
+pub fn create_issue(cfg: sekans.types.ForgejoConfig, token: str, screen: sekans.types.ScreenConfig, target_kind: sekans.types.TargetKind, live_url: str, pin: sekans.types.Pin) -> ForgejoIssueResult needs { http.Client } fails { sekans.util.SekansError } {
+    let api = "${normalized_base_url(cfg.base_url)}/api/v1/repos/${cfg.repo.trim()}"
+    let payload = IssueRequest {
+        title: format_issue_title(screen, pin),
+        body: format_issue_body(screen, target_kind, live_url, pin),
+        labels: label_ids(api, token, cfg.labels)?,
+    }
+    let req = http.ClientRequest.post("$api/issues").with_json(payload)
+    let resp = send(move req, token, "Failed to send Forgejo issue request")?
+    if !resp.is_ok() {
+        let text = std.text.from_utf8_lossy(resp.bytes())
+        fail sekans.util.err("Forgejo HTTP ${resp.status}: ${sekans.redact.redact_text(text)}")
+    }
+    let issue: CreatedIssue = resp.json() catch { _ => fail sekans.util.err("Failed to parse Forgejo response") }
+    ForgejoIssueResult { number: issue.number, url: sekans.redact.sanitize_url(issue.html_url) }
+}
