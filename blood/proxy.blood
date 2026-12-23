@@ -1,0 +1,2929 @@
+namespace sekans.proxy
+
+pub const MAX_REQUEST_BODY_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const MAX_HEAD_BYTES: u64 = 128u64 * 1024u64
+priv const MAX_DECOMPRESSED_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const POLL_TICK_NS: u64 = 20_000_000u64
+priv const IO_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const RECV_CHUNK_BYTES: u64 = 32u64 * 1024u64
+
+// =========================================================================
+// Public Types
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub struct UpstreamUrl {
+    pub scheme: str,
+    pub host: str,
+    pub port: u16,
+    pub host_header: str,
+    pub base_no_slash: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProxyConfig {
+    pub target: str,
+    pub upstream_url: str,
+    pub studio_port: u16,
+    pub bind_port: u16,
+    pub capture_response_body: bool,
+}
+
+pub linear struct BoundProxy {
+    pub listener: std.os.Fd,
+    pub port: u16,
+    pub info: sekans.types.ProxyInfo,
+    pub cfg: ProxyConfig,
+}
+
+// =========================================================================
+// Pure String / URL / Header / HTML / Compression Helpers
+// =========================================================================
+
+priv fn trim_trailing_slashes(raw: str) -> str {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    while end > 0u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ascii_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn find_first_ascii_ws(s: str) -> Option<u64> {
+    for i in 0..s.len() {
+        if is_ascii_ws(s.byte(i)) {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn find_byte_from(s: str, needle: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == needle {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn rfind_byte_in(s: str, needle: u8) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 {
+        return Option.None
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn rfind_ascii_ci(haystack: str, needle_lower: str) -> Option<u64> {
+    let hlen = haystack.len()
+    let nlen = needle_lower.len()
+    if nlen == 0u64 {
+        return Option.Some(hlen)
+    }
+    if nlen > hlen {
+        return Option.None
+    }
+    let pos = hlen - nlen
+    loop (p: u64 = pos) {
+        let matched = for j in 0..nlen {
+            if ascii_lower_byte(haystack.byte(p + j)) != needle_lower.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            break Option.Some(p)
+        }
+        if p == 0u64 {
+            break Option.None
+        }
+        continue(p - 1u64)
+    }
+}
+
+priv fn parse_port_str(raw: str) -> u16 fails { sekans.util.SekansError } {
+    if raw.is_empty() {
+        fail sekans.util.err("Empty port in upstream URL")
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail sekans.util.err("Invalid port in upstream URL: $raw")
+        }
+    }
+    let parsed = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => fail sekans.util.err("Invalid port in upstream URL: $raw"),
+        std.Overflow { .. } => fail sekans.util.err("Port out of range in upstream URL: $raw"),
+    }
+    if parsed == 0u64 || parsed > 65535u64 {
+        fail sekans.util.err("Port out of range in upstream URL: $raw")
+    }
+    parsed.to_u16()
+}
+
+pub fn parse_upstream_url(raw: str) -> UpstreamUrl fails { sekans.util.SekansError } {
+    let base_no_slash = trim_trailing_slashes(raw)
+    if base_no_slash.is_empty() {
+        fail sekans.util.err("Upstream URL cannot be empty")
+    }
+    let lower = sekans.util.to_ascii_lower(base_no_slash)
+    let scheme = ""
+    let default_port: u16 = 80u16
+    let rest_start: u64 = 0u64
+    if lower.starts_with("http://") {
+        scheme = "http"
+        default_port = 80u16
+        rest_start = 7u64
+    } else if lower.starts_with("https://") {
+        scheme = "https"
+        default_port = 443u16
+        rest_start = 8u64
+    } else {
+        fail sekans.util.err("Unsupported upstream URL scheme (expected http:// or https://): $raw")
+    }
+
+    let rest = base_no_slash[rest_start..base_no_slash.len()].clone()
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            auth_end = i
+            break
+        }
+    }
+    let raw_authority = rest[0..auth_end].clone()
+    if raw_authority.is_empty() {
+        fail sekans.util.err("Missing host in upstream URL: $raw")
+    }
+
+    // Strip optional userinfo@ from authority
+    let authority = match rfind_byte_in(raw_authority, 64u8) {
+        .Some(at_idx) => raw_authority[(at_idx + 1u64)..raw_authority.len()].clone(),
+        .None => raw_authority,
+    }
+    if authority.is_empty() {
+        fail sekans.util.err("Missing host after userinfo in upstream URL: $raw")
+    }
+
+    let host = ""
+    let port: u16 = default_port
+    let has_explicit_port = false
+    let is_ipv6 = false
+
+    if authority.byte(0u64) == 91u8 {
+        // Bracketed IPv6 literal: [::1] or [::1]:3000
+        let .Some(close_idx) = find_byte_from(authority, 93u8, 1u64) else {
+            fail sekans.util.err("Unclosed IPv6 bracket in upstream URL: $raw")
+        }
+        host = authority[1u64..close_idx].clone()
+        if host.is_empty() {
+            fail sekans.util.err("Empty IPv6 host in upstream URL: $raw")
+        }
+        is_ipv6 = true
+        let after = close_idx + 1u64
+        if after < authority.len() {
+            if authority.byte(after) != 58u8 {
+                fail sekans.util.err("Invalid characters after IPv6 host in upstream URL: $raw")
+            }
+            port = parse_port_str(authority[(after + 1u64)..authority.len()].clone())?
+            has_explicit_port = true
+        }
+    } else {
+        match rfind_byte_in(authority, 58u8) {
+            .Some(colon_idx) => {
+                host = authority[0..colon_idx].clone()
+                if host.is_empty() {
+                    fail sekans.util.err("Missing host before port in upstream URL: $raw")
+                }
+                port = parse_port_str(authority[(colon_idx + 1u64)..authority.len()].clone())?
+                has_explicit_port = true
+            },
+            .None => {
+                host = authority
+            },
+        }
+    }
+
+    // Validate host has no whitespace or control characters
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail sekans.util.err("Invalid character in upstream host: $raw")
+        }
+    }
+
+    let formatted_host = if is_ipv6 { "[$host]" } else { host.clone() }
+    let host_header = if has_explicit_port && port != default_port {
+        "$formatted_host:${std.text.show(port)}"
+    } else {
+        formatted_host
+    }
+
+    UpstreamUrl {
+        scheme,
+        host,
+        port,
+        host_header,
+        base_no_slash,
+    }
+}
+
+priv fn upstream_base_path(u: UpstreamUrl) -> str {
+    let prefix_len: u64 = if u.scheme == "https" { 8u64 } else { 7u64 }
+    if u.base_no_slash.len() <= prefix_len {
+        return ""
+    }
+    let rest = u.base_no_slash[prefix_len..u.base_no_slash.len()].clone()
+    match find_byte_from(rest, 47u8, 0u64) {
+        .Some(slash_idx) => {
+            let tail = rest[slash_idx..rest.len()].clone()
+            let end = tail.len()
+            for i in 0..tail.len() {
+                let b = tail.byte(i)
+                if b == 63u8 || b == 35u8 {
+                    end = i
+                    break
+                }
+            }
+            tail[0..end].clone()
+        },
+        .None => "",
+    }
+}
+
+priv fn append_csp_source(sources: str, origin: str) -> str {
+    let tokens = split_ascii_ws(sources)
+    let parts: Vec<str> = []
+    let has_origin = false
+    for tok in tokens {
+        if sekans.util.to_ascii_lower(tok) != "'none'" {
+            if tok == origin {
+                has_origin = true
+            }
+            parts.push(tok.clone())
+        }
+    }
+    if !has_origin {
+        parts.push(origin.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+/// Relaxes an upstream Content-Security-Policy just enough so Sekans Studio can
+/// frame the proxied app and load the injected `<script src="<studio_origin>/__sekans/bridge.js">`.
+/// Handles `script-src-elem`, `script-src`, and `default-src`-only fallback policies.
+pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
+    let directives: Vec<str> = []
+    let has_script_src = false
+    let has_script_src_elem = false
+    let default_src_sources: Option<str> = Option.None
+
+    let raw_parts = csp.split(";")
+    for raw in raw_parts {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let name = ""
+        let rest = ""
+        match find_first_ascii_ws(trimmed) {
+            .Some(ws_idx) => {
+                name = trimmed[0..ws_idx].clone()
+                rest = trimmed[(ws_idx + 1u64)..trimmed.len()].trim()
+            },
+            .None => {
+                name = trimmed.clone()
+                rest = ""
+            },
+        }
+        let lower = sekans.util.to_ascii_lower(name)
+        if lower == "frame-ancestors" {
+            continue
+        } else if lower == "script-src-elem" {
+            has_script_src_elem = true
+            let updated = append_csp_source(rest, studio_origin)
+            directives.push("$name $updated")
+        } else if lower == "script-src" {
+            has_script_src = true
+            let updated = append_csp_source(rest, studio_origin)
+            directives.push("$name $updated")
+        } else if lower == "default-src" {
+            default_src_sources = Option.Some(rest)
+            directives.push(trimmed)
+        } else {
+            directives.push(trimmed)
+        }
+    }
+
+    if !has_script_src_elem && !has_script_src {
+        if default_src_sources is .Some(default_sources) {
+            let derived = append_csp_source(default_sources, studio_origin)
+            directives.push("script-src-elem $derived")
+        }
+    }
+
+    directives.push("frame-ancestors 'self' $studio_origin")
+    std.text.join(directives, "; ")
+}
+
+/// Removes standalone `Secure` attribute (case-insensitive) from a `Set-Cookie` header value
+/// while preserving all other attributes and their spacing.
+pub fn strip_cookie_secure(cookie_val: str) -> str {
+    let parts = cookie_val.split(";")
+    let kept: Vec<str> = []
+    for part in parts {
+        if sekans.util.to_ascii_lower(part.trim()) != "secure" {
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, ";")
+}
+
+/// Rewrites an absolute upstream `Location` URL prefix to `proxy_origin`.
+pub fn rewrite_location(loc: str, upstream_base: str, proxy_origin: str) -> str {
+    let base = trim_trailing_slashes(upstream_base)
+    let proxy = trim_trailing_slashes(proxy_origin)
+    if base.is_empty() {
+        return loc.clone()
+    }
+    if loc == base {
+        return proxy
+    }
+    if loc.starts_with(base) && loc.len() > base.len() {
+        let next = loc.byte(base.len())
+        if next == 47u8 || next == 63u8 || next == 35u8 {
+            let tail = loc[base.len()..loc.len()].clone()
+            return "$proxy$tail"
+        }
+    }
+    loc.clone()
+}
+
+/// Injects the Sekans bridge `<script>` tag before the last case-insensitive `</body>`
+/// or appends it when `</body>` is absent.
+pub fn inject_bridge_into_html(html: str, studio_origin: str) -> str {
+    let script_tag = "<script data-sekans-bridge=\"1\" src=\"$studio_origin/__sekans/bridge.js\" defer></script>"
+    match rfind_ascii_ci(html, "</body>") {
+        .Some(idx) => {
+            let out = std.bytes.Bytes.with_capacity(html.len() + script_tag.len())
+            out.push_str(html[0..idx].clone())
+            out.push_str(script_tag)
+            out.push_str(html[idx..html.len()].clone())
+            out.to_str() catch { std.Malformed { .. } => "$html$script_tag" }
+        },
+        .None => "$html$script_tag",
+    }
+}
+
+priv fn decompress_gzip_bytes(raw: [u8]) -> Vec<u8> fails { sekans.util.SekansError } {
+    if raw.len == 0u64 {
+        return []
+    }
+    let dec = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: MAX_DECOMPRESSED_BYTES },
+    )
+    let out: Vec<u8> = []
+    let _ = dec.push_bounded(raw, 0u64, mut out) catch {
+        err => fail sekans.util.err("Failed to decompress gzip response body: ${std.text.show(err)}")
+    }
+    let _ = dec.finish(mut out) catch {
+        err => fail sekans.util.err("Failed to finish gzip response body: ${std.text.show(err)}")
+    }
+    out
+}
+
+priv fn decompress_deflate_bytes(raw: [u8]) -> Vec<u8> fails { sekans.util.SekansError } {
+    if raw.len == 0u64 {
+        return []
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: MAX_DECOMPRESSED_BYTES,
+        max_blocks: std.u64.MAX,
+        size_hint: 0u64,
+    }
+    let zlib_res: Result<Vec<u8>, std.compress.deflate.Error> = try {
+        Result<Vec<u8>, std.compress.deflate.Error>.Ok(std.compress.deflate.inflate_zlib(raw, opts)?)
+    } catch {
+        e => Result<Vec<u8>, std.compress.deflate.Error>.Err(e),
+    }
+    match move zlib_res {
+        .Ok(decoded) => decoded,
+        .Err(_) => {
+            std.compress.deflate.inflate_raw(raw, MAX_DECOMPRESSED_BYTES) catch {
+                e => fail sekans.util.err("Failed to decompress deflate response body: ${std.text.show(e)}")
+            }
+        },
+    }
+}
+
+/// Decompresses an upstream HTTP response body according to `Content-Encoding`.
+/// Supports `gzip` (and `x-gzip`) via `std.compress.gzip.Decoder`, `deflate` (zlib then raw fallback),
+/// and `identity`/empty passthrough.
+pub fn decompress_response_body(content_encoding: str, raw: [u8]) -> Vec<u8> fails { sekans.util.SekansError } {
+    let parts = content_encoding.split(",")
+    let codings: Vec<str> = []
+    for part in parts {
+        let enc = sekans.util.to_ascii_lower(part.trim())
+        if !enc.is_empty() && enc != "identity" {
+            codings.push(enc)
+        }
+    }
+    if codings.is_empty() {
+        let out: Vec<u8> = Vec.with_capacity(raw.len)
+        out.push_bytes(raw)
+        return out
+    }
+    if raw.len == 0u64 {
+        return []
+    }
+    let cur: Vec<u8> = Vec.with_capacity(raw.len)
+    cur.push_bytes(raw)
+    // Decode in reverse application order per RFC 9110 §8.4
+    let idx = codings.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let enc = codings[idx].clone()
+        if enc == "gzip" || enc == "x-gzip" {
+            cur = decompress_gzip_bytes(cur.view_of())?
+        } else if enc == "deflate" {
+            cur = decompress_deflate_bytes(cur.view_of())?
+        } else {
+            fail sekans.util.err("Unsupported Content-Encoding: $enc")
+        }
+    }
+    cur
+}
+
+/// Generates the escaped, redacted 502 HTML page when the upstream target is unreachable.
+pub fn upstream_error_html(target: str, upstream_url: str, reason: str) -> str {
+    let safe_target = sekans.util.html_escape(target)
+    let safe_upstream = sekans.util.html_escape(sekans.redact.sanitize_url(upstream_url))
+    let safe_err = sekans.util.html_escape(sekans.redact.redact_text(reason))
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Target offline · $safe_target</title>\n<style>body{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}\n.card{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px}\nh1{margin:0 0 8px;font-size:18px;color:#fff}p{margin:0 0 12px;color:#94a3b8;font-size:14px;line-height:1.5}\ncode{background:#0f172a;padding:2px 6px;border-radius:4px;color:#38bdf8;font-size:12px}\n.err{font-family:ui-monospace,monospace;font-size:12px;color:#fca5a5;background:#450a0a;padding:10px;border-radius:6px;overflow-wrap:anywhere}</style></head>\n<body><div class=\"card\"><h1>Target app is currently offline: <code>$safe_target</code></h1>\n<p>Sekans proxy could not connect to <code>$safe_upstream</code>. Start your local dev server and click <strong>Reload</strong> in the top bar.</p>\n<div class=\"err\">$safe_err</div></div></body></html>"
+}
+
+/// Returns the rendered bridge JavaScript for the given Studio port and response-capture flag.
+pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> str {
+    sekans.assets.bridge_js(studio_port, capture_response_body)
+}
+
+pub fn is_allowed_proxy_origin_header(origin: str, proxy_port: u16, studio_port: u16) -> bool {
+    if proxy_port != 0u16 && sekans.runtime.is_allowed_origin_for_port(origin, proxy_port) {
+        return true
+    }
+    if studio_port != 0u16 && sekans.runtime.is_allowed_origin_for_port(origin, studio_port) {
+        return true
+    }
+    false
+}
+
+/// Transforms upstream HTTP response headers for the downstream client:
+/// strips hop-by-hop/framing/X-Frame-Options/Content-Encoding headers, rewrites all CSP headers,
+/// rewrites `Location`, strips `Secure` from every `Set-Cookie`, and preserves all other headers.
+pub fn transform_response_headers(
+    headers: Vec<(str, str)>,
+    studio_origin: str,
+    upstream_base: str,
+    proxy_origin: str,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let loc_idx: Option<u64> = Option.None
+    for pair in headers {
+        let lower = sekans.util.to_ascii_lower(pair.0)
+        if lower == "x-frame-options"
+            || lower == "content-encoding"
+            || lower == "content-length"
+            || lower == "transfer-encoding"
+            || lower == "connection"
+        {
+            continue
+        } else if lower == "content-security-policy" {
+            out.push(("content-security-policy", rewrite_csp(pair.1, studio_origin)))
+        } else if lower == "location" {
+            let rewritten = rewrite_location(pair.1, upstream_base, proxy_origin)
+            match loc_idx {
+                .Some(idx) => {
+                    let _ = std.Vec.replace(mut out, idx, ("location", move rewritten)) catch {
+                        std.NotFound { .. } => ("", "")
+                    }
+                },
+                .None => {
+                    loc_idx = Option.Some(out.len())
+                    out.push(("location", move rewritten))
+                },
+            }
+        } else if lower == "set-cookie" {
+            out.push(("set-cookie", strip_cookie_secure(pair.1)))
+        } else {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out
+}
+
+// =========================================================================
+// HTTP/1.1 Wire Parsing & Formatting Helpers
+// =========================================================================
+
+priv struct ParsedHttpRequestHead {
+    method: str,
+    target: str,
+    headers: Vec<(str, str)>,
+    body_offset: u64,
+}
+
+priv struct ParsedHttpResponseHead {
+    status: u16,
+    reason: str,
+    headers: Vec<(str, str)>,
+    body_offset: u64,
+}
+
+priv fn find_crlf_crlf(data: [u8]) -> Option<u64> {
+    if data.len < 4u64 {
+        return Option.None
+    }
+    let limit = data.len - 3u64
+    for i in 0..limit {
+        if data[i] == 13u8
+            && data[i + 1u64] == 10u8
+            && data[i + 2u64] == 13u8
+            && data[i + 3u64] == 10u8
+        {
+            return Option.Some(i + 4u64)
+        }
+    }
+    Option.None
+}
+
+priv fn find_crlf_from(data: [u8], start: u64) -> Option<u64> {
+    if data.len < start + 2u64 {
+        return Option.None
+    }
+    let limit = data.len - 1u64
+    let i = start
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn parse_header_lines(head_text: str) -> Vec<(str, str)> fails { sekans.util.SekansError } {
+    let lines = head_text.split("\r\n")
+    let headers: Vec<(str, str)> = []
+    // Index 0 is the start line; parse lines 1..
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.is_empty() {
+            continue
+        }
+        let .Some(colon) = find_byte_from(line, 58u8, 0u64) else {
+            fail sekans.util.err("Malformed HTTP header line")
+        }
+        let name = line[0..colon].trim()
+        let val = line[(colon + 1u64)..line.len()].trim()
+        if name.is_empty() {
+            fail sekans.util.err("Empty HTTP header name")
+        }
+        headers.push((move name, move val))
+    }
+    headers
+}
+
+priv fn parse_http_request_head(raw: [u8], head_end: u64) -> ParsedHttpRequestHead fails { sekans.util.SekansError } {
+    let head_text = std.text.from_utf8_slice(raw[0..(head_end - 4u64)]) catch {
+        std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in HTTP request head")
+    }
+    let first_line = match find_byte_from(head_text, 13u8, 0u64) {
+        .Some(cr) => head_text[0..cr].clone(),
+        .None => head_text.clone(),
+    }
+    let .Some(sp1) = find_byte_from(first_line, 32u8, 0u64) else {
+        fail sekans.util.err("Malformed HTTP request line")
+    }
+    let .Some(sp2) = find_byte_from(first_line, 32u8, sp1 + 1u64) else {
+        fail sekans.util.err("Malformed HTTP request line (missing version)")
+    }
+    let method = first_line[0..sp1].clone()
+    let raw_target = first_line[(sp1 + 1u64)..sp2].clone()
+    if method.is_empty() || raw_target.is_empty() {
+        fail sekans.util.err("Empty method or target in HTTP request line")
+    }
+    let target = normalize_request_target(raw_target)
+    let headers = parse_header_lines(head_text)?
+    ParsedHttpRequestHead {
+        method,
+        target,
+        headers,
+        body_offset: head_end,
+    }
+}
+
+priv fn normalize_request_target(raw_target: str) -> str {
+    if raw_target.starts_with("/") {
+        return raw_target.clone()
+    }
+    let lower = sekans.util.to_ascii_lower(raw_target)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let start: u64 = if lower.starts_with("https://") { 8u64 } else { 7u64 }
+        match find_byte_from(raw_target, 47u8, start) {
+            .Some(idx) => return raw_target[idx..raw_target.len()].clone(),
+            .None => return "/",
+        }
+    }
+    if raw_target.is_empty() { "/" } else { raw_target.clone() }
+}
+
+priv fn parse_http_response_head(raw: [u8], head_end: u64) -> ParsedHttpResponseHead fails { sekans.util.SekansError } {
+    let head_text = std.text.from_utf8_lossy(raw[0..(head_end - 4u64)])
+    let first_line = match find_byte_from(head_text, 13u8, 0u64) {
+        .Some(cr) => head_text[0..cr].clone(),
+        .None => head_text.clone(),
+    }
+    let .Some(sp1) = find_byte_from(first_line, 32u8, 0u64) else {
+        fail sekans.util.err("Malformed upstream HTTP status line")
+    }
+    let after_ver = first_line[(sp1 + 1u64)..first_line.len()].trim()
+    let status_str = ""
+    let reason = ""
+    match find_byte_from(after_ver, 32u8, 0u64) {
+        .Some(sp2) => {
+            status_str = after_ver[0..sp2].clone()
+            reason = after_ver[(sp2 + 1u64)..after_ver.len()].trim()
+        },
+        .None => {
+            status_str = after_ver
+            reason = ""
+        },
+    }
+    let status_u64 = std.num.parse_u64(status_str) catch {
+        std.Malformed { .. } => fail sekans.util.err("Invalid upstream HTTP status code: $status_str"),
+        std.Overflow { .. } => fail sekans.util.err("Invalid upstream HTTP status code: $status_str"),
+    }
+    if status_u64 < 100u64 || status_u64 > 999u64 {
+        fail sekans.util.err("Upstream HTTP status code out of range: $status_str")
+    }
+    let status = status_u64.to_u16()
+    let final_reason = if reason.is_empty() { default_reason_phrase(status) } else { reason }
+    let headers = parse_header_lines(head_text)?
+    ParsedHttpResponseHead {
+        status,
+        reason: final_reason,
+        headers,
+        body_offset: head_end,
+    }
+}
+
+priv fn default_reason_phrase(status: u16) -> str {
+    if status == 101u16 { "Switching Protocols" }
+    else if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 202u16 { "Accepted" }
+    else if status == 204u16 { "No Content" }
+    else if status == 206u16 { "Partial Content" }
+    else if status == 301u16 { "Moved Permanently" }
+    else if status == 302u16 { "Found" }
+    else if status == 304u16 { "Not Modified" }
+    else if status == 307u16 { "Temporary Redirect" }
+    else if status == 308u16 { "Permanent Redirect" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 413u16 { "Payload Too Large" }
+    else if status == 422u16 { "Unprocessable Entity" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 502u16 { "Bad Gateway" }
+    else if status == 503u16 { "Service Unavailable" }
+    else if status == 504u16 { "Gateway Timeout" }
+    else { "OK" }
+}
+
+priv fn header_first(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
+    for pair in headers {
+        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+            return Option.Some(pair.1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn header_all(headers: Vec<(str, str)>, lower_name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in headers {
+        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+            out.push(pair.1.clone())
+        }
+    }
+    out
+}
+
+priv fn header_has_token_ci(headers: Vec<(str, str)>, lower_name: str, token_lower: str) -> bool {
+    for pair in headers {
+        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+            let parts = pair.1.split(",")
+            for p in parts {
+                if sekans.util.to_ascii_lower(p.trim()) == token_lower {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_content_length(headers: Vec<(str, str)>) -> Option<u64> fails { sekans.util.SekansError } {
+    let vals = header_all(headers, "content-length")
+    if vals.is_empty() {
+        return Option.None
+    }
+    let parsed_opt: Option<u64> = Option.None
+    for raw in vals {
+        let parts = raw.split(",")
+        for part in parts {
+            let trimmed = part.trim()
+            if trimmed.is_empty() {
+                fail sekans.util.err("Empty Content-Length value")
+            }
+            for i in 0..trimmed.len() {
+                let b = trimmed.byte(i)
+                if b < 48u8 || b > 57u8 {
+                    fail sekans.util.err("Invalid Content-Length value: $trimmed")
+                }
+            }
+            let n = std.num.parse_u64(trimmed) catch {
+                std.Malformed { .. } => fail sekans.util.err("Invalid Content-Length value: $trimmed"),
+                std.Overflow { .. } => fail sekans.util.err("Content-Length overflow: $trimmed"),
+            }
+            match parsed_opt {
+                .Some(prev) => {
+                    if prev != n {
+                        fail sekans.util.err("Conflicting Content-Length headers")
+                    }
+                },
+                .None => {
+                    parsed_opt = Option.Some(n)
+                },
+            }
+        }
+    }
+    parsed_opt
+}
+
+priv fn parse_hex_u64(raw: str) -> u64 fails { sekans.util.SekansError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail sekans.util.err("Empty hex chunk size")
+    }
+    let acc: u64 = 0u64
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let digit: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            fail sekans.util.err("Invalid hex digit in chunk size: $trimmed")
+        }
+        if acc > (std.u64.MAX >> 4u64) {
+            fail sekans.util.err("Chunk size overflow")
+        }
+        acc = (acc << 4u64) | digit
+    }
+    acc
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte(48u8)
+        return
+    }
+    let digits: [u8; 16] = [0u8; 16]
+    let n: u64 = 0u64
+    let cur = v
+    while cur > 0u64 {
+        digits[n] = std.enc.hex_digit_lower(cur & 0xfu64)
+        cur = cur >> 4u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(digits[n])
+    }
+}
+
+priv fn is_bodyless_response(req_method: str, status: u16) -> bool {
+    let m = sekans.util.to_ascii_lower(req_method)
+    m == "head" || (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+}
+
+// =========================================================================
+// Low-Level Non-Blocking Socket I/O Helpers (Poll + Stop-Aware)
+// =========================================================================
+
+priv fn close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let closed_ok: bool = try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = closed_ok
+}
+
+priv fn wait_fd_readable(
+    fd: std.os.Fd,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let p = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Poll open failed: ${std.sys.IoKind.message(kind)}")
+    }
+    defer close_poller_quiet(mut p)
+    std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Poll register failed: ${std.sys.IoKind.message(kind)}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    loop () {
+        if stop.load(std.sync.Ordering.Acquire) {
+            break false
+        }
+        let now = std.sys.Clock.now()
+        if deadline_ns > 0u64 && now >= deadline_ns {
+            fail sekans.util.err("Socket read timed out")
+        }
+        let wait_ns = if deadline_ns > 0u64 {
+            let rem = deadline_ns - now
+            if rem < POLL_TICK_NS { rem } else { POLL_TICK_NS }
+        } else {
+            POLL_TICK_NS
+        }
+        let n = std.sys.Poll.wait(mut p, mut events, Option.Some(wait_ns)) catch {
+            std.sys.IoError { kind, .. } => fail sekans.util.err("Poll wait failed: ${std.sys.IoKind.message(kind)}")
+        }
+        if n > 0u64 {
+            break true
+        }
+        continue()
+    }
+}
+
+/// Reads at least one chunk from `fd` into `dst` (up to `max_bytes`), waiting via `Poll` if `WouldBlock`.
+/// Returns `0` on EOF or shutdown (`stop` became true).
+priv fn recv_some_poll(
+    fd: std.os.Fd,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    loop () {
+        if stop.load(std.sync.Ordering.Acquire) {
+            break 0u64
+        }
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut dst, max_bytes)
+        match res {
+            .Ok(n) => break n,
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.WouldBlock {
+                    let ready = wait_fd_readable(fd, stop, deadline_ns)?
+                    if !ready {
+                        break 0u64
+                    }
+                    continue()
+                }
+                fail sekans.util.err("Socket read failed: ${std.sys.IoKind.message(io_err.kind)}")
+            },
+        }
+    }
+}
+
+priv fn send_all_poll(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    sekans.ws.ws_send_bytes_poll(fd, data, 5_000_000_000u64)?
+}
+
+priv fn send_http_simple(
+    fd: std.os.Fd,
+    status: u16,
+    content_type: str,
+    body: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    let reason = default_reason_phrase(status)
+    let out = std.bytes.Bytes.with_capacity(160u64 + body.len())
+    out.push_str("HTTP/1.1 ${std.text.show(status)} $reason\r\n")
+    out.push_str("Content-Type: $content_type\r\n")
+    out.push_str("Content-Length: ${std.text.show(body.len())}\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(body)
+    let _ = try send_all_poll(fd, out.view_of())
+}
+
+priv fn write_chunked_piece(fd: std.os.Fd, chunk: [u8]) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    if chunk.len == 0u64 {
+        return
+    }
+    let framed = std.bytes.Bytes.with_capacity(chunk.len + 24u64)
+    push_hex_u64(mut framed, chunk.len)
+    framed.push_str("\r\n")
+    framed.push_bytes(chunk)
+    framed.push_str("\r\n")
+    send_all_poll(fd, framed.view_of())?
+}
+
+priv fn write_chunked_end(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let end = std.bytes.of_str("0\r\n\r\n")
+    send_all_poll(fd, end.view_of())?
+}
+
+// =========================================================================
+// Reading Request Head & Body (Content-Length + Chunked, up to 16 MiB)
+// =========================================================================
+
+priv fn read_http_head_buf(
+    fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    loop () {
+        if find_crlf_crlf(rx.view_of()) is .Some(end) {
+            break Option.Some(end)
+        }
+        if rx.len() >= MAX_HEAD_BYTES {
+            fail sekans.util.err("HTTP header exceeds maximum allowed size")
+        }
+        let n = recv_some_poll(fd, mut rx, 8192u64, stop, deadline_ns)?
+        if n == 0u64 {
+            if rx.is_empty() {
+                break Option.None
+            }
+            fail sekans.util.err("Unexpected EOF while reading HTTP headers")
+        }
+        continue()
+    }
+}
+
+priv fn read_chunked_body_buffered(
+    fd: std.os.Fd,
+    initial: [u8],
+    max_bytes: u64,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let buf = std.bytes.Bytes.with_capacity(initial.len + 1024u64)
+    buf.push_bytes(initial)
+    let pos: u64 = 0u64
+    let out: Vec<u8> = []
+
+    loop () {
+        // Ensure we have the chunk-size line ending in \r\n
+        let line_end: u64 = loop () {
+            if find_crlf_from(buf.view_of(), pos) is .Some(idx) {
+                break idx
+            }
+            if buf.len() - pos > 8192u64 {
+                fail sekans.util.err("Malformed chunked request: chunk size line too long")
+            }
+            let n = recv_some_poll(fd, mut buf, 8192u64, stop, deadline_ns)?
+            if n == 0u64 {
+                fail sekans.util.err("Unexpected EOF in chunked request size line")
+            }
+            continue()
+        }
+        let size_line = std.text.from_utf8_slice(buf.view_of()[pos..line_end]) catch {
+            std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in chunk size line")
+        }
+        let size_token = match find_byte_from(size_line, 59u8, 0u64) {
+            .Some(semi) => size_line[0..semi].clone(),
+            .None => size_line,
+        }
+        let chunk_size = parse_hex_u64(size_token)?
+        pos = line_end + 2u64
+
+        if chunk_size == 0u64 {
+            // Read optional trailer lines until empty line \r\n
+            loop () {
+                let tr_end: u64 = loop () {
+                    if find_crlf_from(buf.view_of(), pos) is .Some(idx) {
+                        break idx
+                    }
+                    let n = recv_some_poll(fd, mut buf, 4096u64, stop, deadline_ns)?
+                    if n == 0u64 {
+                        break buf.len()
+                    }
+                    continue()
+                }
+                if tr_end == pos {
+                    break
+                }
+                if tr_end + 2u64 <= buf.len() {
+                    pos = tr_end + 2u64
+                    continue()
+                }
+                break
+            }
+            break
+        }
+
+        if max_bytes > 0u64 && (chunk_size > max_bytes || out.len() > max_bytes - chunk_size) {
+            fail sekans.util.err("Request body exceeds maximum size of $max_bytes bytes")
+        }
+
+        // Read chunk_size bytes + 2 bytes trailing \r\n
+        let need_total = chunk_size + 2u64
+        while buf.len() - pos < need_total {
+            let rem = need_total - (buf.len() - pos)
+            let ask = if rem < RECV_CHUNK_BYTES { rem } else { RECV_CHUNK_BYTES }
+            let n = recv_some_poll(fd, mut buf, ask, stop, deadline_ns)?
+            if n == 0u64 {
+                fail sekans.util.err("Unexpected EOF inside chunked body")
+            }
+        }
+        let view = buf.view_of()
+        if view[pos + chunk_size] != 13u8 || view[pos + chunk_size + 1u64] != 10u8 {
+            fail sekans.util.err("Missing CRLF after chunk payload")
+        }
+        out.push_bytes(view[pos..(pos + chunk_size)])
+        pos = pos + need_total
+
+        // Compact buffer when consumed >= 32 KiB
+        if pos >= 32768u64 {
+            let rem = buf.len() - pos
+            let next = std.bytes.Bytes.with_capacity(rem)
+            if rem > 0u64 {
+                next.push_bytes(buf.view_of()[pos..buf.len()])
+            }
+            buf = move next
+            pos = 0u64
+        }
+        continue()
+    }
+    out
+}
+
+priv fn read_exact_body_buffered(
+    fd: std.os.Fd,
+    initial: [u8],
+    content_len: u64,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let init_cap = if content_len > 65536u64 { 65536u64 } else { content_len }
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
+    let take_init = if initial.len > content_len { content_len } else { initial.len }
+    if take_init > 0u64 {
+        buf.push_bytes(initial[0..take_init])
+    }
+    while buf.len() < content_len {
+        let rem = content_len - buf.len()
+        let ask = if rem < RECV_CHUNK_BYTES { rem } else { RECV_CHUNK_BYTES }
+        let n = recv_some_poll(fd, mut buf, ask, stop, deadline_ns)?
+        if n == 0u64 {
+            fail sekans.util.err("Unexpected EOF while reading body (expected $content_len bytes, got ${buf.len()})")
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_eof_body_buffered(
+    fd: std.os.Fd,
+    initial: [u8],
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let buf = std.bytes.Bytes.with_capacity(initial.len + 4096u64)
+    if initial.len > 0u64 {
+        buf.push_bytes(initial)
+    }
+    loop () {
+        let n = recv_some_poll(fd, mut buf, RECV_CHUNK_BYTES, stop, deadline_ns)?
+        if n == 0u64 {
+            break
+        }
+        continue()
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn read_client_request_body(
+    fd: std.os.Fd,
+    req: ParsedHttpRequestHead,
+    rx_view: [u8],
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let initial = if req.body_offset < rx_view.len {
+        rx_view[req.body_offset..rx_view.len]
+    } else {
+        b""
+    }
+    let is_chunked = header_has_token_ci(req.headers, "transfer-encoding", "chunked")
+    if is_chunked {
+        return read_chunked_body_buffered(fd, initial, MAX_REQUEST_BODY_BYTES, stop, deadline_ns)?
+    }
+    match parse_content_length(req.headers)? {
+        .Some(cl) => {
+            if cl > MAX_REQUEST_BODY_BYTES {
+                fail sekans.util.err("Request body too large ($cl > $MAX_REQUEST_BODY_BYTES)")
+            }
+            if cl == 0u64 {
+                return []
+            }
+            read_exact_body_buffered(fd, initial, cl, stop, deadline_ns)?
+        },
+        .None => [],
+    }
+}
+
+// =========================================================================
+// Incremental Streaming Chunked Decoder (Upstream -> Downstream SSE / Assets)
+// =========================================================================
+
+@derive(Copy, std.Eq)
+priv enum ChunkStreamState {
+    SizeLine,
+    Data,
+    DataCrlf,
+    Trailers,
+    Done,
+}
+
+priv struct ChunkedStreamDecoder {
+    state: ChunkStreamState = ChunkStreamState.SizeLine,
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pos: u64 = 0u64,
+    chunk_rem: u64 = 0u64,
+}
+
+priv fn ChunkedStreamDecoder.compact(mut dec: ChunkedStreamDecoder) {
+    let total = dec.buf.len()
+    if dec.pos == 0u64 {
+        return
+    }
+    if dec.pos >= total {
+        dec.buf.clear()
+        dec.pos = 0u64
+        return
+    }
+    if dec.pos >= 4096u64 && dec.pos * 2u64 >= total {
+        let rem = total - dec.pos
+        let next = std.bytes.Bytes.with_capacity(rem)
+        next.push_bytes(dec.buf.view_of()[dec.pos..total])
+        dec.buf = move next
+        dec.pos = 0u64
+    }
+}
+
+/// Feeds `chunk` into the streaming chunked decoder and appends any immediately available
+/// decoded payload bytes into `out`. Never waits for the full chunk if partial payload bytes
+/// are already available.
+priv fn ChunkedStreamDecoder.feed(
+    mut dec: ChunkedStreamDecoder,
+    chunk: [u8],
+    mut out: Vec<u8>,
+) fails { sekans.util.SekansError } {
+    if chunk.len > 0u64 {
+        dec.buf.push_bytes(chunk)
+    }
+    loop () {
+        let total = dec.buf.len()
+        if dec.state == ChunkStreamState.Done {
+            break
+        }
+        if dec.state == ChunkStreamState.SizeLine {
+            let .Some(crlf) = find_crlf_from(dec.buf.view_of(), dec.pos) else {
+                if total - dec.pos > 8192u64 {
+                    fail sekans.util.err("Upstream chunk size line too long")
+                }
+                break
+            }
+            let size_line = std.text.from_utf8_slice(dec.buf.view_of()[dec.pos..crlf]) catch {
+                std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in upstream chunk size line")
+            }
+            let size_token = match find_byte_from(size_line, 59u8, 0u64) {
+                .Some(semi) => size_line[0..semi].clone(),
+                .None => size_line,
+            }
+            let sz = parse_hex_u64(size_token)?
+            dec.pos = crlf + 2u64
+            if sz == 0u64 {
+                dec.state = ChunkStreamState.Trailers
+            } else {
+                dec.chunk_rem = sz
+                dec.state = ChunkStreamState.Data
+            }
+            continue()
+        }
+        if dec.state == ChunkStreamState.Data {
+            let avail = total - dec.pos
+            if avail == 0u64 {
+                break
+            }
+            let take = if avail < dec.chunk_rem { avail } else { dec.chunk_rem }
+            out.push_bytes(dec.buf.view_of()[dec.pos..(dec.pos + take)])
+            dec.pos += take
+            dec.chunk_rem -= take
+            if dec.chunk_rem == 0u64 {
+                dec.state = ChunkStreamState.DataCrlf
+            }
+            continue()
+        }
+        if dec.state == ChunkStreamState.DataCrlf {
+            if total - dec.pos < 2u64 {
+                break
+            }
+            let view = dec.buf.view_of()
+            if view[dec.pos] != 13u8 || view[dec.pos + 1u64] != 10u8 {
+                fail sekans.util.err("Missing CRLF after upstream chunk payload")
+            }
+            dec.pos += 2u64
+            dec.state = ChunkStreamState.SizeLine
+            continue()
+        }
+        if dec.state == ChunkStreamState.Trailers {
+            let .Some(crlf) = find_crlf_from(dec.buf.view_of(), dec.pos) else {
+                break
+            }
+            if crlf == dec.pos {
+                dec.pos = crlf + 2u64
+                dec.state = ChunkStreamState.Done
+                break
+            }
+            dec.pos = crlf + 2u64
+            continue()
+        }
+        break
+    }
+    dec.compact()
+}
+
+// =========================================================================
+// Upstream TCP Dialing (IPv4/IPv6 Fast Path + DNS) & TLS Roots Layer
+// =========================================================================
+
+priv fn resolve_upstream_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { sekans.util.SekansError } {
+    // Fast path: IPv4 literal (e.g. 127.0.0.1)
+    let v4_opt: Option<std.sys.Ipv4Addr> = try {
+        Option.Some(std.sys.Ipv4Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if v4_opt is .Some(ip4) {
+        return [std.sys.SocketAddr.V4 { ip: ip4, port }]
+    }
+
+    // Fast path: IPv6 literal (e.g. ::1)
+    let v6_opt: Option<std.sys.Ipv6Addr> = try {
+        Option.Some(std.sys.Ipv6Addr.parse(host)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    if v6_opt is .Some(ip6) {
+        return [std.sys.SocketAddr.V6 { ip: ip6, port, scope_id: 0u32 }]
+    }
+
+    // Hostname resolution via std.sys.Dns
+    let dns_res: Result<Vec<str>, std.sys.DnsError> = try std.sys.Dns.resolve(host)
+    let resolved: Vec<str> = match move dns_res {
+        .Ok(xs) => xs,
+        .Err(_) => [],
+    }
+    let addrs: Vec<std.sys.SocketAddr> = []
+    for ip_str in resolved {
+        let addr_opt: Option<std.sys.SocketAddr> = try {
+            Option.Some(std.sys.SocketAddr.parse_ip(ip_str, port)?)
+        } catch {
+            std.Malformed { .. } => Option.None
+        }
+        if addr_opt is .Some(a) {
+            addrs.push(a)
+        }
+    }
+    if addrs.is_empty() && sekans.util.to_ascii_lower(host) == "localhost" {
+        addrs.push(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port })
+        addrs.push(std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port, scope_id: 0u32 })
+    }
+    if addrs.is_empty() {
+        fail sekans.util.err("Could not resolve upstream host: $host")
+    }
+    addrs
+}
+
+priv fn dial_upstream_tcp(host: str, port: u16) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { sekans.util.SekansError } {
+    let addrs = resolve_upstream_addrs(host, port)?
+    let last_err = "Connection refused"
+    let timeout = Option.Some(std.os.Timespec { sec: 10i64, nsec: 0i64 })
+    for addr in addrs {
+        let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, timeout)
+        match move res {
+            .Ok(fd) => return move fd,
+            .Err(io_err) => {
+                last_err = std.sys.IoKind.message(io_err.kind)
+            },
+        }
+    }
+    fail sekans.util.err("Could not connect to $host:$port ($last_err)")
+}
+
+priv layer FsTlsRoots: std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let paths: Vec<str> = [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+            "/usr/local/etc/openssl/cert.pem",
+        ]
+        for path in paths {
+            let bytes_opt: Option<Vec<u8>> = try {
+                Option.Some(std.sys.Fs.read(path)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None
+            }
+            if bytes_opt is .Some(raw) {
+                if !raw.is_empty() {
+                    let b = std.bytes.Bytes.with_capacity(raw.len())
+                    b.push_bytes(raw.view_of())
+                    return std.sys.RootSource.Pem { bytes: move b }
+                }
+            }
+        }
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.new() }
+    }
+}
+
+// =========================================================================
+// Forwarding Request Header Builder (shared by HTTP and HTTPS paths)
+// =========================================================================
+
+priv fn build_forwarded_request_headers(
+    incoming: Vec<(str, str)>,
+    upstream: UpstreamUrl,
+    proxy_origin: str,
+    proxy_port: u16,
+) -> Vec<(str, str)> {
+    let local_origin = "http://localhost:${std.text.show(proxy_port)}"
+    let v6_origin = "http://[::1]:${std.text.show(proxy_port)}"
+    let out: Vec<(str, str)> = []
+    for pair in incoming {
+        let lower = sekans.util.to_ascii_lower(pair.0)
+        if lower == "host"
+            || lower == "connection"
+            || lower == "keep-alive"
+            || lower == "transfer-encoding"
+            || lower == "accept-encoding"
+            || lower == "content-length"
+            || lower == "sec-fetch-site"
+            || lower == "sec-fetch-dest"
+            || lower == "sec-fetch-mode"
+        {
+            continue
+        } else if lower == "origin" {
+            out.push(("Origin", upstream.base_no_slash.clone()))
+        } else if lower == "referer" {
+            let r1 = pair.1.replace(proxy_origin, upstream.base_no_slash)
+            let r2 = r1.replace(local_origin, upstream.base_no_slash)
+            let rewritten = r2.replace(v6_origin, upstream.base_no_slash)
+            out.push(("Referer", move rewritten))
+        } else {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out.push(("Host", upstream.host_header.clone()))
+    out.push(("Sec-Fetch-Site", "same-origin"))
+    out
+}
+
+priv fn method_needs_empty_body(method: str) -> bool {
+    let m = sekans.util.to_ascii_lower(method)
+    m == "post" || m == "put" || m == "patch"
+}
+
+priv fn serialize_upstream_request(
+    method: str,
+    target_path: str,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64 + body.len)
+    out.push_str("$method $target_path HTTP/1.1\r\n")
+    for pair in headers {
+        out.push_str("${pair.0}: ${pair.1}\r\n")
+    }
+    if body.len > 0u64 || method_needs_empty_body(method) {
+        out.push_str("Content-Length: ${std.text.show(body.len)}\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    if body.len > 0u64 {
+        out.push_bytes(body)
+    }
+    out
+}
+
+priv fn serialize_downstream_response_head(
+    status: u16,
+    reason: str,
+    headers: Vec<(str, str)>,
+    content_length: Option<u64>,
+    chunked: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("HTTP/1.1 ${std.text.show(status)} $reason\r\n")
+    for pair in headers {
+        out.push_str("${pair.0}: ${pair.1}\r\n")
+    }
+    if content_length is .Some(cl) {
+        out.push_str("Content-Length: ${std.text.show(cl)}\r\n")
+    } else if chunked {
+        out.push_str("Transfer-Encoding: chunked\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out
+}
+
+// =========================================================================
+// HTTP/1.1 Upstream Proxy (Direct TCP for http://)
+// =========================================================================
+
+priv fn read_final_upstream_response_head(
+    upstream_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    stop: std.sync.Atomic<bool>,
+    deadline_ns: u64,
+) -> ParsedHttpResponseHead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let interim_count: u64 = 0u64
+    loop () {
+        let head_opt = read_http_head_buf(upstream_fd, mut rx, stop, deadline_ns)?
+        let .Some(head_end) = head_opt else {
+            fail sekans.util.err("Upstream closed connection before sending response headers")
+        }
+        let parsed = parse_http_response_head(rx.view_of(), head_end)?
+        if parsed.status >= 100u16 && parsed.status < 200u16 && parsed.status != 101u16 {
+            interim_count += 1u64
+            if interim_count > 8u64 {
+                fail sekans.util.err("Too many 1xx interim responses from upstream")
+            }
+            let rem = rx.len() - head_end
+            let next = std.bytes.Bytes.with_capacity(rem)
+            if rem > 0u64 {
+                next.push_bytes(rx.view_of()[head_end..rx.len()])
+            }
+            rx = move next
+            continue()
+        }
+        break parsed
+    }
+}
+
+priv fn content_encoding_kind(content_encoding: str) -> str {
+    let parts = content_encoding.split(",")
+    let non_id: Vec<str> = []
+    for p in parts {
+        let enc = sekans.util.to_ascii_lower(p.trim())
+        if !enc.is_empty() && enc != "identity" {
+            non_id.push(enc)
+        }
+    }
+    if non_id.is_empty() {
+        "identity"
+    } else if non_id.len() == 1u64 && (non_id[0] == "gzip" || non_id[0] == "x-gzip") {
+        "gzip"
+    } else {
+        "buffered"
+    }
+}
+
+priv fn stream_payload_piece(
+    client_fd: std.os.Fd,
+    piece: [u8],
+    is_gzip: bool,
+    mut gz: std.compress.gzip.Decoder,
+) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    if piece.len == 0u64 {
+        return
+    }
+    if is_gzip {
+        let decoded: Vec<u8> = []
+        let _ = gz.push_bounded(piece, 0u64, mut decoded) catch {
+            e => fail sekans.util.err("Upstream gzip stream error: ${std.text.show(e)}")
+        }
+        if !decoded.is_empty() {
+            write_chunked_piece(client_fd, decoded.view_of())?
+        }
+    } else {
+        write_chunked_piece(client_fd, piece)?
+    }
+}
+
+priv fn proxy_http_over_tcp(
+    client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    upstream: UpstreamUrl,
+    proxy_port: u16,
+    proxy_origin: str,
+    studio_origin: str,
+    req: ParsedHttpRequestHead,
+    req_body: [u8],
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll } {
+    let upstream_res: Result<std.os.Fd, sekans.util.SekansError> = try dial_upstream_tcp(upstream.host, upstream.port)
+    let upstream_fd = match move upstream_res {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
+            send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+
+    let base_path = upstream_base_path(upstream)
+    let target_path = if base_path.is_empty() {
+        req.target.clone()
+    } else {
+        "$base_path${req.target}"
+    }
+    let fwd_headers = build_forwarded_request_headers(req.headers, upstream, proxy_origin, proxy_port)
+    let req_wire = serialize_upstream_request(req.method, target_path, fwd_headers, req_body)
+
+    let send_res: Result<(), sekans.util.SekansError> = try send_all_poll(upstream_fd, req_wire.view_of())
+    if send_res is .Err(err) {
+        let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
+        send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+        return
+    }
+
+    let up_rx = std.bytes.Bytes.new()
+    let head_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+    let head_res: Result<ParsedHttpResponseHead, sekans.util.SekansError> = try read_final_upstream_response_head(
+        upstream_fd,
+        mut up_rx,
+        stop,
+        head_deadline,
+    )
+    let resp_head = match move head_res {
+        .Ok(h) => move h,
+        .Err(err) => {
+            let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
+            send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+            return
+        },
+    }
+
+    let content_type = sekans.util.to_ascii_lower(header_first(resp_head.headers, "content-type") ?? "")
+    let is_html = content_type.contains("text/html")
+    let ce_vals = header_all(resp_head.headers, "content-encoding")
+    let content_encoding = std.text.join(ce_vals, ", ")
+    let is_chunked = header_has_token_ci(resp_head.headers, "transfer-encoding", "chunked")
+    let content_len_opt: Option<u64> = try {
+        parse_content_length(resp_head.headers)?
+    } catch {
+        sekans.util.SekansError { .. } => Option.None
+    }
+
+    let out_headers = transform_response_headers(
+        resp_head.headers,
+        studio_origin,
+        upstream.base_no_slash,
+        proxy_origin,
+    )
+
+    let bodyless = is_bodyless_response(req.method, resp_head.status)
+    if bodyless {
+        let head_wire = serialize_downstream_response_head(
+            resp_head.status,
+            resp_head.reason,
+            out_headers,
+            Option.None,
+            false,
+        )
+        let _ = try send_all_poll(client_fd, head_wire.view_of())
+        return
+    }
+
+    let leftover: Vec<u8> = []
+    if resp_head.body_offset < up_rx.len() {
+        leftover.push_bytes(up_rx.view_of()[resp_head.body_offset..up_rx.len()])
+    }
+
+    if is_html {
+        // Buffer full HTML body, decompress if needed, inject bridge script, send with Content-Length
+        let body_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+        let raw_res: Result<Vec<u8>, sekans.util.SekansError> = if is_chunked {
+            try read_chunked_body_buffered(upstream_fd, leftover.view_of(), 0u64, stop, body_deadline)
+        } else if content_len_opt is .Some(cl) {
+            try read_exact_body_buffered(upstream_fd, leftover.view_of(), cl, stop, body_deadline)
+        } else {
+            try read_eof_body_buffered(upstream_fd, leftover.view_of(), stop, body_deadline)
+        }
+        let raw_bytes = match move raw_res {
+            .Ok(b) => move b,
+            .Err(err) => {
+                send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to read upstream response: ${err.message}")
+                return
+            },
+        }
+        let decoded = decompress_response_body(content_encoding, raw_bytes.view_of()) catch {
+            sekans.util.SekansError { message } => {
+                send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to decode upstream response: $message")
+                return
+            }
+        }
+        let html = std.text.from_utf8_lossy(decoded.view_of())
+        let injected = inject_bridge_into_html(html, studio_origin)
+        let injected_bytes = std.bytes.of_str(injected)
+        let head_wire = serialize_downstream_response_head(
+            resp_head.status,
+            resp_head.reason,
+            out_headers,
+            Option.Some(injected_bytes.len()),
+            false,
+        )
+        let _ = try {
+            send_all_poll(client_fd, head_wire.view_of())?
+            send_all_poll(client_fd, injected_bytes.view_of())?
+        }
+        return
+    }
+
+    // Non-HTML path: check if we need buffered decompression (e.g. deflate or stacked encodings)
+    let enc_kind = content_encoding_kind(content_encoding)
+    if enc_kind == "buffered" {
+        let body_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+        let raw_res: Result<Vec<u8>, sekans.util.SekansError> = if is_chunked {
+            try read_chunked_body_buffered(upstream_fd, leftover.view_of(), 0u64, stop, body_deadline)
+        } else if content_len_opt is .Some(cl) {
+            try read_exact_body_buffered(upstream_fd, leftover.view_of(), cl, stop, body_deadline)
+        } else {
+            try read_eof_body_buffered(upstream_fd, leftover.view_of(), stop, body_deadline)
+        }
+        let raw_bytes = match move raw_res {
+            .Ok(b) => move b,
+            .Err(err) => {
+                send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to read upstream response: ${err.message}")
+                return
+            },
+        }
+        let decoded = decompress_response_body(content_encoding, raw_bytes.view_of()) catch {
+            sekans.util.SekansError { message } => {
+                send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to decode upstream response: $message")
+                return
+            }
+        }
+        let head_wire = serialize_downstream_response_head(
+            resp_head.status,
+            resp_head.reason,
+            out_headers,
+            Option.Some(decoded.len()),
+            false,
+        )
+        let _ = try {
+            send_all_poll(client_fd, head_wire.view_of())?
+            send_all_poll(client_fd, decoded.view_of())?
+        }
+        return
+    }
+
+    // Incremental real-time streaming path (SSE, JS, CSS, binary — zero buffering until EOF!)
+    let head_wire = serialize_downstream_response_head(
+        resp_head.status,
+        resp_head.reason,
+        out_headers,
+        Option.None,
+        true,
+    )
+    let head_send: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, head_wire.view_of())
+    if head_send is .Err(_) {
+        return
+    }
+
+    let is_gzip = enc_kind == "gzip"
+    let gz = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: std.u64.MAX },
+    )
+    let tmp = std.bytes.Bytes.new()
+
+    if is_chunked {
+        let cdec = ChunkedStreamDecoder {}
+        let emitted: Vec<u8> = []
+        if !leftover.is_empty() {
+            let feed_ok: Result<(), sekans.util.SekansError> = try {
+                cdec.feed(leftover.view_of(), mut emitted)?
+                if !emitted.is_empty() {
+                    stream_payload_piece(client_fd, emitted.view_of(), is_gzip, mut gz)?
+                }
+            }
+            if feed_ok is .Err(_) {
+                return
+            }
+        }
+        while cdec.state != ChunkStreamState.Done {
+            if stop.load(std.sync.Ordering.Acquire) {
+                return
+            }
+            tmp.clear()
+            let read_res: Result<u64, sekans.util.SekansError> = try recv_some_poll(
+                upstream_fd,
+                mut tmp,
+                RECV_CHUNK_BYTES,
+                stop,
+                0u64,
+            )
+            let n = match read_res {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            if n == 0u64 {
+                break
+            }
+            emitted.clear()
+            let step_ok: Result<(), sekans.util.SekansError> = try {
+                cdec.feed(tmp.view_of(), mut emitted)?
+                if !emitted.is_empty() {
+                    stream_payload_piece(client_fd, emitted.view_of(), is_gzip, mut gz)?
+                }
+            }
+            if step_ok is .Err(_) {
+                return
+            }
+        }
+    } else if content_len_opt is .Some(total_len) {
+        let sent: u64 = 0u64
+        if !leftover.is_empty() {
+            let take = if leftover.len() > total_len { total_len } else { leftover.len() }
+            if take > 0u64 {
+                let s_ok: Result<(), sekans.util.SekansError> = try stream_payload_piece(
+                    client_fd,
+                    leftover.view_of()[0..take],
+                    is_gzip,
+                    mut gz,
+                )
+                if s_ok is .Err(_) {
+                    return
+                }
+                sent += take
+            }
+        }
+        while sent < total_len {
+            if stop.load(std.sync.Ordering.Acquire) {
+                return
+            }
+            tmp.clear()
+            let rem = total_len - sent
+            let ask = if rem < RECV_CHUNK_BYTES { rem } else { RECV_CHUNK_BYTES }
+            let read_res: Result<u64, sekans.util.SekansError> = try recv_some_poll(
+                upstream_fd,
+                mut tmp,
+                ask,
+                stop,
+                0u64,
+            )
+            let n = match read_res {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            if n == 0u64 {
+                break
+            }
+            let s_ok: Result<(), sekans.util.SekansError> = try stream_payload_piece(
+                client_fd,
+                tmp.view_of(),
+                is_gzip,
+                mut gz,
+            )
+            if s_ok is .Err(_) {
+                return
+            }
+            sent += n
+        }
+    } else {
+        // Close-delimited upstream stream (common for HTTP/1.0 or unchunked SSE)
+        if !leftover.is_empty() {
+            let s_ok: Result<(), sekans.util.SekansError> = try stream_payload_piece(
+                client_fd,
+                leftover.view_of(),
+                is_gzip,
+                mut gz,
+            )
+            if s_ok is .Err(_) {
+                return
+            }
+        }
+        loop () {
+            if stop.load(std.sync.Ordering.Acquire) {
+                return
+            }
+            tmp.clear()
+            let read_res: Result<u64, sekans.util.SekansError> = try recv_some_poll(
+                upstream_fd,
+                mut tmp,
+                RECV_CHUNK_BYTES,
+                stop,
+                0u64,
+            )
+            let n = match read_res {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            if n == 0u64 {
+                break
+            }
+            let s_ok: Result<(), sekans.util.SekansError> = try stream_payload_piece(
+                client_fd,
+                tmp.view_of(),
+                is_gzip,
+                mut gz,
+            )
+            if s_ok is .Err(_) {
+                return
+            }
+            continue()
+        }
+    }
+
+    if is_gzip {
+        let tail: Vec<u8> = []
+        let fin_ok: Result<u64, std.compress.gzip.Error> = try gz.finish(mut tail)
+        if fin_ok is .Ok(_) && !tail.is_empty() {
+            let _ = try write_chunked_piece(client_fd, tail.view_of())
+        }
+    }
+    let _ = try write_chunked_end(client_fd)
+}
+
+// =========================================================================
+// HTTPS Upstream Proxy (TLS via http.Client.Reactor + FsTlsRoots)
+// =========================================================================
+
+priv fn parse_http_method(m: str) -> http.Method {
+    let up = sekans.util.to_ascii_lower(m)
+    if up == "get" { http.Method.Get }
+    else if up == "head" { http.Method.Head }
+    else if up == "post" { http.Method.Post }
+    else if up == "put" { http.Method.Put }
+    else if up == "delete" { http.Method.Delete }
+    else if up == "patch" { http.Method.Patch }
+    else if up == "options" { http.Method.Options }
+    else if up == "trace" { http.Method.Trace }
+    else if up == "connect" { http.Method.Connect }
+    else if up == "query" { http.Method.Query }
+    else { http.Method.Get }
+}
+
+priv fn proxy_https_via_reactor(
+    client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    upstream: UpstreamUrl,
+    proxy_port: u16,
+    proxy_origin: str,
+    studio_origin: str,
+    req: ParsedHttpRequestHead,
+    req_body: [u8],
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let dest_url = "${upstream.base_no_slash}${req.target}"
+    let method = parse_http_method(req.method)
+    let client_req = http.ClientRequest.new(method, dest_url)
+    let fwd_headers = build_forwarded_request_headers(req.headers, upstream, proxy_origin, proxy_port)
+    for pair in fwd_headers {
+        // http.Client manages Host from URL automatically; add all other headers
+        if sekans.util.to_ascii_lower(pair.0) == "host" {
+            continue
+        }
+        let app_res: Result<(), http.InvalidHeader> = try client_req.headers.append(pair.0, pair.1)
+        let _ = app_res is .Ok(_)
+    }
+    if req_body.len > 0u64 || method_needs_empty_body(req.method) {
+        let body_vec: Vec<u8> = Vec.with_capacity(req_body.len)
+        body_vec.push_bytes(req_body)
+        client_req = http.ClientRequest.with_bytes_body(move client_req, move body_vec)
+    }
+
+    let rcfg = http.ClientReactorConfig {
+        allow_http: false,
+        allow_private_ips: true,
+        max_idle_per_host: 0u64,
+        max_idle_total: 0u64,
+        max_stream_body_bytes: Option.None,
+    }
+    provide { FsTlsRoots, http.DnsLookup, http.Client.Reactor(rcfg) } {
+        let opened_res: Result<http.OpenedResponse, http.ClientError> = try http.Client.open(client_req)
+        let opened = match move opened_res {
+            .Ok(o) => move o,
+            .Err(err) => {
+                let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.describe())
+                send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+                return
+            },
+        }
+        let (status, resp_hdrs, handle) = http.OpenedResponse.into_parts(move opened)
+        let raw_hdr_pairs: Vec<(str, str)> = []
+        let entries = resp_hdrs.entries()
+        for i in 0..entries.len() {
+            let v_str = std.text.from_utf8_lossy(entries[i].value.view_of())
+            raw_hdr_pairs.push((entries[i].name.clone(), move v_str))
+        }
+        let content_type = sekans.util.to_ascii_lower(header_first(raw_hdr_pairs, "content-type") ?? "")
+        let is_html = content_type.contains("text/html")
+        let ce_vals = header_all(raw_hdr_pairs, "content-encoding")
+        let content_encoding = std.text.join(ce_vals, ", ")
+        let out_headers = transform_response_headers(
+            raw_hdr_pairs,
+            studio_origin,
+            upstream.base_no_slash,
+            proxy_origin,
+        )
+        let reason = default_reason_phrase(status)
+
+        if is_bodyless_response(req.method, status) {
+            let _ = try http.Client.close_body(move handle)
+            let head_wire = serialize_downstream_response_head(status, reason, out_headers, Option.None, false)
+            let _ = try send_all_poll(client_fd, head_wire.view_of())
+            return
+        }
+
+        if is_html {
+            let raw_body: Vec<u8> = []
+            let read_err: Option<str> = Option.None
+            loop () {
+                if stop.load(std.sync.Ordering.Acquire) {
+                    break
+                }
+                let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try http.Client.read_body(mut handle, 32768u64)
+                match move chunk_res {
+                    .Ok(ch) => {
+                        if !ch.data.is_empty() {
+                            raw_body.push_bytes(ch.data.view_of())
+                        }
+                        if ch.done {
+                            break
+                        }
+                        continue()
+                    },
+                    .Err(e) => {
+                        read_err = Option.Some(e.describe())
+                        break
+                    },
+                }
+            }
+            let _ = try http.Client.close_body(move handle)
+            if read_err is .Some(msg) {
+                send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to read upstream response: $msg")
+                return
+            }
+            let decoded = decompress_response_body(content_encoding, raw_body.view_of()) catch {
+                sekans.util.SekansError { message } => {
+                    send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Failed to decode upstream response: $message")
+                    return
+                }
+            }
+            let html = std.text.from_utf8_lossy(decoded.view_of())
+            let injected = inject_bridge_into_html(html, studio_origin)
+            let injected_bytes = std.bytes.of_str(injected)
+            let head_wire = serialize_downstream_response_head(
+                status,
+                reason,
+                out_headers,
+                Option.Some(injected_bytes.len()),
+                false,
+            )
+            let _ = try {
+                send_all_poll(client_fd, head_wire.view_of())?
+                send_all_poll(client_fd, injected_bytes.view_of())?
+            }
+            return
+        }
+
+        // Streaming non-HTML over HTTPS
+        let head_wire = serialize_downstream_response_head(status, reason, out_headers, Option.None, true)
+        let head_ok: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, head_wire.view_of())
+        if head_ok is .Err(_) {
+            let _ = try http.Client.close_body(move handle)
+            return
+        }
+        let is_gzip = content_encoding_kind(content_encoding) == "gzip"
+        let gz = std.compress.gzip.Decoder.with_options(
+            std.compress.gzip.Options { max_out: std.u64.MAX },
+        )
+        loop () {
+            if stop.load(std.sync.Ordering.Acquire) {
+                break
+            }
+            let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try http.Client.read_body(mut handle, 16384u64)
+            match move chunk_res {
+                .Ok(ch) => {
+                    if !ch.data.is_empty() {
+                        let s_ok: Result<(), sekans.util.SekansError> = try stream_payload_piece(
+                            client_fd,
+                            ch.data.view_of(),
+                            is_gzip,
+                            mut gz,
+                        )
+                        if s_ok is .Err(_) {
+                            break
+                        }
+                    }
+                    if ch.done {
+                        break
+                    }
+                    continue()
+                },
+                .Err(_) => break,
+            }
+        }
+        let _ = try http.Client.close_body(move handle)
+        if is_gzip {
+            let tail: Vec<u8> = []
+            let fin_ok: Result<u64, std.compress.gzip.Error> = try gz.finish(mut tail)
+            if fin_ok is .Ok(_) && !tail.is_empty() {
+                let _ = try write_chunked_piece(client_fd, tail.view_of())
+            }
+        }
+        let _ = try write_chunked_end(client_fd)
+    }
+}
+
+// =========================================================================
+// WebSocket / HMR Reverse Proxy (ws:// direct TCP + wss:// via http.WsConn)
+// =========================================================================
+
+priv fn is_websocket_upgrade_request(req: ParsedHttpRequestHead) -> bool {
+    if sekans.util.to_ascii_lower(req.method) != "get" {
+        return false
+    }
+    if !header_has_token_ci(req.headers, "upgrade", "websocket") {
+        return false
+    }
+    if !header_has_token_ci(req.headers, "connection", "upgrade") {
+        return false
+    }
+    match header_first(req.headers, "sec-websocket-key") {
+        .Some(k) => !k.trim().is_empty(),
+        .None => false,
+    }
+}
+
+priv fn generate_ws_key() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { .. } => [
+            0x74u8, 0x68u8, 0x65u8, 0x20u8, 0x73u8, 0x61u8, 0x6du8, 0x70u8,
+            0x6cu8, 0x65u8, 0x20u8, 0x6eu8, 0x6fu8, 0x6eu8, 0x63u8, 0x65u8,
+        ]
+    }
+    if raw.len() == 16u64 {
+        std.enc.base64_str(raw.view_of(), std.enc.Base64.Standard)
+    } else {
+        "dGhlIHNhbXBsZSBub25jZQ=="
+    }
+}
+
+priv fn forward_ws_messages(
+    dst_fd: std.os.Fd,
+    msgs: Vec<sekans.ws.WsMessage>,
+    masked: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { sekans.util.SekansError } {
+    for msg in msgs {
+        match move msg {
+            sekans.ws.WsMessage.Close { .. } => {
+                let close_frame = sekans.ws.ws_encode_message(
+                    sekans.ws.WsMessage.Close { code: 1005u16, reason: "" },
+                    masked,
+                )
+                let _ = try send_all_poll(dst_fd, close_frame.view_of())
+                return true
+            },
+            other => {
+                let frame = sekans.ws.ws_encode_message(other, masked)
+                send_all_poll(dst_fd, frame.view_of())?
+            },
+        }
+    }
+    false
+}
+
+priv fn drain_ws_socket_and_forward(
+    src_fd: std.os.Fd,
+    dst_fd: std.os.Fd,
+    mut dec: sekans.ws.WsDecoder,
+    dst_masked: bool,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let tmp = std.bytes.Bytes.new()
+    let msgs: Vec<sekans.ws.WsMessage> = []
+    loop () {
+        tmp.clear()
+        let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(src_fd, mut tmp, RECV_CHUNK_BYTES)
+        match r {
+            .Ok(n) => {
+                if n == 0u64 {
+                    // Peer closed TCP connection
+                    break true
+                }
+                msgs.clear()
+                let dec_res: Result<(), sekans.util.SekansError> = try dec.push_and_decode(tmp.view_of(), mut msgs)
+                if dec_res is .Err(_) {
+                    break true
+                }
+                if !msgs.is_empty() {
+                    let fwd_res: Result<bool, sekans.util.SekansError> = try forward_ws_messages(dst_fd, msgs, dst_masked)
+                    msgs.clear()
+                    match fwd_res {
+                        .Ok(closed) => {
+                            if closed {
+                                break true
+                            }
+                        },
+                        .Err(_) => break true,
+                    }
+                }
+                continue()
+            },
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.WouldBlock {
+                    break false
+                }
+                break true
+            },
+        }
+    }
+}
+
+priv fn proxy_websocket_tcp(
+    client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    upstream: UpstreamUrl,
+    req: ParsedHttpRequestHead,
+    client_key: str,
+    protocols: Vec<str>,
+    cookie_opt: Option<str>,
+    client_tail: [u8],
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll } {
+    let up_res: Result<std.os.Fd, sekans.util.SekansError> = try dial_upstream_tcp(upstream.host, upstream.port)
+    let upstream_fd = match move up_res {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
+            send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+            return
+        },
+    }
+    defer std.sys.Net.close_quiet(move upstream_fd)
+    let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+
+    let up_key = generate_ws_key()
+    let expected_accept = sekans.ws.compute_accept_key(up_key)
+    let base_path = upstream_base_path(upstream)
+    let target_path = if base_path.is_empty() {
+        req.target.clone()
+    } else {
+        "$base_path${req.target}"
+    }
+
+    let hs = std.bytes.Bytes.with_capacity(512u64)
+    hs.push_str("GET $target_path HTTP/1.1\r\n")
+    hs.push_str("Host: ${upstream.host_header}\r\n")
+    hs.push_str("Origin: ${upstream.base_no_slash}\r\n")
+    hs.push_str("Upgrade: websocket\r\n")
+    hs.push_str("Connection: Upgrade\r\n")
+    hs.push_str("Sec-WebSocket-Key: $up_key\r\n")
+    hs.push_str("Sec-WebSocket-Version: 13\r\n")
+    if !protocols.is_empty() {
+        let joined = sekans.ws.join_subprotocols(protocols)
+        hs.push_str("Sec-WebSocket-Protocol: $joined\r\n")
+    }
+    if cookie_opt is .Some(cookie_val) {
+        if !cookie_val.is_empty() {
+            hs.push_str("Cookie: $cookie_val\r\n")
+        }
+    }
+    hs.push_str("\r\n")
+
+    let send_ok: Result<(), sekans.util.SekansError> = try send_all_poll(upstream_fd, hs.view_of())
+    if send_ok is .Err(err) {
+        let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
+        send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+        return
+    }
+
+    let up_rx = std.bytes.Bytes.new()
+    let hs_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+    let head_opt_res: Result<Option<u64>, sekans.util.SekansError> = try read_http_head_buf(
+        upstream_fd,
+        mut up_rx,
+        stop,
+        hs_deadline,
+    )
+    let head_end = match head_opt_res {
+        .Ok(.Some(end)) => end,
+        .Ok(.None) => {
+            send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Upstream closed during WebSocket handshake")
+            return
+        },
+        .Err(err) => {
+            send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Upstream WebSocket handshake failed: ${err.message}")
+            return
+        },
+    }
+    let up_head_res: Result<ParsedHttpResponseHead, sekans.util.SekansError> = try parse_http_response_head(
+        up_rx.view_of(),
+        head_end,
+    )
+    let up_head = match move up_head_res {
+        .Ok(h) => move h,
+        .Err(err) => {
+            send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Invalid upstream WebSocket response: ${err.message}")
+            return
+        },
+    }
+    if up_head.status != 101u16 {
+        send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Upstream rejected WebSocket upgrade with HTTP ${up_head.status}")
+        return
+    }
+    let up_accept = (header_first(up_head.headers, "sec-websocket-accept") ?? "").trim()
+    if up_accept != expected_accept {
+        send_http_simple(client_fd, 502u16, "text/plain; charset=utf-8", "Upstream returned invalid Sec-WebSocket-Accept")
+        return
+    }
+    let selected_proto: Option<str> = match header_first(up_head.headers, "sec-websocket-protocol") {
+        .Some(raw_p) => {
+            let trimmed = raw_p.trim()
+            if trimmed.is_empty() || protocols.is_empty() || !protocols.contains(trimmed) {
+                Option.None
+            } else {
+                Option.Some(trimmed)
+            }
+        },
+        .None => Option.None,
+    }
+
+    // Complete downstream 101 handshake
+    let down_101 = sekans.ws.build_upgrade_response(client_key, selected_proto)
+    let down_bytes = std.bytes.of_str(down_101)
+    let down_ok: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, down_bytes.view_of())
+    if down_ok is .Err(_) {
+        return
+    }
+
+    // Set up RFC 6455 bidirectional decoders
+    let client_dec = sekans.ws.WsDecoder.new(MAX_REQUEST_BODY_BYTES, true)
+    let upstream_dec = sekans.ws.WsDecoder.new(MAX_REQUEST_BODY_BYTES, false)
+
+    // Process any pipelined frames received right after the HTTP 101 / upgrade headers
+    if client_tail.len > 0u64 {
+        let c_msgs: Vec<sekans.ws.WsMessage> = []
+        let ok: Result<bool, sekans.util.SekansError> = try {
+            client_dec.push_and_decode(client_tail, mut c_msgs)?
+            forward_ws_messages(upstream_fd, c_msgs, true)?
+        }
+        match ok {
+            .Ok(true) | .Err(_) => return,
+            .Ok(false) => (),
+        }
+    }
+    if head_end < up_rx.len() {
+        let u_msgs: Vec<sekans.ws.WsMessage> = []
+        let ok: Result<bool, sekans.util.SekansError> = try {
+            upstream_dec.push_and_decode(up_rx.view_of()[head_end..up_rx.len()], mut u_msgs)?
+            forward_ws_messages(client_fd, u_msgs, false)?
+        }
+        match ok {
+            .Ok(true) | .Err(_) => return,
+            .Ok(false) => (),
+        }
+    }
+
+    // Bidirectional Poll relay loop
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => return
+    }
+    defer close_poller_quiet(mut poller)
+    let reg_ok: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, client_fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, upstream_fd.borrow(), std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+    }
+    if reg_ok is .Err(_) {
+        return
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    loop () {
+        if stop.load(std.sync.Ordering.Acquire) {
+            break
+        }
+        let n_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poller, mut events, Option.Some(POLL_TICK_NS))
+        let n = match n_res {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        if n == 0u64 {
+            continue()
+        }
+        let should_stop = for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == 1u64 {
+                if ev.readable || ev.hangup || ev.error {
+                    if drain_ws_socket_and_forward(client_fd, upstream_fd, mut client_dec, true) {
+                        break true
+                    }
+                }
+            } else if ev.token.raw == 2u64 {
+                if ev.readable || ev.hangup || ev.error {
+                    if drain_ws_socket_and_forward(upstream_fd, client_fd, mut upstream_dec, false) {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if should_stop {
+            break
+        }
+        continue()
+    }
+}
+
+priv fn proxy_websocket_tls(
+    client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    upstream: UpstreamUrl,
+    req: ParsedHttpRequestHead,
+    client_key: str,
+    protocols: Vec<str>,
+    cookie_opt: Option<str>,
+    client_tail: [u8],
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs } {
+    let rest = if upstream.base_no_slash.len() > 8u64 {
+        upstream.base_no_slash[8u64..upstream.base_no_slash.len()].clone()
+    } else {
+        upstream.host_header.clone()
+    }
+    let ws_url = "wss://$rest${req.target}"
+    let extra: Vec<(str, str)> = [("Origin", upstream.base_no_slash.clone())]
+    if cookie_opt is .Some(cookie_val) {
+        if !cookie_val.is_empty() {
+            extra.push(("Cookie", cookie_val.clone()))
+        }
+    }
+    let first_proto: Option<str> = if protocols.is_empty() { Option.None } else { Option.Some(protocols[0].clone()) }
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: false,
+        allow_private_ips: true,
+        connect_timeout_ms: 10_000u64,
+        client: http.WsClientConfig {},
+    }
+
+    provide { FsTlsRoots, http.DnsLookup } {
+        let conn_res: Result<http.WsConn, http.WsConnError> = try http.WsConn.connect(
+            ws_url,
+            extra.view_of(),
+            first_proto,
+            dial_cfg,
+        )
+        let ws_conn = match move conn_res {
+            .Ok(c) => move c,
+            .Err(_) => {
+                let html = upstream_error_html(cfg.target, upstream.base_no_slash, "Upstream wss:// connection failed")
+                send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+                return
+            },
+        }
+        let selected = ws_conn.protocol_cloned()
+        let down_101 = sekans.ws.build_upgrade_response(client_key, selected)
+        let down_ok: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, std.bytes.of_str(down_101).view_of())
+        if down_ok is .Err(_) {
+            http.WsConn.abort(move ws_conn)
+            return
+        }
+
+        let client_dec = sekans.ws.WsDecoder.new(MAX_REQUEST_BODY_BYTES, true)
+        let pending_client_msgs: Vec<sekans.ws.WsMessage> = []
+        if client_tail.len > 0u64 {
+            let _ = try client_dec.push_and_decode(client_tail, mut pending_client_msgs)
+        }
+        let tmp = std.bytes.Bytes.new()
+        let closed = false
+
+        loop () {
+            if stop.load(std.sync.Ordering.Acquire) || closed {
+                break
+            }
+            // Non-blocking drain of client socket -> upstream WsConn
+            loop () {
+                tmp.clear()
+                let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(client_fd, mut tmp, RECV_CHUNK_BYTES)
+                match r {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            closed = true
+                            break
+                        }
+                        let dec_ok: Result<(), sekans.util.SekansError> = try client_dec.push_and_decode(tmp.view_of(), mut pending_client_msgs)
+                        if dec_ok is .Err(_) {
+                            closed = true
+                            break
+                        }
+                        continue()
+                    },
+                    .Err(io_err) => {
+                        if io_err.kind == std.sys.IoKind.WouldBlock {
+                            break
+                        }
+                        closed = true
+                        break
+                    },
+                }
+            }
+            let send_deadline = std.sys.Clock.now() + 5_000_000_000u64
+            for msg in pending_client_msgs {
+                match move msg {
+                    sekans.ws.WsMessage.Text { text } => {
+                        let s_res: Result<(), http.WsConnError> = try ws_conn.send_text(text, send_deadline)
+                        if s_res is .Err(_) { closed = true; break }
+                    },
+                    sekans.ws.WsMessage.Binary { data } => {
+                        let s_res: Result<(), http.WsConnError> = try ws_conn.send_binary(data.view_of(), send_deadline)
+                        if s_res is .Err(_) { closed = true; break }
+                    },
+                    sekans.ws.WsMessage.Ping { data } => {
+                        let s_res: Result<(), http.WsConnError> = try ws_conn.send_ping(data.view_of(), send_deadline)
+                        if s_res is .Err(_) { closed = true; break }
+                    },
+                    sekans.ws.WsMessage.Pong { data } => {
+                        let s_res: Result<(), http.WsConnError> = try ws_conn.send_pong(data.view_of(), send_deadline)
+                        if s_res is .Err(_) { closed = true; break }
+                    },
+                    sekans.ws.WsMessage.Close { .. } => {
+                        closed = true
+                        break
+                    },
+                }
+            }
+            pending_client_msgs.clear()
+            if closed {
+                break
+            }
+            // Poll upstream WsConn with short tick
+            let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try ws_conn.next_event(std.sys.Clock.now() + POLL_TICK_NS)
+            match move ev_res {
+                .Ok(.Some(ev)) => {
+                    let down_msg_opt: Option<sekans.ws.WsMessage> = match move ev {
+                        http.WsEvent.Message(http.WsMessage.Text(t)) => Option.Some(sekans.ws.WsMessage.Text { text: move t }),
+                        http.WsEvent.Message(http.WsMessage.Binary(b)) => Option.Some(sekans.ws.WsMessage.Binary { data: move b }),
+                        http.WsEvent.Ping(p) => Option.Some(sekans.ws.WsMessage.Ping { data: move p }),
+                        http.WsEvent.Pong(p) => Option.Some(sekans.ws.WsMessage.Pong { data: move p }),
+                        http.WsEvent.Closed(_) => {
+                            let cf = sekans.ws.ws_encode_message(sekans.ws.WsMessage.Close { code: 1005u16, reason: "" }, false)
+                            let _ = try send_all_poll(client_fd, cf.view_of())
+                            closed = true
+                            Option.None
+                        },
+                        http.WsEvent.Opened { .. } => Option.None,
+                    }
+                    if down_msg_opt is .Some(dm) {
+                        let frame = sekans.ws.ws_encode_message(dm, false)
+                        let f_res: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, frame.view_of())
+                        if f_res is .Err(_) {
+                            closed = true
+                        }
+                    }
+                },
+                .Ok(.None) => {
+                    closed = true
+                },
+                .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => (),
+                .Err(_) => {
+                    closed = true
+                },
+            }
+            continue()
+        }
+        http.WsConn.close(move ws_conn, http.WsClose.NoStatus, 500u64)
+    }
+}
+
+// =========================================================================
+// Live Reverse Proxy Server: bind, close, single-connection handler, loop
+// =========================================================================
+
+pub fn bind_proxy(cfg: ProxyConfig) -> BoundProxy needs { std.sys.Net } fails { sekans.util.SekansError } {
+    let parsed = parse_upstream_url(cfg.upstream_url)?
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr.LOCALHOST,
+        port: cfg.bind_port,
+    }
+    let listener = std.sys.Net.listen(
+        addr,
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 },
+    ) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to bind proxy listener on 127.0.0.1:${cfg.bind_port}: ${std.sys.IoKind.message(kind)}")
+    }
+    let port = std.sys.Net.local_port(listener) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Net.close_quiet(move listener)
+            fail sekans.util.err("Failed to query bound proxy port: ${std.sys.IoKind.message(kind)}")
+        }
+    }
+    let info = sekans.types.ProxyInfo {
+        target: cfg.target.clone(),
+        upstream_url: parsed.base_no_slash.clone(),
+        proxy_port: port,
+        proxy_url: "http://127.0.0.1:${std.text.show(port)}",
+    }
+    BoundProxy {
+        listener: move listener,
+        port,
+        info,
+        cfg: cfg.clone(),
+    }
+}
+
+pub fn close_bound_proxy(move bound: BoundProxy) needs { std.sys.Net } {
+    let BoundProxy { listener, .. } = move bound
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn handle_proxy_connection_inner(
+    move client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    proxy_port: u16,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+
+    let rx = std.bytes.Bytes.new()
+    let head_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+    let head_opt_res: Result<Option<u64>, sekans.util.SekansError> = try read_http_head_buf(
+        client_fd,
+        mut rx,
+        stop,
+        head_deadline,
+    )
+    let head_end = match head_opt_res {
+        .Ok(.Some(end)) => end,
+        .Ok(.None) => return,
+        .Err(err) => {
+            send_http_simple(client_fd, 400u16, "text/plain; charset=utf-8", "Bad Request: ${err.message}")
+            return
+        },
+    }
+
+    let req_res: Result<ParsedHttpRequestHead, sekans.util.SekansError> = try parse_http_request_head(rx.view_of(), head_end)
+    let req = match move req_res {
+        .Ok(r) => move r,
+        .Err(err) => {
+            send_http_simple(client_fd, 400u16, "text/plain; charset=utf-8", "Bad Request: ${err.message}")
+            return
+        },
+    }
+
+    // Validate optional Host against bound proxy port
+    let host_vals = header_all(req.headers, "host")
+    for h in host_vals {
+        if !sekans.runtime.is_allowed_loopback_host(h, proxy_port) {
+            send_http_simple(client_fd, 403u16, "text/plain; charset=utf-8", "Forbidden Host header")
+            return
+        }
+    }
+
+    // Validate optional Origin against bound proxy port or Studio port
+    let origin_vals = header_all(req.headers, "origin")
+    for o in origin_vals {
+        if !is_allowed_proxy_origin_header(o, proxy_port, cfg.studio_port) {
+            send_http_simple(client_fd, 403u16, "text/plain; charset=utf-8", "Forbidden Origin header")
+            return
+        }
+    }
+
+    let upstream_res: Result<UpstreamUrl, sekans.util.SekansError> = try parse_upstream_url(cfg.upstream_url)
+    let upstream = match move upstream_res {
+        .Ok(u) => move u,
+        .Err(err) => {
+            let html = upstream_error_html(cfg.target, cfg.upstream_url, err.message)
+            send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
+            return
+        },
+    }
+
+    // Check WebSocket / HMR upgrade BEFORE regular HTTP
+    if is_websocket_upgrade_request(req) {
+        let client_key = (header_first(req.headers, "sec-websocket-key") ?? "").trim()
+        let proto_headers = header_all(req.headers, "sec-websocket-protocol")
+        let protocols = sekans.ws.parse_subprotocols(proto_headers)
+        let cookie_headers = header_all(req.headers, "cookie")
+        let cookie_opt: Option<str> = if cookie_headers.is_empty() {
+            Option.None
+        } else {
+            Option.Some(std.text.join(cookie_headers, "; "))
+        }
+        let client_tail: Vec<u8> = []
+        if req.body_offset < rx.len() {
+            client_tail.push_bytes(rx.view_of()[req.body_offset..rx.len()])
+        }
+        if upstream.scheme == "https" {
+            proxy_websocket_tls(
+                client_fd,
+                cfg,
+                upstream,
+                req,
+                client_key,
+                protocols,
+                cookie_opt,
+                client_tail.view_of(),
+                stop,
+            )
+        } else {
+            proxy_websocket_tcp(
+                client_fd,
+                cfg,
+                upstream,
+                req,
+                client_key,
+                protocols,
+                cookie_opt,
+                client_tail.view_of(),
+                stop,
+            )
+        }
+        return
+    }
+
+    // Buffer incoming HTTP request body up to 16 MiB
+    let body_deadline = std.sys.Clock.now() + IO_TIMEOUT_NS
+    let body_res: Result<Vec<u8>, sekans.util.SekansError> = try read_client_request_body(
+        client_fd,
+        req,
+        rx.view_of(),
+        stop,
+        body_deadline,
+    )
+    let req_body = match move body_res {
+        .Ok(b) => move b,
+        .Err(err) => {
+            send_http_simple(client_fd, 400u16, "text/plain; charset=utf-8", "Failed to read request body: ${err.message}")
+            return
+        },
+    }
+
+    let proxy_origin = "http://127.0.0.1:${std.text.show(proxy_port)}"
+    let studio_origin = "http://127.0.0.1:${std.text.show(cfg.studio_port)}"
+
+    if upstream.scheme == "https" {
+        proxy_https_via_reactor(
+            client_fd,
+            cfg,
+            upstream,
+            proxy_port,
+            proxy_origin,
+            studio_origin,
+            req,
+            req_body.view_of(),
+            stop,
+        )
+    } else {
+        proxy_http_over_tcp(
+            client_fd,
+            cfg,
+            upstream,
+            proxy_port,
+            proxy_origin,
+            studio_origin,
+            req,
+            req_body.view_of(),
+            stop,
+        )
+    }
+}
+
+pub fn handle_proxy_connection(
+    move client_fd: std.os.Fd,
+    cfg: ProxyConfig,
+    proxy_port: u16,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let never_stop = std.sync.Atomic.new(false)
+    handle_proxy_connection_inner(move client_fd, cfg, proxy_port, never_stop)
+}
+
+priv linear struct ActiveProxyConn {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv fn run_proxy_conn_worker(
+    work_ch: std.sync.Channel<std.os.Fd>,
+    cfg: ProxyConfig,
+    proxy_port: u16,
+    stop: std.sync.Atomic<bool>,
+    done_sink: std.sync.Sink<u64>,
+    conn_id: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let fd_res: Result<std.os.Fd, std.sync.ChannelClosed> = try work_ch.recv()
+    match move fd_res {
+        .Ok(client_fd) => {
+            handle_proxy_connection_inner(move client_fd, cfg, proxy_port, stop)
+        },
+        .Err(_) => (),
+    }
+    let _ = std.sync.Sink.try_send(done_sink, conn_id)
+}
+
+priv fn reap_finished_conns(
+    done_ch: std.sync.Channel<u64>,
+    mut active: Vec<ActiveProxyConn>,
+) needs { std.tasks.Tasks } {
+    loop () {
+        match done_ch.try_recv() {
+            .Ok(done_id) => {
+                let found_idx: Option<u64> = Option.None
+                let view = std.Vec.view_linear(active)
+                for i in 0..view.len() {
+                    if view[i].id == done_id {
+                        found_idx = Option.Some(i)
+                        break
+                    }
+                }
+                if found_idx is .Some(idx) {
+                    let item_res: Result<ActiveProxyConn, std.NotFound> = try std.Vec.swap_remove(mut active, idx)
+                    match move item_res {
+                        .Ok(item) => {
+                            let ActiveProxyConn { task, .. } = move item
+                            std.tasks.Task.join_ok(move task)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+                continue()
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn join_all_active_conns(move active: Vec<ActiveProxyConn>) needs { std.tasks.Tasks } {
+    std.Vec.drain_with(move active) { move item =>
+        let ActiveProxyConn { task, .. } = move item
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+pub fn serve_proxy_loop(
+    move bound: BoundProxy,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let BoundProxy { listener, port, info: _, cfg } = move bound
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poller = match move poller_res {
+        .Ok(p) => move p,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            return
+        },
+    }
+    let reg_res: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(
+        mut poller,
+        listener.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Readable),
+    )
+    if reg_res is .Err(_) {
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+
+    let work_ch = std.sync.Channel.unbounded<std.os.Fd>()
+    let done_ch = std.sync.Channel.unbounded<u64>()
+    let done_sink = done_ch.sink()
+    let active: Vec<ActiveProxyConn> = std.Vec.new_linear()
+    let next_id: u64 = 1u64
+    let events: Vec<std.sys.PollEvent> = []
+
+    scope {
+        loop () {
+            reap_finished_conns(done_ch, mut active)
+            if stop.load(std.sync.Ordering.Acquire) {
+                break
+            }
+            let wait_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(
+                mut poller,
+                mut events,
+                Option.Some(POLL_TICK_NS),
+            )
+            let n = match wait_res {
+                .Ok(v) => v,
+                .Err(_) => break,
+            }
+            if n == 0u64 {
+                continue()
+            }
+            if stop.load(std.sync.Ordering.Acquire) {
+                break
+            }
+            // Accept all queued connections without blocking
+            loop () {
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+                match move acc_res {
+                    .Ok(client_fd) => {
+                        let send_res = work_ch.try_send(move client_fd)
+                        match move send_res {
+                            .Ok(_) => {
+                                let cid = next_id
+                                next_id += 1u64
+                                let task = fork {
+                                    run_proxy_conn_worker(
+                                        work_ch,
+                                        cfg,
+                                        port,
+                                        stop,
+                                        done_sink,
+                                        cid,
+                                    )
+                                }
+                                std.Vec.push_linear(mut active, ActiveProxyConn { id: cid, task: move task })
+                            },
+                            .Err(std.sync.SendError.Full { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                            .Err(std.sync.SendError.Closed { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                        }
+                        continue()
+                    },
+                    .Err(io_err) => {
+                        if io_err.kind == std.sys.IoKind.WouldBlock {
+                            break
+                        }
+                        break
+                    },
+                }
+            }
+            continue()
+        }
+
+        // Clean shutdown: stop accepting, close work channel, and join all active workers
+        close_poller_quiet(mut poller)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Channel.close(work_ch)
+        join_all_active_conns(move active)
+    }
+
+    // Drain any unconsumed sockets and release channels after all scoped borrows end
+    std.sync.Channel.close_drain(move work_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sync.Sink.release(move done_sink)
+    std.sync.Channel.release(move done_ch)
+}
