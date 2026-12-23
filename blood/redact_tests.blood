@@ -1,0 +1,184 @@
+namespace sekans.redact
+
+priv fn check_fixtures(cases: std.json.Value, truncated: bool) needs { std.r#test.Asserts } fails { NotFound } {
+    assert cases.is_array()
+    for i in 0..cases.len() {
+        let .Some(row) = cases.at_view(i) else { fail NotFound {} }
+        let .Some(raw) = row.get_view("input") else { fail NotFound {} }
+        let .Some(want) = row.get_view("expected") else { fail NotFound {} }
+        let .Some(input) = raw.as_str_view() else { fail NotFound {} }
+        let .Some(expected) = want.as_str_view() else { fail NotFound {} }
+        let got = if truncated { redact_text_truncated(input, true) } else { redact_text(input) }
+        std.r#test.assert_eq_str("fixture $i", got, expected)
+        let again = if truncated { redact_text_truncated(got, true) } else { redact_text(got) }
+        std.r#test.assert_eq_str("fixture $i on second pass", again, got)
+    }
+}
+
+test "normal redaction fixtures match and are idempotent" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("../tests/redact_parity_cases.json")?
+        let fixtures = std.json.Value.parse(source)?
+        let cases = fixtures.get("cases")?
+        assert cases.len() == 181
+        check_fixtures(cases, false)?
+    }
+}
+
+test "truncated redaction fixtures match and are idempotent" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("../tests/redact_parity_cases.json")?
+        let fixtures = std.json.Value.parse(source)?
+        let cases = fixtures.get("truncated_cases")?
+        assert cases.len() == 11
+        check_fixtures(cases, true)?
+    }
+}
+
+test "URL fields trim Unicode and normalize authority prefixes" {
+    assert sanitize_url("  \t\n") == ""
+    assert sanitize_url("　https:///a:p@b@host/path@x?x#y ") == "https://host/path@x"
+    assert sanitize_url("///alice@host#frag?x") == "//host"
+    assert sanitize_url("\\/\\u:p@host\\folder@file") == "//host\\folder@file"
+    assert sanitize_url("a+1.b-c:/\\u:p@host?q") == "a+1.b-c://host"
+    assert sanitize_url("custom:/a@b?x") == "custom:/a@b"
+    assert sanitize_url("1abc://u@host#x") == "1abc://u@host"
+    assert sanitize_url(" /rel@tive#x ") == "/rel@tive"
+    for scheme in ["hTtP", "https", "WS", "Wss", "ftp"] {
+        assert sanitize_url("$scheme:/u:p@host/path") == "$scheme://host/path"
+        assert sanitize_url("$scheme:\\u:p@host/path") == "$scheme://host/path"
+    }
+}
+
+test "field classification covers the complete normalized key set" {
+    for key in ["password", "Pass-Wd", "Pass Phrase", "Secret", "Token", "api_key",
+        "access.key", "clientKey", "Master Key", "SigningKey", "Encryption Key", "SSH Key",
+        "session[id]", "Session-Key", "AUTHORIZATION", "AuthKey", "auth.header",
+        "private Key", "Set-Cookie", "credential"] {
+        assert is_sensitive_field_key("config.$key.value")
+    }
+    for key in ["", "auth", "username", "session", "authCode", "toKen", "key"] {
+        assert !is_sensitive_field_key(key)
+    }
+}
+
+test "credentials use ASCII boundaries and exact prefix thresholds" {
+    assert redact_text("bEaReR\tabc-._~+/== Basic x Token a") == "bEaReR [REDACTED] Basic [REDACTED] Token [REDACTED]"
+    assert redact_text("xBearer x _Basic y 1Token z") == "xBearer x _Basic y 1Token z"
+    let jwt = "eyJ0123456789.abcdefghij.0123456789"
+    assert redact_text("日$jwt!") == "日[REDACTED_JWT]!"
+    for short in ["eyJ123456789.abcdefghij.0123456789", "eyJ0123456789.abcdefghi.0123456789",
+        "eyJ0123456789.abcdefghij.123456789", "x$jwt", "sk-12345678901", "ghp_123456789012345",
+        "xoxb-123456789", "ghe_1234567890123456", "xoxd-1234567890", "_sk-123456789012"] {
+        assert redact_text(short) == short
+    }
+    assert redact_text("sk-1234567890_x--") == "[REDACTED_KEY]--"
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"] {
+        assert redact_text("${prefix}1234567890123456") == "[REDACTED_KEY]"
+    }
+    for prefix in ["xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"] {
+        assert redact_text("${prefix}123-567890") == "[REDACTED_KEY]"
+    }
+}
+
+test "JSON span replacements preserve whitespace, escape spelling, ordering and number syntax" {
+    let raw = "log { \"ok\" : [ true, false, null, -0.20E+31, \"\\u00e9\" ], \"p\\u0061ssword\" : {\"x\":1} } end"
+    assert redact_text(raw) == "log { \"ok\" : [ true, false, null, -0.20E+31, \"\\u00e9\" ], \"p\\u0061ssword\" : \"[REDACTED]\" } end"
+    let input = "{\"//h\":1,\"//h [2]\":2,\"//h?q=one\":3,\"//h?q=two\":4,\"//h\":5}"
+    let output = "{\"//h\":1,\"//h [2]\":2,\"//h [3]\":3,\"//h [4]\":4,\"//h [5]\":5}"
+    assert redact_text(input) == output
+    assert redact_text(output) == output
+    assert redact_text("a [\"token=abc\"] b {\"cookie\":null}") == "a [\"token=[REDACTED]\"] b {\"cookie\":\"[REDACTED]\"}"
+}
+
+test "incomplete data keeps the original key spelling and quote style" {
+    assert redact_text("user['p\\X61ssword'] = 'a\\'b'") == "user['p\\X61ssword'] = '[REDACTED]'"
+    assert redact_text("user [ \"p\\U{0000061}ssword\" ]: xx") == "user [ \"p\\U{0000061}ssword\" ]: [REDACTED]"
+    assert redact_text("\\\"password\\\"\\n:\\t\\\"PRIVATE\\\"") == "\\\"password\\\"\\n:\\t\\\"[REDACTED]\\\""
+    assert redact_text("secret=abc[1]{x}tail&next=ok") == "secret=[REDACTED]&next=ok"
+    assert redact_text("key='ok' password=`multi\nline") == "key='ok' password=`[REDACTED]`"
+    assert redact_text("Cookie: prefs={a:'}'}; session=PRIVATE\nok") == "Cookie: [REDACTED]\nok"
+}
+
+test "truncation distinguishes wrapped and terminated authorities from incomplete ones" {
+    for complete in ["\"https://host\"", "<https://host:8080>", "`//service`", "https://localhost:80}",
+        "https://a.b:8080'", "https://service.test:8080 next", "https://host/path", "https://host next"] {
+        assert redact_text_truncated(complete, true) == complete
+    }
+    for prefix in ["//", "wss://", "https:\\/\\/", "https:\\U002F\\u002f"] {
+        let raw = "${prefix}user:p"
+        assert redact_text_truncated(raw, false) == raw
+        assert redact_text_truncated(raw, true) == "${prefix}[REDACTED]"
+    }
+    assert redact_text_truncated("https://localhost:8080", true) == "https://[REDACTED]"
+}
+
+test "arbitrary length sensitive keys and long escaped values" {
+    let key = "a1".repeat(16384)
+    assert redact_text("${key}Token=PRIVATE") == "${key}Token=[REDACTED]"
+    assert redact_text("{\"${key}password\":\"PRIVATE\"}") == "{\"${key}password\":\"[REDACTED]\"}"
+    let escapes = "\\\\".repeat(8192)
+    let raw = "Error: {\"data\":\"{\\\"credentials\\\":\\\"${escapes}PRIVATE\\\"}\"}"
+    assert !redact_text(raw).contains("PRIVATE")
+}
+
+test "deep encoded JSON fails closed and structural attempts are bounded" {
+    let nested = "https://u:PRIVATE@h"
+    for _ in 0..8u64 {
+        nested = "[${std.json.encode(nested)}]"
+    }
+    let clean = redact_text("Error: $nested")
+    assert !clean.contains("PRIVATE")
+    assert clean.contains("[REDACTED]")
+    assert redact_text(clean) == clean
+    let broken = "{\"a\":".repeat(4096)
+    assert redact_text(broken) == broken
+    let arrays = "[".repeat(16384)
+    assert !redact_text("${arrays}password=PRIVATE").contains("PRIVATE")
+}
+
+test "thousands of sanitized object keys use successive suffixes" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{")
+    for i in 0..2048u64 {
+        if i > 0 { buf.push_str(",") }
+        buf.push_str("\"//a?x=$i\":$i")
+    }
+    buf.push_str("}")
+    let clean = redact_text(buf.to_str()?)
+    assert clean.ends_with("\"//a [2048]\":2047}")
+    assert redact_text(clean) == clean
+}
+
+test "space-heavy userinfo at n=16384" {
+    for n in [2048u64, 16384u64] {
+        let user = "a".repeat(n)
+        let spaces = " ".repeat(n)
+        assert redact_text("https://$user:p$spaces@host/path") == "https://[REDACTED]@host/path"
+    }
+}
+
+test "adversarial URL and quotation runs" {
+    let scheme = "a1".repeat(8192)
+    let commas = ",".repeat(16384)
+    let apostrophes = "a'".repeat(4096)
+    for raw in ["a1".repeat(16384), "$scheme://127.0.0.1", "/,".repeat(4096), "https://$commas",
+        "'https://${apostrophes}host/path'", "\\'=a".repeat(8192), "\\\\\\\"=a".repeat(8192)] {
+        assert redact_text(raw) == raw
+    }
+    let braces = "}".repeat(32740)
+    assert redact_text_truncated("https://u:${braces}a", true) == "https://[REDACTED]"
+    let repeated = "\\\"".repeat(4096)
+    assert redact_text("\"$repeated") == "\"$repeated"
+}
+
+test "overlapping escaped keys reuse their closing quote and retry at decoder changes" {
+    let run = "\\\\\\\"=a".repeat(8192)
+    let benign = "$run\\\":value"
+    assert redact_text(benign) == benign
+    // Removing a prefix can switch the suffix from JSON decoding to raw
+    // classification, or from JavaScript fallback to strict JSON decoding.
+    for key in ["\\\"\\u0061\\\\\\\"toke\\n\\\"", "\\\"\\x61\\\\\\\"pass\\nword\\u0020\\\""] {
+        assert redact_text("$key:PRIVATE") == "$key:\\\"[REDACTED]\\\""
+    }
+}
