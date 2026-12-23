@@ -270,3 +270,59 @@ test "ws_send_message round-trips over real loopback non-blocking TCP sockets" {
         assert cli_msgs[0] == WsMessage.Text { text: "{\"type\":\"pong\"}" }
     }
 }
+
+test "ws_send_bytes_poll enforces single monotonic deadline across partial writes and WouldBlock" {
+    provide { std.sys.Host } {
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port: 0u16,
+        }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port,
+        }
+        let client = std.sys.Net.connect(peer_addr, Option.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        // Send a large buffer (32 MiB) against a peer that never reads so the socket saturates
+        // after partial writes and blocks on WouldBlock. With a 120ms deadline it must fail
+        // promptly near 120ms (not 200 * 120ms = 24s!).
+        let big_len: u64 = 32u64 * 1024u64 * 1024u64
+        let big: Vec<u8> = Vec.with_capacity(big_len)
+        let block: [u8; 4096] = [0x41u8; 4096]
+        for _ in 0u64..(big_len / 4096u64) {
+            big.push_bytes(block)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let timed_out = try {
+            ws_send_bytes_poll(client, big.view_of(), 120_000_000u64)?
+            false
+        } catch {
+            sekans.util.SekansError { message } => message.contains("timed out")
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert timed_out
+        assert elapsed_ns >= 100_000_000u64
+        assert elapsed_ns < 1_000_000_000u64
+
+        // Also test monotonic-clock deadline variant (`ws_send_bytes_poll_deadline`)
+        let t1 = std.sys.Clock.now()
+        let timed_out2 = try {
+            ws_send_bytes_poll_deadline(client, big.view_of(), 120_000_000u64)?
+            false
+        } catch {
+            sekans.util.SekansError { message } => message.contains("timed out")
+        }
+        let elapsed_ns2 = std.sys.Clock.now() - t1
+        assert timed_out2
+        assert elapsed_ns2 >= 100_000_000u64
+        assert elapsed_ns2 < 1_000_000_000u64
+    }
+}
