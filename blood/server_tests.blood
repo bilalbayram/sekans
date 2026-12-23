@@ -429,7 +429,8 @@ test "trust verifies current fingerprint before approval and revoke blocks subse
             let trust = "/api/trust"
             let dispatch = "/api/agent/dispatch"
             let body = r#"{"screen_id":"home","include_open_pins":true}"#
-            assert call(shared, "POST", dispatch, body).status == 403
+            let revoked = call(shared, "POST", dispatch, body)
+            assert revoked.status == 502 && content(revoked).contains("\"prompt\":")
             assert call(shared, "POST", trust, r#"{"scope":"other","approve":true}"#).status == 400
             assert call(shared, "POST", trust, r#"{"scope":"agent_command","approve":true}"#).status == 400
             assert call(shared, "POST", trust, r#"{"scope":"agent_command","approve":true,"fingerprint":"stale"}"#).status == 409
@@ -445,7 +446,8 @@ test "trust verifies current fingerprint before approval and revoke blocks subse
             assert saved.pins[0].agent_task_link == Option.Some("https://example.test/task/123")
             let revoke = call(shared, "POST", trust, r#"{"scope":"agent_command","approve":false}"#)
             assert revoke.status == 200 && content(revoke).contains("\"trusted\":false")
-            assert call(shared, "POST", dispatch, body).status == 403
+            let revoked = call(shared, "POST", dispatch, body)
+            assert revoked.status == 502 && content(revoked).contains("\"prompt\":")
             Shared.with_mutex(shared) { mut c =>
                 c.session_trust = true
                 c.config.raw.agent = .Some(sekans.types.AgentConfig { command: ["/bin/false"] })
