@@ -31,6 +31,7 @@ pub enum CliAction {
     RunStudio { args: StudioArgs },
     RunInit { args: InitArgs },
     ShowHelp { is_init: bool },
+    ShowHelpHelp,
     ShowVersion,
     ParseError { message: str },
 }
@@ -76,22 +77,47 @@ Options:
 "#
 }
 
-priv fn parse_env_bool(raw: Option<str>) -> bool {
-    match raw {
-        .Some(v) => {
-            let low = sekans.util.to_ascii_lower(v.trim())
-            low == "1" || low == "true" || low == "yes" || low == "on"
-        }
-        .None => false,
+pub fn help_help_text() -> str {
+    r#"Print this message or the help of the given subcommand(s)
+
+Usage: sekans help [COMMAND]...
+
+Arguments:
+  [COMMAND]...  Print help for the subcommand(s)
+"#
+}
+
+priv fn parse_env_bool_strict(raw: str) -> Result<bool, str> {
+    if raw.is_empty() {
+        Result.Err("error: a value is required for '--ios' but none was supplied")
+    } else if raw == "true" {
+        Result.Ok(true)
+    } else if raw == "false" {
+        Result.Ok(false)
+    } else {
+        Result.Err("error: invalid value '$raw' for '--ios'\n  [possible values: true, false]")
     }
 }
 
 priv fn parse_u16_str(raw: str) -> Option<u16> {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Option.None
     }
-    let v = std.num.parse_u64(trimmed) catch {
+    let digits = if raw.starts_with("+") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if digits.is_empty() {
+        return Option.None
+    }
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+    }
+    let v = std.num.parse_u64(digits) catch {
         std.Malformed { .. } => return Option.None,
         std.Overflow { .. } => return Option.None,
     }
@@ -106,81 +132,277 @@ priv fn split_long_opt(arg: str) -> (str, Option<str>) {
     (arg[0..eq].clone(), Option.Some(arg[(eq + 1u64)..arg.len()].clone()))
 }
 
-priv fn take_opt_val(args: Vec<str>, idx: u64, inline_val: Option<str>, flag_name: str) -> Result<(str, u64), str> {
+priv fn short_attached_val(rest: str, after_k: u64) -> Option<str> {
+    if after_k >= rest.len() {
+        return Option.None
+    }
+    let tail = rest[after_k..rest.len()].clone()
+    if tail.starts_with("=") {
+        Option.Some(tail[1..tail.len()].clone())
+    } else {
+        Option.Some(tail)
+    }
+}
+
+priv fn take_opt_val(args: Vec<str>, idx: u64, inline_val: Option<str>, flag_display: str) -> Result<(str, u64), str> {
     match inline_val {
         .Some(v) => Result.Ok((v.clone(), idx + 1u64)),
         .None => {
             if idx + 1u64 >= args.len() {
-                Result.Err("error: a value is required for '$flag_name' but none was supplied")
+                Result.Err("error: a value is required for '$flag_display' but none was supplied")
             } else {
-                Result.Ok((args[idx + 1u64].clone(), idx + 2u64))
+                let next = args[idx + 1u64].clone()
+                if next.starts_with("-") && next.len() > 1u64 {
+                    Result.Err("error: a value is required for '$flag_display' but none was supplied")
+                } else {
+                    Result.Ok((next, idx + 2u64))
+                }
             }
         }
     }
 }
 
+priv fn take_nonempty_opt_val(args: Vec<str>, idx: u64, inline_val: Option<str>, flag_display: str) -> Result<(str, u64), str> {
+    match take_opt_val(args, idx, inline_val, flag_display) {
+        .Ok(pair) => {
+            if pair.0.is_empty() {
+                Result.Err("error: a value is required for '$flag_display' but none was supplied")
+            } else {
+                Result.Ok(pair)
+            }
+        }
+        .Err(msg) => Result.Err(msg),
+    }
+}
+
+priv fn apply_root_env(
+    mut studio: StudioArgs,
+    seen_config: bool,
+    seen_url: bool,
+    seen_ios: bool,
+    seen_udid: bool,
+    seen_bundle_id: bool,
+    seen_scheme: bool,
+    seen_port: bool,
+) -> Result<(), str> needs { std.sys.Env } {
+    if !seen_config {
+        if std.sys.Env.var("SEKANS_CONFIG") is .Some(v) {
+            if v.is_empty() {
+                return Result.Err("error: a value is required for '--config <CONFIG>' but none was supplied")
+            }
+            studio.config = Option.Some(v)
+        }
+    }
+    if !seen_url {
+        if std.sys.Env.var("SEKANS_URL") is .Some(v) {
+            studio.url = Option.Some(v)
+        }
+    }
+    if !seen_ios {
+        if std.sys.Env.var("SEKANS_IOS") is .Some(v) {
+            match parse_env_bool_strict(v) {
+                .Ok(b) => studio.ios = b,
+                .Err(msg) => return Result.Err(msg),
+            }
+        }
+    }
+    if !seen_udid {
+        if std.sys.Env.var("SEKANS_IOS_UDID") is .Some(v) {
+            studio.udid = Option.Some(v)
+        }
+    }
+    if !seen_bundle_id {
+        if std.sys.Env.var("SEKANS_IOS_BUNDLE_ID") is .Some(v) {
+            studio.bundle_id = Option.Some(v)
+        }
+    }
+    if !seen_scheme {
+        if std.sys.Env.var("SEKANS_IOS_SCHEME") is .Some(v) {
+            studio.scheme = Option.Some(v)
+        }
+    }
+    if !seen_port {
+        if std.sys.Env.var("SEKANS_PORT") is .Some(v) {
+            match parse_u16_str(v) {
+                .Some(p) => studio.port = p,
+                .None => return Result.Err("error: invalid value '$v' for '--port <PORT>': invalid digit or out of range (0..=65535)"),
+            }
+        }
+    }
+    Result.Ok(())
+}
+
 priv fn parse_init_args(args: Vec<str>, start_idx: u64) -> CliAction {
     let out = InitArgs {}
+    let seen_url = false
+    let seen_ios = false
+    let seen_udid = false
+    let seen_bundle_id = false
+    let seen_scheme = false
+    let seen_output = false
+    let seen_force = false
+
     loop (i: u64 = start_idx) {
         if i >= args.len() {
             break CliAction.RunInit { args: out }
         }
         let raw = args[i].clone()
-        if raw == "-h" || raw == "--help" {
-            break CliAction.ShowHelp { is_init: true }
+        if raw == "--" {
+            if i + 1u64 < args.len() {
+                break CliAction.ParseError { message: "error: unexpected argument '${args[i + 1u64]}' found" }
+            }
+            break CliAction.RunInit { args: out }
         }
-        let (flag, inline_val) = split_long_opt(raw)
-        if flag == "--ios" {
-            if inline_val.is_some() {
-                break CliAction.ParseError { message: "error: unexpected value for '--ios'" }
-            }
-            out.ios = true
-            continue(i + 1u64)
-        } else if flag == "-f" || flag == "--force" {
-            if inline_val.is_some() {
-                break CliAction.ParseError { message: "error: unexpected value for '--force'" }
-            }
-            out.force = true
-            continue(i + 1u64)
-        } else if flag == "-u" || flag == "--url" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    out.url = Option.Some(pair.0)
-                    continue(pair.1)
+        if raw.starts_with("--") {
+            let (flag, inline_val) = split_long_opt(raw)
+            if flag == "--help" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--help' found; no more were expected" }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--udid" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    out.udid = Option.Some(pair.0)
-                    continue(pair.1)
+                break CliAction.ShowHelp { is_init: true }
+            } else if flag == "--ios" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--ios' found; no more were expected" }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--bundle-id" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    out.bundle_id = Option.Some(pair.0)
-                    continue(pair.1)
+                if seen_ios {
+                    break CliAction.ParseError { message: "error: the argument '--ios' cannot be used multiple times" }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--scheme" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    out.scheme = Option.Some(pair.0)
-                    continue(pair.1)
+                seen_ios = true
+                out.ios = true
+                continue(i + 1u64)
+            } else if flag == "--force" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--force' found; no more were expected" }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "-o" || flag == "--output" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    out.output = pair.0
-                    continue(pair.1)
+                if seen_force {
+                    break CliAction.ParseError { message: "error: the argument '--force' cannot be used multiple times" }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
+                seen_force = true
+                out.force = true
+                continue(i + 1u64)
+            } else if flag == "--url" {
+                if seen_url {
+                    break CliAction.ParseError { message: "error: the argument '--url <URL>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--url <URL>") {
+                    .Ok(pair) => {
+                        seen_url = true
+                        out.url = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--udid" {
+                if seen_udid {
+                    break CliAction.ParseError { message: "error: the argument '--udid <UDID>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--udid <UDID>") {
+                    .Ok(pair) => {
+                        seen_udid = true
+                        out.udid = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--bundle-id" {
+                if seen_bundle_id {
+                    break CliAction.ParseError { message: "error: the argument '--bundle-id <BUNDLE_ID>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--bundle-id <BUNDLE_ID>") {
+                    .Ok(pair) => {
+                        seen_bundle_id = true
+                        out.bundle_id = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--scheme" {
+                if seen_scheme {
+                    break CliAction.ParseError { message: "error: the argument '--scheme <SCHEME>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--scheme <SCHEME>") {
+                    .Ok(pair) => {
+                        seen_scheme = true
+                        out.scheme = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--output" {
+                if seen_output {
+                    break CliAction.ParseError { message: "error: the argument '--output <OUTPUT>' cannot be used multiple times" }
+                }
+                match take_nonempty_opt_val(args, i, inline_val, "--output <OUTPUT>") {
+                    .Ok(pair) => {
+                        seen_output = true
+                        out.output = pair.0
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else {
+                break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
+            }
+        } else if raw.starts_with("-") && raw.len() > 1u64 {
+            let rest = raw[1..raw.len()].clone()
+            let cluster_res: Result<u64, CliAction> = loop (k: u64 = 0u64) {
+                if k >= rest.len() {
+                    break Result.Ok(i + 1u64)
+                }
+                let b = rest.byte(k)
+                if b == 104u8 { // -h
+                    break Result.Err(CliAction.ShowHelp { is_init: true })
+                } else if b == 102u8 { // -f
+                    if seen_force {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--force' cannot be used multiple times",
+                        })
+                    }
+                    seen_force = true
+                    out.force = true
+                    continue(k + 1u64)
+                } else if b == 117u8 { // -u
+                    if seen_url {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--url <URL>' cannot be used multiple times",
+                        })
+                    }
+                    let attached = short_attached_val(rest, k + 1u64)
+                    match take_opt_val(args, i, attached, "--url <URL>") {
+                        .Ok(pair) => {
+                            seen_url = true
+                            out.url = Option.Some(pair.0)
+                            break Result.Ok(pair.1)
+                        }
+                        .Err(msg) => break Result.Err(CliAction.ParseError { message: msg }),
+                    }
+                } else if b == 111u8 { // -o
+                    if seen_output {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--output <OUTPUT>' cannot be used multiple times",
+                        })
+                    }
+                    let attached = short_attached_val(rest, k + 1u64)
+                    match take_nonempty_opt_val(args, i, attached, "--output <OUTPUT>") {
+                        .Ok(pair) => {
+                            seen_output = true
+                            out.output = pair.0
+                            break Result.Ok(pair.1)
+                        }
+                        .Err(msg) => break Result.Err(CliAction.ParseError { message: msg }),
+                    }
+                } else {
+                    let dec = std.text.decode_char(rest, k)
+                    let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+                    let bad = rest[k..(k + step)].clone()
+                    break Result.Err(CliAction.ParseError {
+                        message: "error: unexpected argument '-$bad' found",
+                    })
+                }
+            }
+            match cluster_res {
+                .Ok(next_i) => continue(next_i),
+                .Err(act) => break act,
             }
         } else {
             break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
@@ -189,133 +411,296 @@ priv fn parse_init_args(args: Vec<str>, start_idx: u64) -> CliAction {
 }
 
 pub fn parse_cli(args: Vec<str>) -> CliAction needs { std.sys.Env } {
-    // Seed defaults from environment (used only for root studio command, never for `init`)
-    let studio = StudioArgs {
-        config: std.sys.Env.var("SEKANS_CONFIG"),
-        url: std.sys.Env.var("SEKANS_URL"),
-        ios: parse_env_bool(std.sys.Env.var("SEKANS_IOS")),
-        udid: std.sys.Env.var("SEKANS_IOS_UDID"),
-        bundle_id: std.sys.Env.var("SEKANS_IOS_BUNDLE_ID"),
-        scheme: std.sys.Env.var("SEKANS_IOS_SCHEME"),
-        port: 7777u16,
-        trust: false,
-        open: false,
-    }
-    let env_port_err: Option<str> = Option.None
-    if std.sys.Env.var("SEKANS_PORT") is .Some(raw_p) {
-        let trimmed = raw_p.trim()
-        if !trimmed.is_empty() {
-            match parse_u16_str(trimmed) {
-                .Some(p) => studio.port = p,
-                .None => env_port_err = Option.Some("error: invalid value '$raw_p' for 'SEKANS_PORT': invalid port number"),
-            }
-        }
-    }
-    let port_overridden = false
+    let studio = StudioArgs {}
+    let seen_config = false
+    let seen_url = false
+    let seen_ios = false
+    let seen_udid = false
+    let seen_bundle_id = false
+    let seen_scheme = false
+    let seen_port = false
+    let seen_trust = false
+    let seen_open = false
 
     loop (i: u64 = 0u64) {
         if i >= args.len() {
-            if !port_overridden {
-                if env_port_err is .Some(msg) {
-                    break CliAction.ParseError { message: msg.clone() }
-                }
+            match apply_root_env(
+                mut studio,
+                seen_config,
+                seen_url,
+                seen_ios,
+                seen_udid,
+                seen_bundle_id,
+                seen_scheme,
+                seen_port,
+            ) {
+                .Ok(_) => break CliAction.RunStudio { args: studio },
+                .Err(msg) => break CliAction.ParseError { message: msg },
             }
-            break CliAction.RunStudio { args: studio }
         }
         let raw = args[i].clone()
+        if raw == "--" {
+            if i + 1u64 < args.len() {
+                break CliAction.ParseError { message: "error: unrecognized subcommand '${args[i + 1u64]}'" }
+            }
+            match apply_root_env(
+                mut studio,
+                seen_config,
+                seen_url,
+                seen_ios,
+                seen_udid,
+                seen_bundle_id,
+                seen_scheme,
+                seen_port,
+            ) {
+                .Ok(_) => break CliAction.RunStudio { args: studio },
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        }
         if raw == "init" {
-            // `sekans init` parses only subcommand args (independent of root options/env)
-            break parse_init_args(args, i + 1u64)
-        }
-        if raw == "help" {
-            if i + 1u64 < args.len() && args[i + 1u64] == "init" {
-                break CliAction.ShowHelp { is_init: true }
-            }
-            break CliAction.ShowHelp { is_init: false }
-        }
-        if raw == "-h" || raw == "--help" {
-            break CliAction.ShowHelp { is_init: false }
-        }
-        if raw == "-V" || raw == "--version" {
-            break CliAction.ShowVersion
-        }
-        let (flag, inline_val) = split_long_opt(raw)
-        if flag == "--ios" {
-            if inline_val.is_some() {
-                break CliAction.ParseError { message: "error: unexpected value for '--ios'" }
-            }
-            studio.ios = true
-            continue(i + 1u64)
-        } else if flag == "--trust" {
-            if inline_val.is_some() {
-                break CliAction.ParseError { message: "error: unexpected value for '--trust'" }
-            }
-            studio.trust = true
-            continue(i + 1u64)
-        } else if flag == "--open" {
-            if inline_val.is_some() {
-                break CliAction.ParseError { message: "error: unexpected value for '--open'" }
-            }
-            studio.open = true
-            continue(i + 1u64)
-        } else if flag == "-c" || flag == "--config" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    studio.config = Option.Some(pair.0)
-                    continue(pair.1)
-                }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "-u" || flag == "--url" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    studio.url = Option.Some(pair.0)
-                    continue(pair.1)
-                }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--udid" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    studio.udid = Option.Some(pair.0)
-                    continue(pair.1)
-                }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--bundle-id" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    studio.bundle_id = Option.Some(pair.0)
-                    continue(pair.1)
-                }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "--scheme" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    studio.scheme = Option.Some(pair.0)
-                    continue(pair.1)
-                }
-                .Err(msg) => break CliAction.ParseError { message: msg },
-            }
-        } else if flag == "-p" || flag == "--port" {
-            match take_opt_val(args, i, inline_val, flag) {
-                .Ok(pair) => {
-                    match parse_u16_str(pair.0) {
-                        .Some(p) => {
-                            studio.port = p
-                            port_overridden = true
-                            continue(pair.1)
-                        }
-                        .None => break CliAction.ParseError {
-                            message: "error: invalid value '${pair.0}' for '--port <PORT>': invalid digit or out of range (0..=65535)",
-                        },
+            // `sekans init` parses subcommand args; root env vars are still validated by Clap unless help/parse-error short-circuits
+            let init_res = parse_init_args(args, i + 1u64)
+            match init_res {
+                CliAction.RunInit { args: init_args } => {
+                    match apply_root_env(
+                        mut studio,
+                        seen_config,
+                        seen_url,
+                        seen_ios,
+                        seen_udid,
+                        seen_bundle_id,
+                        seen_scheme,
+                        seen_port,
+                    ) {
+                        .Ok(_) => break CliAction.RunInit { args: init_args },
+                        .Err(msg) => break CliAction.ParseError { message: msg },
                     }
                 }
-                .Err(msg) => break CliAction.ParseError { message: msg },
+                other => break other,
+            }
+        }
+        if raw == "help" {
+            let rem = args.len() - (i + 1u64)
+            if rem == 0u64 {
+                break CliAction.ShowHelp { is_init: false }
+            }
+            let sub = args[i + 1u64].clone()
+            if sub == "init" {
+                if rem > 1u64 {
+                    break CliAction.ParseError { message: "error: unrecognized subcommand '${args[i + 2u64]}'" }
+                }
+                break CliAction.ShowHelp { is_init: true }
+            } else if sub == "help" {
+                if rem > 1u64 {
+                    break CliAction.ParseError { message: "error: unrecognized subcommand '${args[i + 2u64]}'" }
+                }
+                break CliAction.ShowHelpHelp
+            } else {
+                break CliAction.ParseError { message: "error: unrecognized subcommand '$sub'" }
+            }
+        }
+        if raw.starts_with("--") {
+            let (flag, inline_val) = split_long_opt(raw)
+            if flag == "--help" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--help' found; no more were expected" }
+                }
+                break CliAction.ShowHelp { is_init: false }
+            } else if flag == "--version" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--version' found; no more were expected" }
+                }
+                break CliAction.ShowVersion
+            } else if flag == "--ios" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--ios' found; no more were expected" }
+                }
+                if seen_ios {
+                    break CliAction.ParseError { message: "error: the argument '--ios' cannot be used multiple times" }
+                }
+                seen_ios = true
+                studio.ios = true
+                continue(i + 1u64)
+            } else if flag == "--trust" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--trust' found; no more were expected" }
+                }
+                if seen_trust {
+                    break CliAction.ParseError { message: "error: the argument '--trust' cannot be used multiple times" }
+                }
+                seen_trust = true
+                studio.trust = true
+                continue(i + 1u64)
+            } else if flag == "--open" {
+                if inline_val is .Some(v) {
+                    break CliAction.ParseError { message: "error: unexpected value '$v' for '--open' found; no more were expected" }
+                }
+                if seen_open {
+                    break CliAction.ParseError { message: "error: the argument '--open' cannot be used multiple times" }
+                }
+                seen_open = true
+                studio.open = true
+                continue(i + 1u64)
+            } else if flag == "--config" {
+                if seen_config {
+                    break CliAction.ParseError { message: "error: the argument '--config <CONFIG>' cannot be used multiple times" }
+                }
+                match take_nonempty_opt_val(args, i, inline_val, "--config <CONFIG>") {
+                    .Ok(pair) => {
+                        seen_config = true
+                        studio.config = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--url" {
+                if seen_url {
+                    break CliAction.ParseError { message: "error: the argument '--url <URL>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--url <URL>") {
+                    .Ok(pair) => {
+                        seen_url = true
+                        studio.url = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--udid" {
+                if seen_udid {
+                    break CliAction.ParseError { message: "error: the argument '--udid <UDID>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--udid <UDID>") {
+                    .Ok(pair) => {
+                        seen_udid = true
+                        studio.udid = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--bundle-id" {
+                if seen_bundle_id {
+                    break CliAction.ParseError { message: "error: the argument '--bundle-id <BUNDLE_ID>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--bundle-id <BUNDLE_ID>") {
+                    .Ok(pair) => {
+                        seen_bundle_id = true
+                        studio.bundle_id = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--scheme" {
+                if seen_scheme {
+                    break CliAction.ParseError { message: "error: the argument '--scheme <SCHEME>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--scheme <SCHEME>") {
+                    .Ok(pair) => {
+                        seen_scheme = true
+                        studio.scheme = Option.Some(pair.0)
+                        continue(pair.1)
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else if flag == "--port" {
+                if seen_port {
+                    break CliAction.ParseError { message: "error: the argument '--port <PORT>' cannot be used multiple times" }
+                }
+                match take_opt_val(args, i, inline_val, "--port <PORT>") {
+                    .Ok(pair) => {
+                        match parse_u16_str(pair.0) {
+                            .Some(p) => {
+                                seen_port = true
+                                studio.port = p
+                                continue(pair.1)
+                            }
+                            .None => break CliAction.ParseError {
+                                message: "error: invalid value '${pair.0}' for '--port <PORT>': invalid digit or out of range (0..=65535)",
+                            },
+                        }
+                    }
+                    .Err(msg) => break CliAction.ParseError { message: msg },
+                }
+            } else {
+                break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
+            }
+        } else if raw.starts_with("-") && raw.len() > 1u64 {
+            let rest = raw[1..raw.len()].clone()
+            let cluster_res: Result<u64, CliAction> = loop (k: u64 = 0u64) {
+                if k >= rest.len() {
+                    break Result.Ok(i + 1u64)
+                }
+                let b = rest.byte(k)
+                if b == 104u8 { // -h
+                    break Result.Err(CliAction.ShowHelp { is_init: false })
+                } else if b == 86u8 { // -V
+                    break Result.Err(CliAction.ShowVersion)
+                } else if b == 99u8 { // -c
+                    if seen_config {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--config <CONFIG>' cannot be used multiple times",
+                        })
+                    }
+                    let attached = short_attached_val(rest, k + 1u64)
+                    match take_nonempty_opt_val(args, i, attached, "--config <CONFIG>") {
+                        .Ok(pair) => {
+                            seen_config = true
+                            studio.config = Option.Some(pair.0)
+                            break Result.Ok(pair.1)
+                        }
+                        .Err(msg) => break Result.Err(CliAction.ParseError { message: msg }),
+                    }
+                } else if b == 117u8 { // -u
+                    if seen_url {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--url <URL>' cannot be used multiple times",
+                        })
+                    }
+                    let attached = short_attached_val(rest, k + 1u64)
+                    match take_opt_val(args, i, attached, "--url <URL>") {
+                        .Ok(pair) => {
+                            seen_url = true
+                            studio.url = Option.Some(pair.0)
+                            break Result.Ok(pair.1)
+                        }
+                        .Err(msg) => break Result.Err(CliAction.ParseError { message: msg }),
+                    }
+                } else if b == 112u8 { // -p
+                    if seen_port {
+                        break Result.Err(CliAction.ParseError {
+                            message: "error: the argument '--port <PORT>' cannot be used multiple times",
+                        })
+                    }
+                    let attached = short_attached_val(rest, k + 1u64)
+                    match take_opt_val(args, i, attached, "--port <PORT>") {
+                        .Ok(pair) => {
+                            match parse_u16_str(pair.0) {
+                                .Some(p) => {
+                                    seen_port = true
+                                    studio.port = p
+                                    break Result.Ok(pair.1)
+                                }
+                                .None => break Result.Err(CliAction.ParseError {
+                                    message: "error: invalid value '${pair.0}' for '--port <PORT>': invalid digit or out of range (0..=65535)",
+                                }),
+                            }
+                        }
+                        .Err(msg) => break Result.Err(CliAction.ParseError { message: msg }),
+                    }
+                } else {
+                    let dec = std.text.decode_char(rest, k)
+                    let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+                    let bad = rest[k..(k + step)].clone()
+                    break Result.Err(CliAction.ParseError {
+                        message: "error: unexpected argument '-$bad' found",
+                    })
+                }
+            }
+            match cluster_res {
+                .Ok(next_i) => continue(next_i),
+                .Err(act) => break act,
             }
         } else {
-            break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
+            break CliAction.ParseError { message: "error: unrecognized subcommand '${args[i]}'" }
         }
     }
 }
@@ -368,11 +753,36 @@ priv fn open_in_browser(url: str) needs { std.sys.Process } {
     }
 }
 
-priv fn send_bound_proxy_or_close(ch: std.sync.Channel<sekans.proxy.BoundProxy>, move bound: sekans.proxy.BoundProxy) needs { std.sys.Net } {
+pub fn count_web_proxy_targets(targets: Map<str, sekans.types.TargetConfig>) -> u64 {
+    let count: u64 = 0u64
+    for k in targets.keys_view() {
+        if targets.get_view(k) is .Some(target) {
+            if target.kind == sekans.types.TargetKind.Web && !target.url.trim().is_empty() {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn proxy_channel_capacity(web_target_count: u64) -> u64 {
+    if web_target_count > 1u64 { web_target_count } else { 1u64 }
+}
+
+priv fn send_bound_proxy_or_close(
+    ch: std.sync.Channel<sekans.proxy.BoundProxy>,
+    move bound: sekans.proxy.BoundProxy,
+) -> bool needs { std.sys.Net } {
     match ch.try_send(move bound) {
-        .Ok(_) => (),
-        .Err(std.sync.SendError.Full { item }) => sekans.proxy.close_bound_proxy(move item),
-        .Err(std.sync.SendError.Closed { item }) => sekans.proxy.close_bound_proxy(move item),
+        .Ok(_) => true,
+        .Err(std.sync.SendError.Full { item }) => {
+            sekans.proxy.close_bound_proxy(move item)
+            false
+        }
+        .Err(std.sync.SendError.Closed { item }) => {
+            sekans.proxy.close_bound_proxy(move item)
+            false
+        }
     }
 }
 
@@ -488,8 +898,9 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
         saturating_add_u16(studio_port, 1u16)
     }
     let capture_response_body = cfg.raw.project.capture_response_body
+    let web_target_count = count_web_proxy_targets(cfg.raw.targets)
     let proxy_infos: Vec<sekans.types.ProxyInfo> = []
-    let proxy_ch: std.sync.Channel<sekans.proxy.BoundProxy> = std.sync.Channel.new(64u64)
+    let proxy_ch: std.sync.Channel<sekans.proxy.BoundProxy> = std.sync.Channel.new(proxy_channel_capacity(web_target_count))
     let proxy_count: u64 = 0u64
     let bind_failed: Option<str> = Option.None
 
@@ -518,9 +929,14 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
                 let p_res: Result<sekans.proxy.BoundProxy, sekans.util.SekansError> = try sekans.proxy.bind_proxy(pcfg)
                 match move p_res {
                     .Ok(bp) => {
-                        proxy_infos.push(bp.info.clone())
-                        send_bound_proxy_or_close(proxy_ch, move bp)
-                        proxy_count += 1u64
+                        let info = bp.info.clone()
+                        if send_bound_proxy_or_close(proxy_ch, move bp) {
+                            proxy_infos.push(info)
+                            proxy_count += 1u64
+                        } else {
+                            bind_failed = Option.Some("Failed to enqueue bound proxy for target '$name'")
+                            break
+                        }
                     }
                     .Err(sekans.util.SekansError { message }) => {
                         bind_failed = Option.Some(message)
@@ -612,6 +1028,7 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
         }
         sekans.server.serve_studio_loop(move bound_studio, shared_core, stop)
         stop.store(true, .Release)
+        std.sync.Channel.close(proxy_ch)
         std.Vec.drain_with(move proxy_tasks) { move t =>
             std.tasks.Task.join_ok(move t)
         }
@@ -634,6 +1051,10 @@ pub fn run_with_args(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, http.
             } else {
                 let _ = std.sys.Stdio.write_out(std.bytes.of_str(root_help_text()).view_of()) catch { std.sys.IoError { .. } => () }
             }
+            0u8
+        }
+        CliAction.ShowHelpHelp => {
+            let _ = std.sys.Stdio.write_out(std.bytes.of_str(help_help_text()).view_of()) catch { std.sys.IoError { .. } => () }
             0u8
         }
         CliAction.ParseError { message } => {

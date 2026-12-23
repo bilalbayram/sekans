@@ -83,3 +83,252 @@ test "run_with_args init creates sekans.toml and refuses overwrite without --for
         assert rc4 == 2u8
     }
 }
+
+test "parse_cli handles attached and combined short flags matching Clap" {
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["-p7777", "--version"]) == CliAction.ShowVersion
+        assert parse_cli(["-p=7777", "--version"]) == CliAction.ShowVersion
+        assert parse_cli(["-hV"]) == CliAction.ShowHelp { is_init: false }
+        assert parse_cli(["-Vh"]) == CliAction.ShowVersion
+
+        assert parse_cli(["-p7777", "-cpath/to/sekans.toml", "-u3000"]) == CliAction.RunStudio {
+            args: StudioArgs {
+                config: Option.Some("path/to/sekans.toml"),
+                url: Option.Some("3000"),
+                port: 7777u16,
+            },
+        }
+        assert parse_cli(["-c=alt.toml", "-u=http://localhost:5173", "-p=0"]) == CliAction.RunStudio {
+            args: StudioArgs {
+                config: Option.Some("alt.toml"),
+                url: Option.Some("http://localhost:5173"),
+                port: 0u16,
+            },
+        }
+
+        // Invalid attached value still fails before --version
+        assert parse_cli(["-pabc", "--version"]) is CliAction.ParseError { .. }
+        assert parse_cli(["-p99999", "--help"]) is CliAction.ParseError { .. }
+
+        // Init attached and combined short flags
+        assert parse_cli(["init", "-oout.toml", "-u3000"]) == CliAction.RunInit {
+            args: InitArgs {
+                url: Option.Some("3000"),
+                output: "out.toml",
+            },
+        }
+        assert parse_cli(["init", "-foout.toml"]) == CliAction.RunInit {
+            args: InitArgs {
+                output: "out.toml",
+                force: true,
+            },
+        }
+        assert parse_cli(["init", "-fo", "next.toml"]) == CliAction.RunInit {
+            args: InitArgs {
+                output: "next.toml",
+                force: true,
+            },
+        }
+        assert parse_cli(["init", "-fh"]) == CliAction.ShowHelp { is_init: true }
+        assert parse_cli(["init", "-f=true"]) is CliAction.ParseError { .. }
+    }
+}
+
+test "parse_cli handles help subcommand and rejects unknown subcommands" {
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["help"]) == CliAction.ShowHelp { is_init: false }
+        assert parse_cli(["help", "init"]) == CliAction.ShowHelp { is_init: true }
+        assert parse_cli(["help", "help"]) == CliAction.ShowHelpHelp
+
+        assert parse_cli(["help", "xyz"]) is CliAction.ParseError { .. }
+        assert parse_cli(["help", "init", "extra"]) is CliAction.ParseError { .. }
+        assert parse_cli(["help", "help", "extra"]) is CliAction.ParseError { .. }
+        assert parse_cli(["help", "--help"]) is CliAction.ParseError { .. }
+        assert parse_cli(["help", "-h"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "help"]) is CliAction.ParseError { .. }
+    }
+}
+
+test "parse_cli rejects duplicate value options and duplicate flags" {
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["--port", "1", "--port", "2"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--port", "1", "--port", "2", "--version"]) is CliAction.ParseError { .. }
+        assert parse_cli(["-p", "1", "-p", "2"]) is CliAction.ParseError { .. }
+        assert parse_cli(["-p1", "-p2"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--config", "a", "--config", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["-ca", "--config", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--url", "a", "--url", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--udid", "a", "--udid", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--bundle-id", "a", "--bundle-id", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--scheme", "a", "--scheme", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--ios", "--ios"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--trust", "--trust"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--open", "--open"]) is CliAction.ParseError { .. }
+
+        assert parse_cli(["init", "-o", "a", "-o", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-oa", "--output", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-u", "a", "-u", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "--udid", "a", "--udid", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "--bundle-id", "a", "--bundle-id", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "--scheme", "a", "--scheme", "b"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-f", "-f"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-ff"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "--ios", "--ios"]) is CliAction.ParseError { .. }
+    }
+}
+
+test "parse_cli rejects missing values before flags while allowing bare dash and inline values" {
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["--config", "--help"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--url", "--port", "7777"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--config", "-V"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--config", "-foo"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--url", "-3000"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--port", "-1"]) is CliAction.ParseError { .. }
+        assert parse_cli(["--config="]) is CliAction.ParseError { .. }
+        assert parse_cli(["-c="]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-o", "--help"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-o", "-f"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "--url", "--force"]) is CliAction.ParseError { .. }
+        assert parse_cli(["init", "-o="]) is CliAction.ParseError { .. }
+
+        // Bare "-" and inline/attached hyphen values are accepted like Clap
+        assert parse_cli(["--config", "-"]) == CliAction.RunStudio {
+            args: StudioArgs { config: Option.Some("-") },
+        }
+        assert parse_cli(["--config=--help"]) == CliAction.RunStudio {
+            args: StudioArgs { config: Option.Some("--help") },
+        }
+        assert parse_cli(["-c--help"]) == CliAction.RunStudio {
+            args: StudioArgs { config: Option.Some("--help") },
+        }
+        assert parse_cli(["init", "-o", "-"]) == CliAction.RunInit {
+            args: InitArgs { output: "-" },
+        }
+        assert parse_cli(["init", "-o=--help"]) == CliAction.RunInit {
+            args: InitArgs { output: "--help" },
+        }
+    }
+}
+
+test "parse_cli strictly validates SEKANS_IOS and SEKANS_PORT env vars matching Clap" {
+    provide { std.sys.Env.Test } {
+        // Exact true / false accepted
+        std.sys.Env.TestControl.set("SEKANS_IOS", "true")
+        assert parse_cli([]) == CliAction.RunStudio { args: StudioArgs { ios: true } }
+
+        std.sys.Env.TestControl.set("SEKANS_IOS", "false")
+        assert parse_cli([]) == CliAction.RunStudio { args: StudioArgs { ios: false } }
+
+        // Invalid values (including non-BoolValueParser strings like "1", "yes", "TRUE", "") fail with ParseError
+        for bad in ["invalid", "1", "0", "yes", "no", "TRUE", "FALSE", " true ", ""] {
+            std.sys.Env.TestControl.set("SEKANS_IOS", bad)
+            assert parse_cli([]) is CliAction.ParseError { .. }
+        }
+
+        // --help, --version, help, and init --help still take precedence over invalid env
+        std.sys.Env.TestControl.set("SEKANS_IOS", "invalid")
+        assert parse_cli(["--help"]) == CliAction.ShowHelp { is_init: false }
+        assert parse_cli(["--version"]) == CliAction.ShowVersion
+        assert parse_cli(["help"]) == CliAction.ShowHelp { is_init: false }
+        assert parse_cli(["help", "init"]) == CliAction.ShowHelp { is_init: true }
+        assert parse_cli(["init", "--help"]) == CliAction.ShowHelp { is_init: true }
+        assert parse_cli(["init"]) is CliAction.ParseError { .. }
+
+        // Explicit --ios on CLI overrides invalid SEKANS_IOS env
+        assert parse_cli(["--ios"]) == CliAction.RunStudio { args: StudioArgs { ios: true } }
+
+        // SEKANS_PORT strict validation & precedence
+        std.sys.Env.TestControl.set("SEKANS_IOS", "false")
+        std.sys.Env.TestControl.set("SEKANS_PORT", "invalid")
+        assert parse_cli([]) is CliAction.ParseError { .. }
+        assert parse_cli(["--version"]) == CliAction.ShowVersion
+        assert parse_cli(["-p8080"]) == CliAction.RunStudio { args: StudioArgs { port: 8080u16 } }
+
+        std.sys.Env.TestControl.set("SEKANS_PORT", "")
+        assert parse_cli([]) is CliAction.ParseError { .. }
+        std.sys.Env.TestControl.set("SEKANS_PORT", " 8080 ")
+        assert parse_cli([]) is CliAction.ParseError { .. }
+    }
+}
+
+test "proxy target counting and channel sizing handle empty, mixed, and >64 targets without dropping" {
+    // Empty target map -> 0 web targets, minimum channel capacity 1
+    let empty: Map<str, sekans.types.TargetConfig> = Map.new()
+    assert count_web_proxy_targets(empty) == 0u64
+    assert proxy_channel_capacity(0u64) == 1u64
+    assert proxy_channel_capacity(1u64) == 1u64
+
+    // Mixed targets: only Web targets with nonblank URLs are counted
+    let mixed: Map<str, sekans.types.TargetConfig> = Map.new()
+    mixed.insert("web1", sekans.types.TargetConfig { kind: sekans.types.TargetKind.Web, url: "http://127.0.0.1:3000" })
+    mixed.insert("web_blank", sekans.types.TargetConfig { kind: sekans.types.TargetKind.Web, url: "   " })
+    mixed.insert("ios1", sekans.types.TargetConfig { kind: sekans.types.TargetKind.Ios, url: "http://ignored" })
+    assert count_web_proxy_targets(mixed) == 1u64
+    assert proxy_channel_capacity(count_web_proxy_targets(mixed)) == 1u64
+
+    // More than 64 web targets -> capacity scales above 64 so none are silently dropped
+    let many: Map<str, sekans.types.TargetConfig> = Map.new()
+    for i in 0..70u64 {
+        many.insert(
+            "svc-${std.text.show(i)}",
+            sekans.types.TargetConfig {
+                kind: sekans.types.TargetKind.Web,
+                url: "http://127.0.0.1:${std.text.show(4000u64 + i)}",
+            },
+        )
+    }
+    many.insert("ios_extra", sekans.types.TargetConfig { kind: sekans.types.TargetKind.Ios, url: "" })
+    let n_web = count_web_proxy_targets(many)
+    assert n_web == 70u64
+    assert proxy_channel_capacity(n_web) == 70u64
+}
+
+test "send_bound_proxy_or_close reports send success vs full/closed and workers exit cleanly on close" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<sekans.proxy.BoundProxy> = std.sync.Channel.new(1u64)
+        defer std.sync.Channel.close_drain(move ch) { move bp =>
+            sekans.proxy.close_bound_proxy(move bp)
+        }
+
+        let bp1 = sekans.proxy.bind_proxy(sekans.proxy.ProxyConfig {
+            target: "a",
+            upstream_url: "http://127.0.0.1:3000",
+            studio_port: 7777u16,
+            bind_port: 0u16,
+            capture_response_body: false,
+        })?
+        // First send fills capacity 1 and returns true
+        assert send_bound_proxy_or_close(ch, move bp1)
+
+        let bp2 = sekans.proxy.bind_proxy(sekans.proxy.ProxyConfig {
+            target: "b",
+            upstream_url: "http://127.0.0.1:3001",
+            studio_port: 7777u16,
+            bind_port: 0u16,
+            capture_response_body: false,
+        })?
+        // Second send returns false and closes bp2 without leaking
+        assert !send_bound_proxy_or_close(ch, move bp2)
+
+        // Closing the channel wakes a worker even if nothing else is enqueued, preventing shutdown hangs
+        let stop = std.sync.Atomic.new(true)
+        scope {
+            let t1 = fork { run_proxy_worker(ch, stop) }
+            let t2 = fork { run_proxy_worker(ch, stop) }
+            std.sync.Channel.close(ch)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+        }
+
+        // Sending after close returns false and cleanly closes the proxy
+        let bp3 = sekans.proxy.bind_proxy(sekans.proxy.ProxyConfig {
+            target: "c",
+            upstream_url: "http://127.0.0.1:3002",
+            studio_port: 7777u16,
+            bind_port: 0u16,
+            capture_response_body: false,
+        })?
+        assert !send_bound_proxy_or_close(ch, move bp3)
+    }
+}

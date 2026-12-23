@@ -103,11 +103,7 @@ pub fn slugify(raw: str) -> str {
     } else {
         move s
     }
-    if trimmed_end.is_empty() {
-        "screen"
-    } else {
-        trimmed_end
-    }
+    trimmed_end
 }
 
 pub fn is_valid_pin_id(id: str) -> bool {

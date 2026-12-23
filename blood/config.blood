@@ -1457,7 +1457,8 @@ priv fn scan_project_screens(root: str, target: str) -> Vec<sekans.types.ScreenC
         let (path, rel_file) = entry
         let title = title_from_path(path)
         let group = group_from_path(path)
-        let base_id = sekans.util.slugify(title)
+        let slug = sekans.util.slugify(title)
+        let base_id = if slug.is_empty() { "ekran" } else { slug }
         let id = base_id.clone()
         let n: u64 = 2u64
         while !used_ids.insert(id.clone()) {
@@ -2009,7 +2010,8 @@ priv fn scan_swift_screens(root: str, target: str) -> Vec<sekans.types.ScreenCon
     let screens: Vec<sekans.types.ScreenConfig> = Vec.with_capacity(unique.len())
     for item in unique {
         let (path, title, group, rel_file) = item
-        let base_id = sekans.util.slugify(title)
+        let slug = sekans.util.slugify(title)
+        let base_id = if slug.is_empty() { "ekran" } else { slug }
         let id = base_id.clone()
         let n: u64 = 2u64
         while !used_ids.insert(id.clone()) {
@@ -2289,7 +2291,8 @@ pub fn add_screen(
         _ => group_from_path(normalized_path),
     }
 
-    let base_id = sekans.util.slugify(resolved_title)
+    let slug = sekans.util.slugify(resolved_title)
+    let base_id = if slug.is_empty() { "screen" } else { slug }
     let candidate = base_id.clone()
     let suffix: u64 = 2u64
     while has_screen_id(cfg.raw.screens, candidate) {

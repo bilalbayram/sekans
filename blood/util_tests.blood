@@ -2,7 +2,9 @@ namespace sekans.util
 
 test "slugify handles Turkish characters and punctuation" {
     assert slugify("Ana Sayfa / Çığ Öşü") == "ana-sayfa-cig-osu"
-    assert slugify("___") == "screen"
+    assert slugify("___") == ""
+    assert slugify("!!!") == ""
+    assert slugify("") == ""
     assert slugify("Product Detail!") == "product-detail"
 }
 

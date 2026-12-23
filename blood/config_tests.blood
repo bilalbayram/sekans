@@ -916,3 +916,54 @@ url = "http://127.0.0.1:4000"
     assert ser.contains("[targets.\"my.app\"]")
     assert parse_config_toml(ser)? == parsed
 }
+
+test "punctuation-only discovered routes and Swift views fall back to ekran while add_screen uses screen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-ekran-fallback-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        // 1. Auto-discovered web routes with punctuation-only titles / paths produce `ekran`
+        let web_dir = tmp.join("web-punct")?
+        std.sys.Fs.make_dir_all(std.path.join(web_dir, "pages"))?
+        std.sys.write_text(std.path.join(web_dir, "pages/!!!.tsx"), "")?
+        std.sys.write_text(std.path.join(web_dir, "pages/---.tsx"), "")?
+
+        let web_cfg = discover_project_resolved(web_dir, Option.Some("3000"), false, sekans.types.IosOverrides {})?
+        assert web_cfg.raw.screens.len() == 2u64
+        assert web_cfg.raw.screens[0].id == "ekran"
+        assert web_cfg.raw.screens[1].id == "ekran-2"
+
+        // 2. Auto-discovered Swift screens with punctuation-only titles produce `ekran`
+        let ios_dir = tmp.join("ios-punct")?
+        std.sys.Fs.make_dir_all(std.path.join(ios_dir, "Demo.xcodeproj"))?
+        std.sys.Fs.make_dir_all(std.path.join(ios_dir, "Sources"))?
+        std.sys.write_text(std.path.join(ios_dir, "Sources/!!!View.swift"), "struct PunctView {}")?
+
+        let ios_cfg = discover_project_resolved(ios_dir, Option.None, false, sekans.types.IosOverrides {})?
+        assert ios_cfg.raw.screens.len() == 1u64
+        assert ios_cfg.raw.screens[0].id == "ekran"
+
+        // 3. add_screen with punctuation-only title falls back to `screen` (matching src/config.rs:298)
+        let (added1, _) = add_screen(
+            mut web_cfg,
+            "/punct-a",
+            Option.Some("!!!"),
+            Option.None,
+            Option.Some("app"),
+            false,
+            [],
+        )?
+        assert added1.id == "screen"
+
+        let (added2, _) = add_screen(
+            mut web_cfg,
+            "/punct-b",
+            Option.Some("___"),
+            Option.None,
+            Option.Some("app"),
+            false,
+            [],
+        )?
+        assert added2.id == "screen-2"
+    }
+}
