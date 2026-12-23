@@ -5,14 +5,20 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const redactSrc = fs.readFileSync(path.join(root, "src/redact.rs"), "utf8");
-const redactMatch = redactSrc.match(/pub const JS_REDACT_TEXT_FN: &str = r##"([\s\S]*?)"##;/);
-if (!redactMatch) {
-  throw new Error("Could not extract JS_REDACT_TEXT_FN from src/redact.rs");
+const assetsSrc = fs.readFileSync(path.join(root, "blood/assets.blood"), "utf8");
+
+function extractBloodRawConst(src, constName) {
+  const m = src.match(new RegExp(`pub const ${constName}: str = r(#+)"([\\s\\S]*?)"\\1`));
+  if (!m) {
+    throw new Error(`Could not extract ${constName} from blood/assets.blood`);
+  }
+  return m[2];
 }
 
+const redactJs = extractBloodRawConst(assetsSrc, "JS_REDACT_TEXT_FN");
+
 const ctx = vm.createContext({});
-vm.runInContext(redactMatch[1], ctx);
+vm.runInContext(redactJs, ctx);
 
 const fixtures = JSON.parse(
   fs.readFileSync(path.join(root, "tests/redact_parity_cases.json"), "utf8")
@@ -160,17 +166,11 @@ console.log(
 );
 
 // Also verify the proxied bridge's sanitizeConsoleValue + redactAndCap + console.error pipeline
-const proxySrc = fs.readFileSync(path.join(root, "src/proxy.rs"), "utf8");
-const bridgeTplMatch = proxySrc.match(/pub fn bridge_js[\s\S]*?format!\(\s*r##"([\s\S]*?)"##\s*\)/);
-if (!bridgeTplMatch) {
-  throw new Error("Could not extract bridge_js template from src/proxy.rs");
-}
-const bridgeJs = bridgeTplMatch[1]
-  .replace(/\{\{/g, "{")
-  .replace(/\}\}/g, "}")
-  .replace(/\{studio_port\}/g, "4173")
-  .replace(/\{capture_body_js\}/g, "false")
-  .replace(/\{redact_js\}/g, redactMatch[1]);
+const bridgeTpl = extractBloodRawConst(assetsSrc, "BRIDGE_JS_TEMPLATE");
+const bridgeJs = bridgeTpl
+  .replaceAll("__SEKANS_STUDIO_PORT__", "4173")
+  .replaceAll("__SEKANS_CAPTURE_BODY__", "false")
+  .replaceAll("/*__SEKANS_REDACT_JS__*/", redactJs);
 new vm.Script(bridgeJs);
 
 // Execute the ACTUAL console.error override & network excerpt helpers extracted from reconstructed bridge_js
@@ -196,7 +196,7 @@ const bridgeCtx = vm.createContext({
   post: (payload) => { postedEvents.push(payload); },
 });
 vm.runInContext(
-  `${redactMatch[1]}\n${sanitizeUrlMatch[0]}\n${redactAndCapMatch[0]}\n${sanitizeConsoleMatch[0]}\n${consoleOverrideMatch[0]}\n${reportNetworkMatch[0]}\n${readBoundedBodyMatch[0]}`,
+  `${redactJs}\n${sanitizeUrlMatch[0]}\n${redactAndCapMatch[0]}\n${sanitizeConsoleMatch[0]}\n${consoleOverrideMatch[0]}\n${reportNetworkMatch[0]}\n${readBoundedBodyMatch[0]}`,
   bridgeCtx
 );
 

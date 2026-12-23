@@ -28,13 +28,7 @@ function resolveBinary() {
   const bloodBin = join(pkgRoot, "blood", `sekans${ext}`);
   if (isValidCandidate(bloodBin)) return bloodBin;
 
-  const releaseBin = join(pkgRoot, "target", "release", `sekans${ext}`);
-  if (isValidCandidate(releaseBin)) return releaseBin;
-
-  const debugBin = join(pkgRoot, "target", "debug", `sekans${ext}`);
-  if (isValidCandidate(debugBin)) return debugBin;
-
-  // Check PATH (e.g., cargo install --path .), skipping any symlink back to this wrapper
+  // Check PATH, skipping any symlink back to this wrapper
   const whichCmd = process.platform === "win32" ? "where" : "which";
   const whichArgs = process.platform === "win32" ? ["sekans"] : ["-a", "sekans"];
   const found = spawnSync(whichCmd, whichArgs, { encoding: "utf8" });
@@ -65,20 +59,8 @@ function resolveBinary() {
     }
   }
 
-  // Legacy fallback: build Rust release binary if Cargo.toml is present
-  if (existsSync(join(pkgRoot, "Cargo.toml"))) {
-    console.error("[sekans] Local binary not found — building with `cargo build --release`…");
-    const build = spawnSync("cargo", ["build", "--release"], {
-      cwd: pkgRoot,
-      stdio: "inherit",
-    });
-    if (build.status === 0 && existsSync(releaseBin)) {
-      return releaseBin;
-    }
-  }
-
   console.error(
-    "[sekans] Executable binary not found. Please build `blood/sekans` with `blood build --release`."
+    "[sekans] Executable binary not found. Please run `cd blood && blood build --release -o sekans`."
   );
   process.exit(1);
 }

@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 /**
- * Live side-by-side differential test suite comparing the Rust `sekans` reference
- * binary against the Blood `blood/sekans` binary across CLI, init, HTTP Studio,
- * Host/Origin guards, Review/Pin CRUD + bidirectional state.json interchange,
- * Telemetry, Screens CRUD + config save, Trust store (409/approve/revoke),
- * real CLI Agent dispatch (clean env + stdin), mock Forgejo issue export,
- * Streamable HTTP MCP (all 10 tools), live Studio SSE, live SekansKit WS bridge,
- * and live HTTP/gzip/redirect/SSE/WS-HMR reverse proxy.
+ * Live end-to-end integration test suite for the Blood `blood/sekans` binary
+ * across CLI, init, HTTP Studio, Host/Origin guards, Review/Pin CRUD + state.json
+ * reload persistence, Telemetry, Screens CRUD + config save, Trust store
+ * (409/approve/revoke), real CLI Agent dispatch (clean env + stdin), mock Forgejo
+ * issue export, Streamable HTTP MCP (all 10 tools), live Studio SSE, live SekansKit
+ * WS bridge, and live HTTP/gzip/redirect/SSE/WS-HMR reverse proxy.
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -31,12 +30,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "..");
 
 const bloodBin = resolve(repoRoot, "blood/sekans");
-const rustBin = existsSync(resolve(repoRoot, "target/release/sekans"))
-  ? resolve(repoRoot, "target/release/sekans")
-  : resolve(repoRoot, "target/debug/sekans");
-
-assert.ok(existsSync(bloodBin), `Blood binary missing at ${bloodBin}`);
-assert.ok(existsSync(rustBin), `Rust binary missing at ${rustBin} (run cargo build first)`);
+assert.ok(
+  existsSync(bloodBin),
+  `Blood binary missing at ${bloodBin} (run \`cd blood && blood build --release -o sekans\` first)`
+);
 
 let passed = 0;
 function ok(label) {
@@ -45,61 +42,47 @@ function ok(label) {
 }
 
 // =========================================================================
-// 1. CLI & Init differential tests
+// 1. CLI & Init tests
 // =========================================================================
-console.log("\n=== 1. CLI & init differential tests ===");
+console.log("\n=== 1. CLI & init tests ===");
 {
-  const rVer = spawnSync(rustBin, ["--version"], { encoding: "utf8" });
   const bVer = spawnSync(bloodBin, ["--version"], { encoding: "utf8" });
-  assert.equal(rVer.status, 0);
   assert.equal(bVer.status, 0);
-  assert.equal(bVer.stdout.trim(), rVer.stdout.trim());
-  ok(`--version exact match (${bVer.stdout.trim()})`);
+  assert.match(bVer.stdout.trim(), /^sekans \d+\.\d+\.\d+/);
+  ok(`--version (${bVer.stdout.trim()})`);
 
-  const rHelp = spawnSync(rustBin, ["--help"], { encoding: "utf8" });
   const bHelp = spawnSync(bloodBin, ["--help"], { encoding: "utf8" });
-  assert.equal(rHelp.status, 0);
   assert.equal(bHelp.status, 0);
   assert.ok(bHelp.stdout.includes("--port") && bHelp.stdout.includes("init"));
   ok("--help exits 0 with flags & init");
 
-  const rBadPort = spawnSync(rustBin, ["--port", "99999"], { encoding: "utf8" });
   const bBadPort = spawnSync(bloodBin, ["--port", "99999"], { encoding: "utf8" });
-  assert.equal(rBadPort.status, 2);
   assert.equal(bBadPort.status, 2);
-  ok("--port 99999 exits 2 on both Rust and Blood");
+  ok("--port 99999 exits 2");
 
-  const initDirR = mkdtempSync(join(tmpdir(), "sekans-diff-init-r-"));
-  const initDirB = mkdtempSync(join(tmpdir(), "sekans-diff-init-b-"));
+  const initDir = mkdtempSync(join(tmpdir(), "sekans-e2e-init-"));
   try {
-    for (const d of [initDirR, initDirB]) {
-      writeFileSync(
-        join(d, "package.json"),
-        JSON.stringify({ name: "diff-demo", dependencies: { next: "^15.0.0" } })
-      );
-      mkdirSync(join(d, "src/app/billing"), { recursive: true });
-      writeFileSync(join(d, "src/app/page.tsx"), "export default function Home() {}");
-      writeFileSync(join(d, "src/app/billing/page.tsx"), "export default function Billing() {}");
-    }
-    const rInit = spawnSync(rustBin, ["init", "-u", "3123"], { cwd: initDirR, encoding: "utf8" });
-    const bInit = spawnSync(bloodBin, ["init", "-u", "3123"], { cwd: initDirB, encoding: "utf8" });
-    assert.equal(rInit.status, 0, rInit.stderr);
+    writeFileSync(
+      join(initDir, "package.json"),
+      JSON.stringify({ name: "e2e-demo", dependencies: { next: "^15.0.0" } })
+    );
+    mkdirSync(join(initDir, "src/app/billing"), { recursive: true });
+    writeFileSync(join(initDir, "src/app/page.tsx"), "export default function Home() {}");
+    writeFileSync(join(initDir, "src/app/billing/page.tsx"), "export default function Billing() {}");
+
+    const bInit = spawnSync(bloodBin, ["init", "-u", "3123"], { cwd: initDir, encoding: "utf8" });
     assert.equal(bInit.status, 0, bInit.stderr);
 
-    const rToml = readFileSync(join(initDirR, "sekans.toml"), "utf8");
-    const bToml = readFileSync(join(initDirB, "sekans.toml"), "utf8");
-    assert.ok(rToml.includes('name = "diff-demo"') && bToml.includes('name = "diff-demo"'));
-    assert.ok(rToml.includes('path = "/billing"') && bToml.includes('path = "/billing"'));
-    assert.ok(rToml.includes("http://127.0.0.1:3123") && bToml.includes("http://127.0.0.1:3123"));
+    const bToml = readFileSync(join(initDir, "sekans.toml"), "utf8");
+    assert.ok(bToml.includes('name = "e2e-demo"'));
+    assert.ok(bToml.includes('path = "/billing"'));
+    assert.ok(bToml.includes("http://127.0.0.1:3123"));
 
-    assert.equal(spawnSync(rustBin, ["init", "-u", "3123"], { cwd: initDirR }).status, 1);
-    assert.equal(spawnSync(bloodBin, ["init", "-u", "3123"], { cwd: initDirB }).status, 1);
-    assert.equal(spawnSync(rustBin, ["init", "-u", "3124", "--force"], { cwd: initDirR }).status, 0);
-    assert.equal(spawnSync(bloodBin, ["init", "-u", "3124", "--force"], { cwd: initDirB }).status, 0);
-    ok("sekans init discovery, TOML generation, and --force overwrite parity");
+    assert.equal(spawnSync(bloodBin, ["init", "-u", "3123"], { cwd: initDir }).status, 1);
+    assert.equal(spawnSync(bloodBin, ["init", "-u", "3124", "--force"], { cwd: initDir }).status, 0);
+    ok("sekans init discovery, TOML generation, and --force overwrite");
   } finally {
-    rmSync(initDirR, { recursive: true, force: true });
-    rmSync(initDirB, { recursive: true, force: true });
+    rmSync(initDir, { recursive: true, force: true });
   }
 }
 
@@ -745,18 +728,16 @@ async function runSuiteAgainst(label, inst) {
 }
 
 // =========================================================================
-// 2. Live differential run (Rust vs Blood)
+// 2. Full Live E2E Suite (Blood)
 // =========================================================================
-console.log("\n=== 2. Full Live Differential Suite (Rust ↔ Blood) ===");
+console.log("\n=== 2. Full Live E2E Suite (Blood) ===");
 const upstream = await startMockUpstream();
 const forgejo = await startMockForgejo();
-const workDirR = mkdtempSync(join(tmpdir(), "sekans-diff-srv-r-"));
-const workDirB = mkdtempSync(join(tmpdir(), "sekans-diff-srv-b-"));
-const trustStoreR = join(workDirR, "trust.json");
-const trustStoreB = join(workDirB, "trust.json");
+const workDir = mkdtempSync(join(tmpdir(), "sekans-e2e-srv-"));
+const trustStore = join(workDir, "trust.json");
 
 try {
-  const fakeAgentPath = join(workDirR, "fake-agent.sh");
+  const fakeAgentPath = join(workDir, "fake-agent.sh");
   writeFileSync(
     fakeAgentPath,
     `#!/bin/sh
@@ -810,71 +791,51 @@ title = "Checkout"
 target = "web"
 path = "/checkout"
 `;
-  const cfgR = join(workDirR, "sekans.toml");
-  const cfgB = join(workDirB, "sekans.toml");
-  writeFileSync(cfgR, toml);
-  writeFileSync(cfgB, toml);
+  const cfg = join(workDir, "sekans.toml");
+  writeFileSync(cfg, toml);
 
   const sharedEnv = {
     FORGEJO_TOKEN: "test-forgejo-tok",
     UNRELATED_SECRET_ENV: "must-not-leak-to-agent",
+    SEKANS_TRUST_STORE: trustStore,
   };
-  const rustInst = await startSekans(rustBin, cfgR, workDirR, { ...sharedEnv, SEKANS_TRUST_STORE: trustStoreR });
-  const bloodInst = await startSekans(bloodBin, cfgB, workDirB, { ...sharedEnv, SEKANS_TRUST_STORE: trustStoreB });
+  const bloodInst = await startSekans(bloodBin, cfg, workDir, sharedEnv);
 
-  let rustOut, bloodOut;
+  let bloodOut;
   try {
-    rustOut = await runSuiteAgainst("Rust  (reference)", rustInst);
-    bloodOut = await runSuiteAgainst("Blood (rewrite)  ", bloodInst);
+    bloodOut = await runSuiteAgainst("Blood", bloodInst);
   } finally {
-    await rustInst.stop();
     await bloodInst.stop();
   }
 
-  assert.deepEqual(bloodOut.toolNames, rustOut.toolNames);
   assert.equal(bloodOut.toolNames.length, 10);
-  ok(`MCP tools/list exact 10-tool match`);
+  ok(`MCP tools/list exposes all 10 tools`);
 
-  assert.equal(bloodOut.agentFp, rustOut.agentFp);
-  assert.equal(bloodOut.forgejoFp, rustOut.forgejoFp);
-  ok(`Trust SHA-256 fingerprints identical (agent + forgejo)`);
+  assert.match(bloodOut.agentFp, /^[0-9a-f]{64}$/);
+  assert.match(bloodOut.forgejoFp, /^[0-9a-f]{64}$/);
+  ok(`Trust SHA-256 fingerprints verified (agent + forgejo)`);
 
-  assert.equal(forgejo.received.length, 2);
-  assert.deepEqual(forgejo.received[0].labels.sort(), forgejo.received[1].labels.sort());
-  ok(`Forgejo label matching & issue payload parity`);
+  assert.equal(forgejo.received.length, 1);
+  assert.deepEqual(forgejo.received[0].labels.sort((a, b) => a - b), [7, 9]);
+  ok(`Forgejo label matching & issue payload verified`);
 
-  // Bidirectional state.json interchange
-  const rustStateJson = readFileSync(join(workDirR, ".sekans/state.json"), "utf8");
-  const bloodStateJson = readFileSync(join(workDirB, ".sekans/state.json"), "utf8");
-  writeFileSync(join(workDirR, ".sekans/state.json"), bloodStateJson);
-  writeFileSync(join(workDirB, ".sekans/state.json"), rustStateJson);
-
-  const rustReload = await startSekans(rustBin, cfgR, workDirR, { ...sharedEnv, SEKANS_TRUST_STORE: trustStoreR });
-  const bloodReload = await startSekans(bloodBin, cfgB, workDirB, { ...sharedEnv, SEKANS_TRUST_STORE: trustStoreB });
+  // Restart & verify durable state.json reload persistence
+  const bloodReload = await startSekans(bloodBin, cfg, workDir, sharedEnv);
   try {
-    const rBoot = JSON.parse((await rawHttpRequest(rustReload.studioPort, "/api/bootstrap")).body);
     const bBoot = JSON.parse((await rawHttpRequest(bloodReload.studioPort, "/api/bootstrap")).body);
-    assert.equal(rBoot.state.pins.length, 1);
-    assert.equal(rBoot.state.pins[0].id, bloodOut.createdPinId);
-    assert.equal(rBoot.state.pins[0].resolved, true);
-    assert.equal(rBoot.state.reviews.home.status, "approved");
-    assert.equal(rBoot.state.agent_dispatches.length, 1);
-
     assert.equal(bBoot.state.pins.length, 1);
-    assert.equal(bBoot.state.pins[0].id, rustOut.createdPinId);
+    assert.equal(bBoot.state.pins[0].id, bloodOut.createdPinId);
     assert.equal(bBoot.state.pins[0].resolved, true);
     assert.equal(bBoot.state.reviews.home.status, "approved");
     assert.equal(bBoot.state.agent_dispatches.length, 1);
-    ok("Bidirectional state.json interchange (pins, reviews, dispatches, Forgejo links)");
+    ok("Durable state.json reload persistence (pins, reviews, dispatches, Forgejo links)");
   } finally {
-    await rustReload.stop();
     await bloodReload.stop();
   }
 } finally {
   upstream.server.close();
   forgejo.server.close();
-  rmSync(workDirR, { recursive: true, force: true });
-  rmSync(workDirB, { recursive: true, force: true });
+  rmSync(workDir, { recursive: true, force: true });
 }
 
-console.log(`\nALL ${passed} EXPANDED LIVE DIFFERENTIAL CHECKS PASSED (Rust ↔ Blood)!\n`);
+console.log(`\nALL ${passed} LIVE E2E CHECKS PASSED (Blood)!\n`);

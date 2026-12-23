@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Sekans — Live UI review for web &amp; iOS, wired to your coding agent</title>
-  <meta name="description" content="Live screen-sequence review studio, React-Grab &amp; native iOS Simulator inspector, and bidirectional Streamable HTTP MCP workbench — shipped as a single Rust binary." />
+  <meta name="description" content="Live screen-sequence review studio, React-Grab &amp; native iOS Simulator inspector, and bidirectional Streamable HTTP MCP workbench — shipped as a single Blood native binary." />
   <link rel="canonical" href="https://sekans.si/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://sekans.si/" />
@@ -447,7 +447,7 @@
     <div class="hero">
       <div class="pill">
         <span class="pill-dot"></span>
-        <span>Single Rust binary · Web &amp; iOS · Streamable HTTP MCP</span>
+        <span>Single Blood binary · Web &amp; iOS · Streamable HTTP MCP</span>
       </div>
       <h1>Review every screen live.<br />Hand pins straight to your agent.</h1>
       <p class="sub">
@@ -521,13 +521,14 @@
     <section id="start">
       <div class="sec-label">Quick Start</div>
       <h2>Up and running in 60 seconds</h2>
-      <p class="sec-desc">Requires Rust 1.89+. For native iOS Simulator mode on macOS, also install AXe (<code>brew install cameroncooke/axe/axe</code>).</p>
+      <p class="sec-desc">Requires <a href="https://github.com/anomalyco/blood" target="_blank" rel="noopener">Blood v0.0.19</a>. For native iOS Simulator mode on macOS, also run <code>./scripts/build-axe.sh</code> to install Sekans's managed AXe sidecar.</p>
       <div class="steps">
         <div class="card step">
           <div class="step-num">01 / INSTALL</div>
           <h3>Build single binary</h3>
-          <pre>cargo install --git \
-  https://github.com/bilalbayram/sekans</pre>
+          <pre>git clone https://github.com/bilalbayram/sekans
+cd sekans &amp;&amp; (cd blood &amp;&amp; blood build --release -o sekans)
+npm link</pre>
         </div>
         <div class="card step">
           <div class="step-num">02 / LAUNCH</div>

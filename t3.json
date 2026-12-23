@@ -4,7 +4,7 @@
   "scripts": [
     {
       "name": "Studio",
-      "command": "cargo run -- --config examples/sekans.example.toml",
+      "command": "cd blood && blood build --release -o sekans && ./sekans --config ../examples/sekans.example.toml",
       "icon": "play",
       "previewUrl": "http://127.0.0.1:7777",
       "autoOpenPreview": true,
@@ -12,7 +12,7 @@
     },
     {
       "name": "Test",
-      "command": "cargo test && node --check bin/sekans.mjs && node scripts/test-redact-parity.mjs",
+      "command": "(cd blood && blood check && blood test && blood build --release -o sekans) && node --check bin/sekans.mjs && node scripts/test-redact-parity.mjs && node scripts/test-blood-e2e.mjs",
       "icon": "test"
     },
     {
@@ -21,18 +21,23 @@
       "icon": "test"
     },
     {
-      "name": "Lint",
-      "command": "cargo clippy --all-targets -- -D warnings",
+      "name": "Check",
+      "command": "cd blood && blood check",
       "icon": "lint"
     },
     {
       "name": "Build Release",
-      "command": "cargo build --release",
+      "command": "cd blood && blood build --release -o sekans",
+      "icon": "build"
+    },
+    {
+      "name": "Install AXe Sidecar",
+      "command": "./scripts/build-axe.sh",
       "icon": "build"
     },
     {
       "name": "Clean",
-      "command": "cargo clean && rm -rf .build",
+      "command": "rm -rf blood/.blood blood/sekans .build",
       "icon": "build",
       "runOnSettle": true
     }
