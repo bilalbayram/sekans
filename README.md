@@ -34,7 +34,7 @@ Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. For native i
 ```bash
 git clone https://github.com/bilalbayram/sekans.git
 cd sekans
-(cd blood && blood build --release -o sekans)
+(cd blood && blood pkg fetch && blood build --release -o sekans)
 npm link
 
 # Optional (macOS iOS Simulator): build managed leak-free AXe sidecar

@@ -54,6 +54,9 @@ jobs:
           "$install_dir/blood" --version
       - name: Check build-axe.sh syntax
         run: bash -n scripts/build-axe.sh
+      - name: Fetch Blood packages
+        working-directory: blood
+        run: blood pkg fetch
       - name: Run blood check
         working-directory: blood
         run: blood check

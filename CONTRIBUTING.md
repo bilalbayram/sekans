@@ -17,8 +17,8 @@ Sekans is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LI
 ### Running Checks Locally
 
 ```bash
-# Blood typecheck, unit/integration tests, and release build
-(cd blood && blood check && blood test && blood build --release -o sekans)
+# Blood packages, typecheck, unit/integration tests, and release build
+(cd blood && blood pkg fetch && blood check && blood test && blood build --release -o sekans)
 
 # CLI wrapper, JS redaction parity, and live E2E suite
 node --check bin/sekans.mjs
