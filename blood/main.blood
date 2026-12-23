@@ -956,12 +956,25 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
         return 1u8
     }
 
-    // Collect iOS target summaries and resolve UDIDs
+    // Collect iOS target summaries and resolve UDIDs once across targets
     let ios_summaries: Vec<IosTargetSummary> = []
+    let discovered_udid: Option<str> = Option.None
+    let did_discover = false
+    let initial_udids: Map<str, Option<str>> = Map.new()
     for name in target_names {
         if cfg.raw.targets.get_view(name) is .Some(target) {
             if target.kind == sekans.types.TargetKind.Ios {
-                let resolved_udid = sekans.ios.resolve_udid(target.udid.clone(), Option.None)
+                let resolved_udid: Option<str> = match target.udid {
+                    .Some(u) if !u.trim().is_empty() => Option.Some(u.trim()),
+                    _ => {
+                        if !did_discover {
+                            did_discover = true
+                            discovered_udid = sekans.ios.pick_preferred_device(sekans.ios.list_devices())
+                        }
+                        discovered_udid.clone()
+                    },
+                }
+                initial_udids.insert(name.clone(), resolved_udid.clone())
                 ios_summaries.push(IosTargetSummary {
                     name: name.clone(),
                     udid: resolved_udid,
@@ -979,6 +992,7 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
     let config_display = cfg.config_path.clone()
 
     let core = sekans.runtime.AppCore.new(move cfg, move saved_state, proxy_infos.clone(), studio_port, args.trust)
+    core.initial_udids = move initial_udids
     let shared_core = Shared.new_mutex(move core)
     defer Shared.release_mutex(move shared_core)
 

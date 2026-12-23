@@ -17,6 +17,7 @@ pub struct AppCore {
     pub mcp_client: Option<sekans.types.McpClientInfo>,
     pub mcp_last_broadcast_ns: u64,
     pub ios_hub: sekans.ios.IosBridgeHub,
+    pub initial_udids: Map<str, Option<str>>,
     pub events: Vec<(u64, str)>,
     pub next_event_seq: u64,
 }
@@ -38,6 +39,7 @@ pub fn AppCore.new(
         mcp_client: Option.None,
         mcp_last_broadcast_ns: 0u64,
         ios_hub: sekans.ios.IosBridgeHub.new(),
+        initial_udids: Map.new(),
         events: [],
         next_event_seq: 1u64,
     }
@@ -123,13 +125,8 @@ pub fn publish_event(mut core: AppCore, ev: sekans.types.StudioEvent) {
     core.next_event_seq = seq + 1u64
     let payload = studio_event_to_json(ev)
     core.events.push((seq, move payload))
-    if core.events.len() > EVENT_RING_CAPACITY {
-        let drop_n = core.events.len() - EVENT_RING_CAPACITY
-        let kept: Vec<(u64, str)> = Vec.with_capacity(EVENT_RING_CAPACITY)
-        for i in drop_n..core.events.len() {
-            kept.push(core.events[i].clone())
-        }
-        core.events = kept
+    while core.events.len() > EVENT_RING_CAPACITY {
+        let _ = try std.Vec.remove(mut core.events, 0u64)
     }
 }
 
@@ -298,13 +295,8 @@ pub fn push_runtime_error(
         timestamp: ensure_timestamp(timestamp),
     }
     core.telemetry.errors.push(move entry)
-    if core.telemetry.errors.len() > MAX_RUNTIME_ERRORS {
-        let drop_n = core.telemetry.errors.len() - MAX_RUNTIME_ERRORS
-        let kept: Vec<sekans.types.RuntimeErrorEntry> = Vec.with_capacity(MAX_RUNTIME_ERRORS)
-        for i in drop_n..core.telemetry.errors.len() {
-            kept.push(core.telemetry.errors[i].clone())
-        }
-        core.telemetry.errors = kept
+    while core.telemetry.errors.len() > MAX_RUNTIME_ERRORS {
+        let _ = try std.Vec.remove(mut core.telemetry.errors, 0u64)
     }
 }
 
@@ -359,13 +351,8 @@ pub fn push_network_entry(
         timestamp: ensure_timestamp(timestamp),
     }
     core.telemetry.network.push(move entry)
-    if core.telemetry.network.len() > MAX_NETWORK_ENTRIES {
-        let drop_n = core.telemetry.network.len() - MAX_NETWORK_ENTRIES
-        let kept: Vec<sekans.types.NetworkEntry> = Vec.with_capacity(MAX_NETWORK_ENTRIES)
-        for i in drop_n..core.telemetry.network.len() {
-            kept.push(core.telemetry.network[i].clone())
-        }
-        core.telemetry.network = kept
+    while core.telemetry.network.len() > MAX_NETWORK_ENTRIES {
+        let _ = try std.Vec.remove(mut core.telemetry.network, 0u64)
     }
 }
 
@@ -388,13 +375,8 @@ pub fn push_breadcrumb(
         timestamp: ensure_timestamp(timestamp),
     }
     core.telemetry.breadcrumbs.push(move entry)
-    if core.telemetry.breadcrumbs.len() > MAX_BREADCRUMBS {
-        let drop_n = core.telemetry.breadcrumbs.len() - MAX_BREADCRUMBS
-        let kept: Vec<sekans.types.BreadcrumbEntry> = Vec.with_capacity(MAX_BREADCRUMBS)
-        for i in drop_n..core.telemetry.breadcrumbs.len() {
-            kept.push(core.telemetry.breadcrumbs[i].clone())
-        }
-        core.telemetry.breadcrumbs = kept
+    while core.telemetry.breadcrumbs.len() > MAX_BREADCRUMBS {
+        let _ = try std.Vec.remove(mut core.telemetry.breadcrumbs, 0u64)
     }
 }
 
@@ -718,4 +700,78 @@ pub fn prepare_agent_task(
         pins: selected,
         prompt,
     }
+}
+
+// =========================================================================
+// Event-driven cross-thread Waker registry (linear-safe, zero polling)
+// =========================================================================
+
+pub linear struct WakeEntry {
+    pub id: u64,
+    pub waker: std.sys.Waker,
+}
+
+pub linear struct WakeList {
+    pub next_id: u64,
+    pub entries: Vec<WakeEntry>,
+}
+
+pub fn wake_list_new() -> WakeList {
+    WakeList { next_id: 1u64, entries: Vec.new_linear() }
+}
+
+pub fn wake_entry_release(move entry: WakeEntry) {
+    let WakeEntry { waker, .. } = move entry
+    std.sys.Waker.release(move waker)
+}
+
+pub fn wake_list_release(move list: WakeList) {
+    let WakeList { entries, .. } = move list
+    std.Vec.drain_with(move entries) { move e => wake_entry_release(move e) }
+}
+
+pub fn wake_list_register(mut list: WakeList, move waker: std.sys.Waker) -> u64 {
+    let id = list.next_id
+    list.next_id += 1u64
+    std.Vec.push_linear(mut list.entries, WakeEntry { id, waker: move waker })
+    id
+}
+
+pub fn wake_list_unregister(mut list: WakeList, id: u64) {
+    let found: Option<u64> = Option.None
+    let items = std.Vec.view_linear(list.entries)
+    for i in 0..items.len() {
+        if items[i].id == id {
+            found = Option.Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        if (try std.Vec.swap_remove(mut list.entries, idx)) is .Ok(entry) {
+            wake_entry_release(move entry)
+        }
+    }
+}
+
+pub fn wake_list_wake_all(list: WakeList) {
+    let items = std.Vec.view_linear(list.entries)
+    for i in 0..items.len() {
+        items[i].waker.wake()
+    }
+}
+
+pub fn wake_registry_register(reg: Shared<Mutex<WakeList>>, move waker: std.sys.Waker) -> u64 {
+    Shared.with_mutex(reg) { mut list => wake_list_register(mut list, move waker) }
+}
+
+pub fn wake_registry_unregister(reg: Shared<Mutex<WakeList>>, id: u64) {
+    Shared.with_mutex(reg) { mut list => wake_list_unregister(mut list, id) }
+}
+
+pub fn wake_registry_wake_all(reg: Shared<Mutex<WakeList>>) {
+    Shared.with_mutex(reg) { mut list => wake_list_wake_all(list) }
+}
+
+pub fn wake_registry_release(move reg: Shared<Mutex<WakeList>>) {
+    Shared.release_mutex_with(move reg) { move list => wake_list_release(move list) }
 }

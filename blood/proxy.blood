@@ -1811,7 +1811,7 @@ priv fn default_reason_phrase(status: u16) -> str {
 
 priv fn header_first(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
     for pair in headers {
-        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+        if sekans.util.eq_ascii_ci(pair.0, lower_name) {
             return Option.Some(pair.1.clone())
         }
     }
@@ -1821,7 +1821,7 @@ priv fn header_first(headers: Vec<(str, str)>, lower_name: str) -> Option<str> {
 priv fn header_all(headers: Vec<(str, str)>, lower_name: str) -> Vec<str> {
     let out: Vec<str> = []
     for pair in headers {
-        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+        if sekans.util.eq_ascii_ci(pair.0, lower_name) {
             out.push(pair.1.clone())
         }
     }
@@ -1830,10 +1830,10 @@ priv fn header_all(headers: Vec<(str, str)>, lower_name: str) -> Vec<str> {
 
 priv fn header_has_token_ci(headers: Vec<(str, str)>, lower_name: str, token_lower: str) -> bool {
     for pair in headers {
-        if sekans.util.to_ascii_lower(pair.0) == lower_name {
+        if sekans.util.eq_ascii_ci(pair.0, lower_name) {
             let parts = pair.1.split(",")
             for p in parts {
-                if sekans.util.to_ascii_lower(p.trim()) == token_lower {
+                if sekans.util.eq_ascii_ci(p.trim(), token_lower) {
                     return true
                 }
             }
@@ -2010,6 +2010,10 @@ priv fn recv_some_poll(
     }
 }
 
+priv fn send_all_buf_poll(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    sekans.ws.ws_send_buf_poll_deadline(fd, tx, 5_000_000_000u64)?
+}
+
 priv fn send_all_poll(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
     sekans.ws.ws_send_bytes_poll_deadline(fd, data, 5_000_000_000u64)?
 }
@@ -2027,7 +2031,7 @@ priv fn send_http_simple(
     out.push_str("Content-Length: ${std.text.show(body.len())}\r\n")
     out.push_str("Connection: close\r\n\r\n")
     out.push_str(body)
-    let _ = try send_all_poll(fd, out.view_of())
+    let _ = try send_all_buf_poll(fd, out)
 }
 
 priv fn write_chunked_piece(fd: std.os.Fd, chunk: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
@@ -2039,7 +2043,7 @@ priv fn write_chunked_piece(fd: std.os.Fd, chunk: [u8]) needs { std.sys.Net, std
     framed.push_str("\r\n")
     framed.push_bytes(chunk)
     framed.push_str("\r\n")
-    send_all_poll(fd, framed.view_of())?
+    send_all_buf_poll(fd, framed)?
 }
 
 priv fn write_chunked_end(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
@@ -2729,7 +2733,7 @@ priv fn proxy_http_over_tcp(
     let fwd_headers = build_forwarded_request_headers(req.headers, upstream, proxy_origin, proxy_port)
     let req_wire = serialize_upstream_request(req.method, target_path, fwd_headers, req_body)
 
-    let send_res: Result<(), sekans.util.SekansError> = try send_all_poll(upstream_fd, req_wire.view_of())
+    let send_res: Result<(), sekans.util.SekansError> = try send_all_buf_poll(upstream_fd, req_wire)
     if send_res is .Err(err) {
         let html = upstream_error_html(cfg.target, upstream.base_no_slash, err.message)
         send_http_simple(client_fd, 502u16, "text/html; charset=utf-8", html)
@@ -2816,18 +2820,15 @@ priv fn proxy_http_over_tcp(
         }
         let html = std.text.from_utf8_lossy(decoded.view_of())
         let injected = inject_bridge_into_html(html, studio_origin)
-        let injected_bytes = std.bytes.of_str(injected)
         let head_wire = serialize_downstream_response_head(
             resp_head.status,
             resp_head.reason,
             out_headers,
-            Option.Some(injected_bytes.len()),
+            Option.Some(injected.len()),
             false,
         )
-        let _ = try {
-            send_all_poll(client_fd, head_wire.view_of())?
-            send_all_poll(client_fd, injected_bytes.view_of())?
-        }
+        head_wire.push_str(injected)
+        let _ = try send_all_buf_poll(client_fd, head_wire)
         return
     }
 
@@ -2839,7 +2840,7 @@ priv fn proxy_http_over_tcp(
         Option.None,
         true,
     )
-    let head_send: Result<(), sekans.util.SekansError> = try send_all_poll(client_fd, head_wire.view_of())
+    let head_send: Result<(), sekans.util.SekansError> = try send_all_buf_poll(client_fd, head_wire)
     if head_send is .Err(_) {
         return
     }

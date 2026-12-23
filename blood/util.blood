@@ -22,6 +22,24 @@ pub fn to_ascii_lower(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
+/// Zero-allocation case-insensitive ASCII string comparison.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
 pub fn take_chars(s: str, max_chars: u64) -> str {
     if max_chars == 0u64 || s.is_empty() {
         return ""

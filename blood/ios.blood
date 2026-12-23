@@ -704,14 +704,177 @@ pub fn pick_preferred_device(devices: Vec<sekans.types.IosDevice>) -> Option<str
     Option.Some(booted[0].udid.clone())
 }
 
-pub fn list_devices() -> Vec<sekans.types.IosDevice> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let sims: Vec<sekans.types.IosDevice> = []
-    if find_axe_binary() is .Some(axe) {
-        let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(axe, ["--output", "json", "list-simulators"])
-        if out_res is .Ok(out) {
-            if exit_is_success(out.status) {
-                sims = parse_axe_simulators_json(out.stdout)
+priv const MAX_DISCOVERY_STDOUT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn drain_exited_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    if out.len() > MAX_DISCOVERY_STDOUT_BYTES {
+        return false
+    }
+    loop () {
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 5_000_000u64)
+        match r {
+            .Ok(n) => {
+                if out.len() > MAX_DISCOVERY_STDOUT_BYTES {
+                    return false
+                }
+                if n == 0u64 {
+                    return true
+                }
+                continue()
+            },
+            .Err(io_err) => {
+                // TimedOut after child already exited means an inherited descendant kept stdout open;
+                // keep the bytes already written by the exited child.
+                return io_err.kind == std.sys.IoKind.TimedOut
+            },
+        }
+    }
+}
+
+priv fn drain_live_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 0u64)
+    match r {
+        .Ok(_) => out.len() <= MAX_DISCOVERY_STDOUT_BYTES,
+        .Err(io_err) => io_err.kind == std.sys.IoKind.TimedOut || io_err.kind == std.sys.IoKind.WouldBlock,
+    }
+}
+
+priv fn run_cmd_stdout_opt(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(program, args)
+    match out_res {
+        .Ok(o) => if exit_is_success(o.status) { Option.Some(o.stdout) } else { Option.None },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Runs two independent AXe commands concurrently via `spawn_io` + `wait_within`.
+/// Uses Blood's standard bounded capture & OS command timeout (`IOS_COMMAND_TIMEOUT_NS`),
+/// handles inherited descendant stdout pipes cleanly, and falls back to `run_cmd` if
+/// `spawn_io` is unavailable (e.g., under mock `Process` test layers).
+priv fn run_cmd_pair_stdout(program: str, args_a: Vec<str>, args_b: Vec<str>)
+    -> (Option<str>, Option<str>) needs { std.sys.Clock, std.sys.Process } {
+    run_cmd_pair_stdout_timeout(program, args_a, args_b, IOS_COMMAND_TIMEOUT_NS)
+}
+
+priv fn run_cmd_pair_stdout_timeout(
+    program: str,
+    args_a: Vec<str>,
+    args_b: Vec<str>,
+    timeout_ns: u64,
+) -> (Option<str>, Option<str>) needs { std.sys.Clock, std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let cmd_a = std.sys.command(program)
+    cmd_a.timeout_ns = timeout_ns
+    cmd_a.args = args_a.clone()
+    let cmd_b = std.sys.command(program)
+    cmd_b.timeout_ns = timeout_ns
+    cmd_b.args = args_b.clone()
+
+    let res_a: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd_a, opts)
+    let child_a = match move res_a {
+        .Ok(c) => move c,
+        .Err(_) => {
+            return (run_cmd_stdout_opt(program, args_a), run_cmd_stdout_opt(program, args_b))
+        },
+    }
+    let res_b: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd_b, opts)
+    let child_b = match move res_b {
+        .Ok(c) => move c,
+        .Err(_) => {
+            let out_a: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child_a)
+            let sa: Option<str> = match out_a {
+                .Ok(o) => if exit_is_success(o.status) { Option.Some(o.stdout) } else { Option.None },
+                .Err(_) => Option.None,
             }
+            return (sa, run_cmd_stdout_opt(program, args_b))
+        },
+    }
+
+    // 0 = running, 1 = exited with status 0 & drained cleanly, 2 = failed / timed out / overflowed
+    let state_a: u8 = 0u8
+    let state_b: u8 = 0u8
+    let buf_a = std.bytes.Bytes.new()
+    let buf_b = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while state_a == 0u8 || state_b == 0u8 {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if state_a == 0u8 { state_a = 2u8 }
+            if state_b == 0u8 { state_b = 2u8 }
+            break
+        }
+        let rem = deadline - now
+        if state_a == 0u8 {
+            let base_a = if state_b != 0u8 { 25_000_000u64 } else { 5_000_000u64 }
+            let slice_a = if rem < base_a { rem } else { base_a }
+            let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child_a.wait_within(slice_a)
+            match r {
+                .Ok(.Some(ex)) => {
+                    if exit_is_success(ex) && drain_exited_stdout(mut child_a, mut buf_a) {
+                        state_a = 1u8
+                    } else {
+                        state_a = 2u8
+                    }
+                },
+                .Ok(.None) => {
+                    if !drain_live_stdout(mut child_a, mut buf_a) {
+                        state_a = 2u8
+                    }
+                },
+                .Err(_) => { state_a = 2u8 },
+            }
+        }
+        if state_b == 0u8 {
+            let now2 = std.sys.Clock.now()
+            if now2 >= deadline {
+                if state_a == 0u8 { state_a = 2u8 }
+                state_b = 2u8
+                break
+            }
+            let rem2 = deadline - now2
+            let base_b = if state_a != 0u8 { 25_000_000u64 } else { 5_000_000u64 }
+            let slice_b = if rem2 < base_b { rem2 } else { base_b }
+            let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child_b.wait_within(slice_b)
+            match r {
+                .Ok(.Some(ex)) => {
+                    if exit_is_success(ex) && drain_exited_stdout(mut child_b, mut buf_b) {
+                        state_b = 1u8
+                    } else {
+                        state_b = 2u8
+                    }
+                },
+                .Ok(.None) => {
+                    if !drain_live_stdout(mut child_b, mut buf_b) {
+                        state_b = 2u8
+                    }
+                },
+                .Err(_) => { state_b = 2u8 },
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child_a)
+    std.sys.IoChild.abort(move child_b)
+    let sa: Option<str> = if state_a == 1u8 { Option.Some(std.text.from_utf8_lossy(buf_a.view_of())) } else { Option.None }
+    let sb: Option<str> = if state_b == 1u8 { Option.Some(std.text.from_utf8_lossy(buf_b.view_of())) } else { Option.None }
+    (sa, sb)
+}
+
+pub fn list_devices() -> Vec<sekans.types.IosDevice> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sims: Vec<sekans.types.IosDevice> = []
+    let phys: Vec<sekans.types.IosDevice> = []
+    if find_axe_binary() is .Some(axe) {
+        let (sims_raw, phys_raw) = run_cmd_pair_stdout(
+            axe,
+            ["--output", "json", "list-simulators"],
+            ["--output", "json", "list-devices"],
+        )
+        if sims_raw is .Some(raw) {
+            sims = parse_axe_simulators_json(raw)
+        }
+        if phys_raw is .Some(raw) {
+            phys = parse_axe_devices_json(raw)
         }
     }
     if sims.is_empty() {
@@ -724,24 +887,13 @@ pub fn list_devices() -> Vec<sekans.types.IosDevice> needs { std.sys.Env, std.sy
             }
         }
     }
-
-    let phys: Vec<sekans.types.IosDevice> = []
-    if find_axe_binary() is .Some(axe) {
-        let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(axe, ["--output", "json", "list-devices"])
-        if out_res is .Ok(out) {
-            if exit_is_success(out.status) {
-                phys = parse_axe_devices_json(out.stdout)
-            }
-        }
-    }
-
     merge_and_sort_devices(sims, phys)
 }
 
 pub fn resolve_udid(
     configured: Option<str>,
     override_udid: Option<str>,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if override_udid is .Some(u) {
         let t = u.trim()
         if !t.is_empty() {
@@ -1037,6 +1189,93 @@ pub fn RawFrameReader.finish_eof(r: RawFrameReader) fails { sekans.util.SekansEr
     if r.header_filled > 0u64 {
         fail sekans.util.err("Truncated MJPEG frame length header (EOF)")
     }
+}
+
+/// Incremental, single-allocation MJPEG chunk builder for AXe `--format raw`
+/// (4-byte big-endian length + JPEG bytes). Writes the multipart boundary header
+/// immediately upon parsing the 4-byte length, streams payload bytes directly into
+/// the final chunk buffer, and appends `\r\n` on completion — eliminating the
+/// intermediate JPEG Vec allocation and full-frame copy.
+pub struct MjpegFrameReader {
+    priv header_buf: [u8; 4],
+    priv header_filled: u64,
+    priv expected_len: u64,
+    priv payload_read: u64,
+    priv chunk_buf: Vec<u8>,
+}
+
+pub fn MjpegFrameReader.new() -> MjpegFrameReader {
+    MjpegFrameReader {
+        header_buf: [0u8; 4],
+        header_filled: 0u64,
+        expected_len: 0u64,
+        payload_read: 0u64,
+        chunk_buf: [],
+    }
+}
+
+pub fn MjpegFrameReader.feed_into(
+    mut r: MjpegFrameReader,
+    chunk: [u8],
+    mut out: Vec<Vec<u8>>,
+) fails { sekans.util.SekansError } {
+    let n = chunk.len
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break
+        }
+        if r.expected_len == 0u64 {
+            let need = 4u64 - r.header_filled
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for i in 0..take {
+                r.header_buf[r.header_filled + i] = chunk[pos + i]
+            }
+            r.header_filled += take
+            let next_pos = pos + take
+            if r.header_filled == 4u64 {
+                let len: u64 = (r.header_buf[0].to_u64() << 24u64)
+                    | (r.header_buf[1].to_u64() << 16u64)
+                    | (r.header_buf[2].to_u64() << 8u64)
+                    | r.header_buf[3].to_u64()
+                r.header_filled = 0u64
+                if len == 0u64 || len > MAX_MJPEG_FRAME_BYTES {
+                    fail sekans.util.err("Invalid MJPEG frame size: $len bytes (limit $MAX_MJPEG_FRAME_BYTES)")
+                }
+                let header = "--$MJPEG_BOUNDARY\r\nContent-Type: image/jpeg\r\nContent-Length: $len\r\n\r\n"
+                let buf: Vec<u8> = Vec.with_capacity(header.len() + len + 2u64)
+                buf.push_bytes(header)
+                r.chunk_buf = move buf
+                r.expected_len = len
+                r.payload_read = 0u64
+            }
+            continue(next_pos)
+        } else {
+            let need = r.expected_len - r.payload_read
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            r.chunk_buf.push_bytes(chunk[pos..(pos + take)])
+            r.payload_read += take
+            let next_pos = pos + take
+            if r.payload_read == r.expected_len {
+                r.chunk_buf.push_bytes("\r\n")
+                let framed = std.mem.replace(mut r.chunk_buf, [])
+                r.expected_len = 0u64
+                r.payload_read = 0u64
+                out.push(move framed)
+            }
+            continue(next_pos)
+        }
+    }
+}
+
+pub fn MjpegFrameReader.feed(
+    mut r: MjpegFrameReader,
+    chunk: [u8],
+) -> Vec<Vec<u8>> fails { sekans.util.SekansError } {
+    let out: Vec<Vec<u8>> = []
+    r.feed_into(chunk, mut out)?
+    out
 }
 
 priv fn pop_ready_frame(mut r: RawFrameReader) -> Option<Vec<u8>> {
@@ -1916,15 +2155,18 @@ pub fn parse_simctl_log_line(
 priv fn publish_log_line(
     shared: Shared<Mutex<sekans.runtime.AppCore>>, line: std.bytes.Bytes, bundle_id: str,
     cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
-) needs { std.sys.Clock } {
-    let text = line.to_str() catch { _ => return }
-    let .Some(entry) = parse_simctl_log_line(text, .Some(bundle_id.clone())) else { return }
+) -> bool needs { std.sys.Clock } {
+    let text = line.to_str() catch { _ => return false }
+    let .Some(entry) = parse_simctl_log_line(text, .Some(bundle_id.clone())) else { return false }
     Shared.with_mutex(shared) { mut core =>
         // Device selection sets cancel while holding this same mutex. Never
         // append a delayed line from a previous selection.
         if !cancel.load(.Acquire) && !stop.load(.Acquire) {
             sekans.runtime.push_runtime_error(mut core, entry.kind, entry.message, entry.source, entry.screen_id, .Some(entry.timestamp))
             sekans.runtime.publish_event(mut core, .TelemetryUpdated)
+            true
+        } else {
+            false
         }
     }
 }
@@ -1934,6 +2176,16 @@ priv fn publish_log_line(
 pub fn spawn_log_watcher_task(
     shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, bundle_id: str,
     cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wakers = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move wakers)
+    spawn_log_watcher_task_notifying(shared, udid, bundle_id, cancel, stop, wakers)
+}
+
+pub fn spawn_log_watcher_task_notifying(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let args = build_log_stream_args(udid, bundle_id) catch { _ => return }
     let .Some(xcrun) = find_xcrun_binary() else { return }
@@ -1965,13 +2217,22 @@ pub fn spawn_log_watcher_task(
             _ => return,
         }
         if n == 0 {
-            if !oversized && !line.is_empty() { publish_log_line(shared, line, bundle_id, cancel, stop) }
+            if !oversized && !line.is_empty() {
+                if publish_log_line(shared, line, bundle_id, cancel, stop) {
+                    sekans.runtime.wake_registry_wake_all(sse_wakers)
+                }
+            }
             return
         }
+        let published = false
         for byte in buf.view_of() {
             if byte == 10 {
                 if cancel.load(.Acquire) || stop.load(.Acquire) { return }
-                if !oversized { publish_log_line(shared, line, bundle_id, cancel, stop) }
+                if !oversized {
+                    if publish_log_line(shared, line, bundle_id, cancel, stop) {
+                        published = true
+                    }
+                }
                 line.clear()
                 oversized = false
             } else if line.len() < 65536 {
@@ -1979,6 +2240,9 @@ pub fn spawn_log_watcher_task(
             } else {
                 oversized = true
             }
+        }
+        if published {
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
         }
     }
 }

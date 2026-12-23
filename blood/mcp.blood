@@ -129,11 +129,38 @@ pub fn handle_mcp_http_shared(
     protocol_header: Option<str>,
     body: str,
 ) -> McpHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sse = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move sse)
+    let bridge = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move bridge)
+    handle_mcp_http_shared_notifying(shared, method, protocol_header, body, sse, bridge)
+}
+
+pub fn handle_mcp_http_shared_notifying(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>,
+    method: str,
+    protocol_header: Option<str>,
+    body: str,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+) -> McpHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let req = parse_request(method, protocol_header, body) catch { res => return res }
-    let work = Shared.with_mutex(shared) { mut core => prepare_mcp(mut core, req) }
+    let (work, woke_sse, woke_bridge) = Shared.with_mutex(shared) { mut core =>
+        let seq0 = core.next_event_seq
+        let w = prepare_mcp(mut core, req)
+        let sse = core.next_event_seq != seq0
+        let br = match w {
+            .Navigate { ios, .. } => ios != "null",
+            _ => false,
+        }
+        (move w, sse, br)
+    }
+    if woke_sse { sekans.runtime.wake_registry_wake_all(sse_wakers) }
+    if woke_bridge { sekans.runtime.wake_registry_wake_all(bridge_wakers) }
     let (response, event) = finish_mcp(req, move work)
     if event is .Some(ev) {
         Shared.with_mutex(shared) { mut core => sekans.runtime.publish_event(mut core, ev) }
+        sekans.runtime.wake_registry_wake_all(sse_wakers)
     }
     response
 }
@@ -650,7 +677,7 @@ priv fn native_success(via: str) -> str {
 }
 
 priv fn navigate_native(plan: SimulatorNavigation, reload: bool)
-    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { sekans.util.SekansError } {
+    -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { sekans.util.SekansError } {
     let target = plan.target
     let screen = plan.screen
     let udid = sekans.ios.resolve_udid(target.udid, plan.active)
@@ -705,7 +732,7 @@ priv fn encode_array<T>(
     out.to_str() ?? "[]"
 }
 
-priv fn ios_devices(clients: Vec<sekans.ios.ConnectedClientInfo>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn ios_devices(clients: Vec<sekans.ios.ConnectedClientInfo>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let devices = sekans.ios.list_devices()
     let device_json = encode_array(devices, devices.len(), sekans.ios.encode_ios_device_json)
     let client_json = encode_array(clients, clients.len(), sekans.ios.encode_connected_client_json)

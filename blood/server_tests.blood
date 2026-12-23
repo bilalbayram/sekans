@@ -483,10 +483,11 @@ test "Forgejo and command dispatch keep successful external results on failed lo
             assert call(shared, "POST", "/api/trust", approve).status == 200
             assert call(shared, "POST", "/api/pins/missing/forgejo", "").status == 404
             http.ClientStubCtrl.on(.Post, .Url("https://forge.test/api/v1/repos/team/ui/issues"), 201,
-                r#"{"number":42,"html_url":"https://forge.test/team/ui/issues/42?foo=private"}"#)
+                r#"{"number":42,"html_url":"https://forge.test/team/ui/issues/42?foo=secret_token"}"#)
             let issue = call(shared, "POST", path, "")
             assert issue.status == 201 && content(issue).contains("Issue created, but failed")
-            assert !content(issue).contains("private")
+            assert !content(issue).contains("secret_token")
+            assert std.json.Value.parse(content(issue))?.get("url")?.as_str() == Option.Some("https://forge.test/team/ui/issues/42")
             Shared.with_mutex(shared) { mut c => c.session_trust = true }
             let task = call(shared, "POST", "/api/agent/dispatch", r#"{"screen_id":"home","include_open_pins":true}"#)
             assert task.status == 201 && content(task).contains("Task dispatched, but failed")
@@ -753,13 +754,30 @@ test "live MJPEG recycles AXe child transparently after frame limit" {
     }
 }
 
+priv fn accept_connected(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    loop () {
+        let res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move res {
+            .Ok(fd) => break move fd,
+            .Err(err) => {
+                if err.kind == std.sys.IoKind.WouldBlock && std.sys.Clock.now() < deadline {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue()
+                }
+                fail err
+            },
+        }
+    }
+}
+
 test "HTTP wire parsing decodes chunked binary data and preserves the raw request target" {
     provide { std.sys.Host } {
         let bound = bind_studio(0)?
         defer close_bound_studio(move bound)
         let client = dial(bound.port)?
         defer std.sys.Net.close_quiet(move client)
-        let server = std.sys.Net.accept_nonblocking(bound.listener)?
+        let server = accept_connected(bound.listener)?
         defer std.sys.Net.close_quiet(move server)
         let wire = std.bytes.Bytes.new()
         wire.push_str("POST /api/errors?a=b%26c&text=%C3%A7+d HTTP/1.1\r\nHost: localhost:${bound.port}\r\nTransfer-Encoding: chunked\r\n\r\n")
@@ -788,7 +806,7 @@ test "HTTP wire rejects over-limit request bodies before reading payload" {
         defer close_bound_studio(move bound)
         let client = dial(bound.port)?
         defer std.sys.Net.close_quiet(move client)
-        let server = std.sys.Net.accept_nonblocking(bound.listener)?
+        let server = accept_connected(bound.listener)?
         defer std.sys.Net.close_quiet(move server)
         std.sys.Net.send(client, "POST /mcp HTTP/1.1\r\nHost: localhost:${bound.port}\r\nContent-Length: 2097153\r\n\r\n")?
         let rejected = try parse_http_request_from_fd(server)
@@ -1093,6 +1111,282 @@ exec /bin/sleep 20
             assert errors.len() == 3 && errors[0].kind == "ios_error" && !errors[0].timestamp.is_empty()
             assert errors[2].message == "Failure on SIM-NEW"
             assert events.len() == 4 && events[0].1 == r#"{"type":"telemetry_updated"}"# && events[3].1 == events[0].1
+        }
+    }
+}
+
+priv fn slow_mcp_sse_check(port: u16, axe: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, sekans.util.SekansError } {
+    let sse = dial(port)?
+    defer std.sys.Net.close_quiet(move sse)
+    std.sys.Net.send(sse, "GET /api/events HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+    let head = receive_until(sse, "\r\n\r\n")?
+    if !head.starts_with("HTTP/1.1 200 OK") { fail sekans.util.err("SSE failed: $head") }
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sekans_ios_devices","arguments":{}}}"#
+    let req_head = "POST /mcp HTTP/1.1\r\nHost: localhost:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n"
+    let t0 = std.sys.Clock.now()
+    std.sys.Net.send(fd, "$req_head$body")?
+    let ev = receive_until(sse, "sync_state")?
+    let elapsed_ns = std.sys.Clock.now() - t0
+    if !ev.contains("sync_state") { fail sekans.util.err("Missing SSE sync_state during slow MCP") }
+    if std.sys.Fs.exists("$axe.done")? { fail sekans.util.err("SSE waited for slow AXe subprocess to finish (${elapsed_ns / 1_000_000} ms)") }
+    if elapsed_ns >= 180_000_000u64 { fail sekans.util.err("SSE notification stalled for ${elapsed_ns / 1_000_000} ms") }
+    let mcp_res = receive_until(fd, "")?
+    if !mcp_res.starts_with("HTTP/1.1 200 OK") { fail sekans.util.err("Unexpected MCP response: $mcp_res") }
+}
+
+test "live MCP activity wakes SSE subscribers immediately before slow native work finishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-mcp-sse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+        write_executable(axe, r##"#!/bin/sh
+/bin/sleep 0.35
+echo done > "$0.done"
+echo '[]'
+"##)?
+        let env = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone()), ("SEKANS_XCRUN_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let shared = Shared.new_mutex(fixture(tmp.path(), port))
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            let result = scope {
+                let client = fork {
+                    let outcome = try { slow_mcp_sse_check(port, axe)?; "" } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        sekans.util.SekansError { message } => message,
+                    }
+                    stop.store(true, .Release)
+                    outcome
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move client)
+            }
+            assert result == ""
+        }
+    }
+}
+
+test "VideoHub validates generation before frame selection and reaps inactive slots" {
+    provide { std.sys.Host } {
+        let hub = Shared.new_mutex(VideoHub { next_slot_id: 1u64, slots: Vec.new_linear() })
+        defer Shared.release_mutex_with(move hub) { move h => release_video_hub(move h) }
+        let p1 = std.sys.Poll.open()?
+        defer close_poller_quiet(mut p1)
+        let p2 = std.sys.Poll.open()?
+        defer close_poller_quiet(mut p2)
+        let params = sekans.ios.clamp_stream_params(Option.None, Option.None, Option.None)
+
+        // Sub1 starts gen 1, producer fails, sub2 restarts gen 2 and publishes a frame before sub1 polls
+        let w1 = p1.waker(std.sys.Token { raw: 2 })?
+        let (_s1, g1, seq1, wid1, start1) = video_subscribe(hub, "SIM-GEN", params, move w1)
+        assert start1 && g1 == 1u64
+        let keep1 = video_producer_finish(hub, "SIM-GEN", g1, Option.Some("first failed"), true)
+        assert !keep1
+        let w2 = p2.waker(std.sys.Token { raw: 2 })?
+        let (_s2, g2, _seq2, wid2, start2) = video_subscribe(hub, "SIM-GEN", params, move w2)
+        assert start2 && g2 == 2u64
+        let pub_ok = video_producer_publish(hub, "SIM-GEN", g2, std.bytes.of_str("GEN2-FRAME"))
+        assert pub_ok
+
+        // Delayed old subscriber (gen 1) MUST see Closed, NEVER gen 2's frame
+        let old_poll = video_poll(hub, "SIM-GEN", g1, seq1)
+        let got_closed = match move old_poll {
+            .Closed { .. } => true,
+            .Frame { chunk, .. } => { Shared.release(move chunk); false },
+            .Waiting => false,
+        }
+        assert got_closed
+
+        // Clean up: producer finishes before final unsubscribe -> slot reaped on last unsubscribe
+        let _ = video_producer_finish(hub, "SIM-GEN", g2, Option.None, true)
+        video_unsubscribe(hub, "SIM-GEN", wid1)
+        video_unsubscribe(hub, "SIM-GEN", wid2)
+        let count_after_order_a = Shared.with_mutex(hub) { mut h => h.slots.len() }
+        assert count_after_order_a == 0u64
+
+        // Reverse order: final unsubscribe before producer finishes -> slot reaped on producer finish
+        let w3 = p1.waker(std.sys.Token { raw: 2 })?
+        let (_s3, g3, _seq3, wid3, start3) = video_subscribe(hub, "SIM-REAP", params, move w3)
+        assert start3
+        video_unsubscribe(hub, "SIM-REAP", wid3)
+        let _ = video_producer_finish(hub, "SIM-REAP", g3, Option.None, true)
+        let count_after_order_b = Shared.with_mutex(hub) { mut h => h.slots.len() }
+        assert count_after_order_b == 0u64
+    }
+}
+
+test "live MJPEG delivers valid frame before malformed length and does not respawn producer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-http-malformed-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+        write_executable(axe, r##"#!/bin/sh
+if [ "$1" = "stream-video" ]; then
+    echo "1" >> "$0.spawns"
+    printf '\000\000\000\004GOOD\000\000\000\000'
+fi
+"##)?
+        let env = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let shared = Shared.new_mutex(fixture(tmp.path(), port))
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            let result = scope {
+                let client = fork {
+                    let outcome = try {
+                        let fd = dial(port)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        std.sys.Net.send(fd, "GET /api/ios/ios/stream?udid=MALFORMED HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+                        let body = receive_until(fd, "")?
+                        if !body.contains("GOOD") { fail sekans.util.err("Missing valid frame before malformed header: $body") }
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        sekans.util.SekansError { message } => message,
+                    }
+                    stop.store(true, .Release)
+                    outcome
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move client)
+            }
+            assert result == ""
+            let spawns = std.sys.Fs.read_text("$axe.spawns")?
+            assert count_occurrences(spawns, "1\n") == 1u64
+        }
+    }
+}
+
+test "watch_target honors missing-device startup discovery without repeating list_devices" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-missing-dev-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+        write_executable(axe, r##"#!/bin/sh
+echo "$*" >> "$0.calls"
+echo '[]'
+"##)?
+        let env = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone()), ("SEKANS_XCRUN_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let core = fixture(tmp.path(), port)
+            core.config.raw.targets.insert("ios", sekans.types.TargetConfig {
+                kind: .Ios, udid: Option.None, bundle_id: .Some("com.acme.demo"), scheme: .Some("acme"),
+            })
+            core.initial_udids.insert("ios", Option.None)
+            let shared = Shared.new_mutex(move core)
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let stopper = fork {
+                    std.sys.Clock.sleep(std.time.millis(120))
+                    stop.store(true, .Release)
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move stopper)
+            }
+            assert !std.sys.Fs.exists("$axe.calls")?
+        }
+    }
+}
+
+test "video_poll delivers final same-generation frame after producer finish and reaps slot on unsubscribe" {
+    provide { std.sys.Host } {
+        let hub = Shared.new_mutex(VideoHub { next_slot_id: 1u64, slots: Vec.new_linear() })
+        defer Shared.release_mutex_with(move hub) { move h => release_video_hub(move h) }
+        let params = sekans.ios.clamp_stream_params(Option.None, Option.None, Option.None)
+        let p = std.sys.Poll.open()?
+        defer close_poller_quiet(mut p)
+        let w = p.waker(std.sys.Token { raw: 2 })?
+        let (_, gen, seen, wid, started) = video_subscribe(hub, "SIM-FINAL", params, move w)
+        assert started && seen == 0u64
+
+        // Producer publishes one frame and immediately finishes with an error BEFORE subscriber polls.
+        assert video_producer_publish(hub, "SIM-FINAL", gen, [71u8, 79u8, 79u8, 68u8])
+        let keep = video_producer_finish(hub, "SIM-FINAL", gen, Option.Some("malformed frame"), true)
+        assert !keep
+
+        // First poll MUST deliver the final unseen frame from this generation.
+        let poll1 = video_poll(hub, "SIM-FINAL", gen, seen)
+        let got_seq: u64 = match move poll1 {
+            .Frame { seq, chunk } => {
+                let len = Shared.with(chunk) { b => b.len() }
+                Shared.release(move chunk)
+                assert len == 4u64
+                seq
+            },
+            .Waiting => 0u64,
+            .Closed { .. } => 0u64,
+        }
+        assert got_seq == 1u64
+
+        // Second poll after consuming the final frame MUST observe Closed with the error.
+        let poll2 = video_poll(hub, "SIM-FINAL", gen, got_seq)
+        let got_err: Option<str> = match move poll2 {
+            .Closed { err } => err,
+            .Frame { chunk, .. } => { Shared.release(move chunk); Option.None },
+            .Waiting => Option.None,
+        }
+        assert got_err == Option.Some("malformed frame")
+
+        // Unsubscribing the last subscriber MUST reap the slot and release latest_chunk.
+        video_unsubscribe(hub, "SIM-FINAL", wid)
+        let remaining = Shared.with_mutex(hub) { mut h => h.slots.len() }
+        assert remaining == 0u64
+    }
+}
+
+test "live MJPEG at recycle boundary gives malformed header precedence over recycling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-http-recycle-malformed-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+        write_executable(axe, r##"#!/bin/sh
+if [ "$1" = "stream-video" ]; then
+    echo "1" >> "$0.spawns"
+    printf '\000\000\000\004GOOD\000\000\000\000'
+fi
+"##)?
+        let env = std.sys.EnvMap.from([
+            ("SEKANS_AXE_BIN", axe.clone()),
+            ("SEKANS_AXE_RECYCLE_FRAMES", "1"),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let shared = Shared.new_mutex(fixture(tmp.path(), port))
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            let result = scope {
+                let client = fork {
+                    let outcome = try {
+                        let fd = dial(port)?
+                        defer std.sys.Net.close_quiet(move fd)
+                        std.sys.Net.send(fd, "GET /api/ios/ios/stream?udid=RECYCLE-BAD HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+                        let body = receive_until(fd, "")?
+                        if !body.contains("GOOD") { fail sekans.util.err("Missing valid frame at recycle boundary: $body") }
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        sekans.util.SekansError { message } => message,
+                    }
+                    stop.store(true, .Release)
+                    outcome
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move client)
+            }
+            assert result == ""
+            let spawns = std.sys.Fs.read_text("$axe.spawns")?
+            assert count_occurrences(spawns, "1\n") == 1u64
         }
     }
 }

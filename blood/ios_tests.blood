@@ -301,6 +301,45 @@ test "raw MJPEG frame parser formats chunks clamps params and guards against zer
     assert chunk[chunk.len() - 2u64] == 13u8
     assert chunk[chunk.len() - 1u64] == 10u8
 
+    // MjpegFrameReader produces byte-identical framed chunks across arbitrary split boundaries
+    let direct = MjpegFrameReader.new()
+    let direct_chunks: Vec<Vec<u8>> = []
+    let wview = wire.view_of()
+    for i in 0..wview.len {
+        let got = direct.feed(wview[i..(i + 1u64)])?
+        for c in move got { direct_chunks.push(move c) }
+    }
+    assert direct_chunks.len() == 2u64
+    assert direct_chunks[0] == build_mjpeg_chunk(f1.view_of())
+    assert direct_chunks[1] == build_mjpeg_chunk(f2.view_of())
+    let direct_zero = try {
+        let r0 = MjpegFrameReader.new()
+        let _ = r0.feed([0u8, 0u8, 0u8, 0u8])?
+        false
+    } catch { sekans.util.SekansError { .. } => true }
+    assert direct_zero
+    let direct_oom = try {
+        let r_big = MjpegFrameReader.new()
+        let _ = r_big.feed([0x02u8, 0x00u8, 0x00u8, 0x00u8])?
+        false
+    } catch { sekans.util.SekansError { .. } => true }
+    assert direct_oom
+
+    // Valid frame followed by an invalid length header in the same read preserves the valid frame
+    let mixed = std.bytes.Bytes.new()
+    push_u32_be(mut mixed, f1.len().to_u32())
+    mixed.push_bytes(f1.view_of())
+    push_u32_be(mut mixed, 0u32)
+    let r_mixed = MjpegFrameReader.new()
+    let got_mixed: Vec<Vec<u8>> = []
+    let mixed_failed = try {
+        r_mixed.feed_into(mixed.view_of(), mut got_mixed)?
+        false
+    } catch { sekans.util.SekansError { .. } => true }
+    assert mixed_failed
+    assert got_mixed.len() == 1u64
+    assert got_mixed[0] == build_mjpeg_chunk(f1.view_of())
+
     // Stream parameter clamping
     let p_def = clamp_stream_params(Option.None, Option.None, Option.None)
     assert p_def == StreamParams { fps: 20u8, quality: 75u8, scale: 0.50 }
@@ -919,5 +958,87 @@ test "screenshot names use a timestamp for empty slugs and keep real screen name
         assert screenshot_stem(.Some("../!"), "ios") == "ios-23"
         assert screenshot_stem(.Some("screen"), "ios") == "screen"
         assert screenshot_stem(.None, "ios") == "ios-23"
+    }
+}
+
+priv fn write_test_exec(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, script)?
+}
+
+test "parallel list_devices handles asymmetric timing, large stdout/stderr, nonzero exit, and inherited pipes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-ios-pair-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+
+        // 1. Asymmetric timing + >128KB simultaneous stderr/stdout
+        write_test_exec(axe, r##"#!/bin/sh
+/usr/bin/head -c 140000 /dev/zero | /usr/bin/tr '\0' 'e' >&2
+if [ "$3" = "list-simulators" ]; then
+    /bin/sleep 0.05
+    pad=$(/usr/bin/head -c 130000 /dev/zero | /usr/bin/tr '\0' 'x')
+    printf '[{"udid":"SIM-A","name":"iPhone Sim","state":"Booted","runtime":"iOS 18","pad":"%s"}]\n' "$pad"
+else
+    printf '[{"udid":"PHYS-B","name":"My iPhone","state":"Ready","osVersion":"18.0"}]\n'
+fi
+"##)?
+        let env1 = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env1) } {
+            let devs = list_devices()
+            assert devs.len() == 2u64
+            // Physical ready devices sort ahead of booted simulators in merge_and_sort_devices.
+            assert devs[0].udid == "PHYS-B" && devs[1].udid == "SIM-A"
+        }
+
+        // 2. Nonzero exit on one command still returns the other's devices
+        write_test_exec(axe, r##"#!/bin/sh
+if [ "$3" = "list-simulators" ]; then
+    printf '[{"udid":"SIM-OK","name":"iPhone OK","state":"Booted","runtime":"iOS 18"}]\n'
+else
+    echo "physical list failed" >&2
+    exit 1
+fi
+"##)?
+        let env2 = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env2) } {
+            let devs = list_devices()
+            assert devs.len() == 1u64 && devs[0].udid == "SIM-OK"
+        }
+
+        // 3. Descendant inherits stdout pipe after parent exits: must return promptly without stalling
+        write_test_exec(axe, r##"#!/bin/sh
+if [ "$3" = "list-simulators" ]; then
+    (/bin/sleep 2) &
+    printf '[{"udid":"SIM-PIPE","name":"iPhone Pipe","state":"Booted","runtime":"iOS 18"}]\n'
+else
+    printf '[]\n'
+fi
+"##)?
+        let env3 = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env3) } {
+            let t0 = std.sys.Clock.now()
+            let devs = list_devices()
+            let elapsed_ns = std.sys.Clock.now() - t0
+            assert devs.len() == 1u64 && devs[0].udid == "SIM-PIPE"
+            assert elapsed_ns < 1_000_000_000u64
+        }
+
+        // 4. Hung command times out cleanly without losing the fast sibling, and invalid UTF-8 decodes lossily
+        write_test_exec(axe, r##"#!/bin/sh
+if [ "$1" = "hang" ]; then
+    /bin/sleep 5
+    printf 'late\n'
+else
+    printf 'ok-\377-end'
+fi
+"##)?
+        let t0 = std.sys.Clock.now()
+        let (hung_out, fast_out) = run_cmd_pair_stdout_timeout(axe, ["hang"], ["fast"], 200_000_000u64)
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert hung_out == Option.None
+        assert fast_out == Option.Some("ok-\u{FFFD}-end")
+        assert elapsed_ns < 1_500_000_000u64
     }
 }

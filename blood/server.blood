@@ -39,9 +39,8 @@ pub fn close_bound_studio(move bound: BoundStudio) needs { std.sys.Net } {
 }
 
 pub fn get_header(headers: Vec<(str, str)>, name: str) -> Option<str> {
-    let key = sekans.util.to_ascii_lower(name)
     for (k, v) in headers {
-        if sekans.util.to_ascii_lower(k) == key { return .Some(v.clone()) }
+        if sekans.util.eq_ascii_ci(k, name) { return .Some(v.clone()) }
     }
     .None
 }
@@ -87,14 +86,12 @@ pub fn check_studio_guards(req: HttpRequest, studio_port: u16, proxies: Vec<seka
     let seen_host = false
     let seen_origin = false
     for (k, v) in req.headers {
-        let key = sekans.util.to_ascii_lower(k)
-        if key == "host" {
+        if sekans.util.eq_ascii_ci(k, "host") {
             if seen_host || !sekans.runtime.is_allowed_loopback_host(v, studio_port) {
                 return .Some(error_json(403, "Forbidden Host header"))
             }
             seen_host = true
-        }
-        if key == "origin" {
+        } else if sekans.util.eq_ascii_ci(k, "origin") {
             let studio = sekans.runtime.is_allowed_origin_for_port(v, studio_port)
             let bridge = req.path == "/__sekans/bridge.js" && sekans.runtime.is_allowed_proxy_origin(v, proxies)
             if seen_origin || (!studio && !bridge) { return .Some(error_json(403, "Forbidden Origin header")) }
@@ -117,15 +114,53 @@ pub fn check_studio_guards(req: HttpRequest, studio_port: u16, proxies: Vec<seka
 // and retain bytes following the HTTP body for a coalesced WebSocket frame.
 priv const BODY_LIMIT: u64 = 2097152
 
-priv fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes, stop: std.sync.Atomic<bool>, start: u64)
-    needs { std.sys.Net, std.sys.Clock } fails { HttpResponse } {
+priv fn close_poller_quiet(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn close_poller_opt(mut poller: Option<std.sys.Poller>) needs { std.sys.Poll } {
+    let cur = std.mem.replace(mut poller, Option.None)
+    if cur is .Some(p) {
+        close_poller_quiet(mut p)
+    }
+}
+
+priv fn wait_fd_readable(fd: std.os.Fd, mut poller_opt: Option<std.sys.Poller>, mut ready: Vec<std.sys.PollEvent>, timeout_ns: u64)
+    needs { std.sys.Poll } fails { HttpResponse } {
+    let cur = std.mem.replace(mut poller_opt, Option.None)
+    let p = match cur {
+        .Some(existing) => existing,
+        .None => {
+            let opened = std.sys.Poll.open() catch { _ => fail error_json(400, "Read failed") }
+            std.sys.Poll.register_fd(mut opened, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+                _ => {
+                    close_poller_quiet(mut opened)
+                    fail error_json(400, "Read failed")
+                }
+            }
+            opened
+        },
+    }
+    let wait_res: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut p, mut ready, Option.Some(timeout_ns))
+    poller_opt = Option.Some(p)
+    if wait_res is .Err(_) {
+        fail error_json(400, "Read failed")
+    }
+}
+
+priv fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes, stop: std.sync.Atomic<bool>, start: u64,
+    mut poller_opt: Option<std.sys.Poller>, mut ready: Vec<std.sys.PollEvent>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpResponse } {
     loop () {
-        if stop.load(.Acquire) || std.sys.Clock.now() - start > 15000000000 {
+        let elapsed = std.sys.Clock.now() - start
+        if stop.load(.Acquire) || elapsed > 15000000000 {
             fail error_json(408, "Request timed out")
         }
         let n = std.sys.Net.recv_upto(fd, mut buf, 16384) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
-                std.sys.Clock.sleep(std.time.millis(2))
+                let rem = 15000000000u64 - elapsed
+                let wait_ns = if rem < 50000000u64 { rem } else { 50000000u64 }
+                wait_fd_readable(fd, mut poller_opt, mut ready, wait_ns)?
                 continue()
             },
             _ => fail error_json(400, "Read failed")
@@ -136,12 +171,15 @@ priv fn receive(fd: std.os.Fd, mut buf: std.bytes.Bytes, stop: std.sync.Atomic<b
 }
 
 priv fn read_request(fd: std.os.Fd, stop: std.sync.Atomic<bool>, mut leftover: std.bytes.Bytes)
-    -> HttpRequest needs { std.sys.Net, std.sys.Clock } fails { HttpResponse } {
+    -> HttpRequest needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpResponse } {
     let rx = std.bytes.Bytes.new()
+    let poller_opt: Option<std.sys.Poller> = Option.None
+    defer close_poller_opt(mut poller_opt)
+    let ready: Vec<std.sys.PollEvent> = []
     let scan: u64 = 0
     let start = std.sys.Clock.now()
     let (head, end) = loop () {
-        receive(fd, mut rx, stop, start)?
+        receive(fd, mut rx, stop, start, mut poller_opt, mut ready)?
         match http.next_head(rx.view_of(), mut scan) {
             .More => continue(),
             .Refused { status, .. } => fail error_json(status, http.reason(status)),
@@ -175,7 +213,7 @@ priv fn read_request(fd: std.os.Fd, stop: std.sync.Atomic<bool>, mut leftover: s
             if pos == rx.len() {
                 rx.clear()
                 pos = 0
-                receive(fd, mut rx, stop, start)?
+                receive(fd, mut rx, stop, start, mut poller_opt, mut ready)?
             }
             pos += decoder.feed_bounded(rx.view_of()[pos..rx.len()], mut body, BODY_LIMIT) catch {
                 http.BodyTooLarge { .. } => fail error_json(413, "Request body too large"),
@@ -184,39 +222,82 @@ priv fn read_request(fd: std.os.Fd, stop: std.sync.Atomic<bool>, mut leftover: s
         }
     } else {
         pos += head.content_length
-        while rx.len() < pos { receive(fd, mut rx, stop, start)? }
+        while rx.len() < pos { receive(fd, mut rx, stop, start, mut poller_opt, mut ready)? }
         body.push_bytes(rx.view_of()[end..pos])
     }
     leftover.push_bytes(rx.view_of()[pos..rx.len()])
     HttpRequest { method: words[0].clone(), target, path, query, headers, body: std.bytes.Bytes.into_vec(move body) }
 }
 
-pub fn parse_http_request_from_fd(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net, std.sys.Clock } fails { HttpResponse } {
+pub fn parse_http_request_from_fd(fd: std.os.Fd) -> HttpRequest needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { HttpResponse } {
     let stop = std.sync.Atomic.new(false)
     let extra = std.bytes.Bytes.new()
     read_request(fd, stop, mut extra)?
+}
+
+priv fn send_buf(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    sekans.ws.ws_send_buf_poll(fd, tx, 10000000)?
 }
 
 priv fn send_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
     sekans.ws.ws_send_bytes_poll(fd, data, 10000000)?
 }
 
-priv fn write_head(fd: std.os.Fd, res: HttpResponse, stream: bool) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
-    let header = "HTTP/1.1 ${res.status} ${res.reason}\r\n"
+priv fn push_response_head(mut buf: std.bytes.Bytes, res: HttpResponse, stream: bool) {
+    buf.push_str("HTTP/1.1 ")
+    buf.push_u64(res.status.to_u64())
+    buf.push_byte(32u8)
+    buf.push_str(res.reason)
+    buf.push_str("\r\n")
     for (name, value) in res.headers {
-        header.push("$name: $value\r\n")
+        buf.push_str(name)
+        buf.push_str(": ")
+        buf.push_str(value)
+        buf.push_str("\r\n")
     }
     if !stream {
-        if res.status != 204 { header.push("Content-Length: ${res.body.len()}\r\n") }
-        header.push("Connection: close\r\n")
+        if res.status != 204 {
+            buf.push_str("Content-Length: ")
+            buf.push_u64(res.body.len())
+            buf.push_str("\r\n")
+        }
+        buf.push_str("Connection: close\r\n")
     }
-    header.push("\r\n")
-    send_bytes(fd, header)?
+    buf.push_str("\r\n")
+}
+
+priv fn write_head(fd: std.os.Fd, res: HttpResponse, stream: bool) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    push_response_head(mut buf, res, stream)
+    send_buf(fd, buf)?
 }
 
 pub fn write_http_response(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
-    write_head(fd, res, false)?
-    send_bytes(fd, res.body.view_of())?
+    let body_len = res.body.len()
+    if body_len <= 32768u64 {
+        let buf = std.bytes.Bytes.with_capacity(256u64 + body_len)
+        push_response_head(mut buf, res, false)
+        if body_len > 0u64 { buf.push_bytes(res.body.view_of()) }
+        send_buf(fd, buf)?
+    } else {
+        write_head(fd, res, false)?
+        send_bytes(fd, res.body.view_of())?
+    }
+}
+
+priv fn write_http_response_owned(fd: std.os.Fd, move res: HttpResponse) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let body_len = res.body.len()
+    if body_len <= 32768u64 {
+        let buf = std.bytes.Bytes.with_capacity(256u64 + body_len)
+        push_response_head(mut buf, res, false)
+        if body_len > 0u64 { buf.push_bytes(res.body.view_of()) }
+        send_buf(fd, buf)?
+    } else {
+        write_head(fd, res, false)?
+        let HttpResponse { body, .. } = move res
+        let body_buf = std.bytes.Bytes.from_vec(move body)
+        send_buf(fd, body_buf)?
+    }
 }
 
 // Studio views have different defaults and field names from persisted config.
@@ -715,7 +796,7 @@ priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRe
 
 // Native routes. Resolve the active device before consulting AXe or simctl.
 priv fn resolve_udid(shared: Shared<Mutex<sekans.runtime.AppCore>>, name: str, requested: Option<str>)
-    -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let configured = Shared.with_mutex(shared) { mut core =>
         match core.ios_hub.get_active_udid(name) {
             .Some(active) => Option.Some(active),
@@ -728,7 +809,7 @@ priv fn resolve_udid(shared: Shared<Mutex<sekans.runtime.AppCore>>, name: str, r
     sekans.ios.resolve_udid(configured, requested)
 }
 
-priv fn devices(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn devices(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let items = sekans.ios.list_devices()
     let out = std.bytes.Bytes.new()
     out.push_str("{\"devices\":[")
@@ -743,7 +824,7 @@ priv fn devices(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse n
 }
 
 priv struct LogTarget {
-    name: str, configured: Option<str>, bundle_id: str, cancel: std.sync.Atomic<bool>,
+    name: str, configured: Option<str>, initial: Option<Option<str>>, bundle_id: str, cancel: std.sync.Atomic<bool>,
 }
 
 pub struct LogWatcherRegistry {
@@ -759,8 +840,8 @@ priv fn log_watchers(core: sekans.runtime.AppCore) -> LogWatcherRegistry {
     for (name, cfg) in core.config.raw.targets.entries() {
         if cfg.kind == sekans.types.TargetKind.Ios && cfg.bundle_id is .Some(bundle) {
             targets.push(LogTarget {
-                name: name.clone(), configured: cfg.udid.clone(), bundle_id: bundle.trim(),
-                cancel: std.sync.Atomic.new(false),
+                name: name.clone(), configured: cfg.udid.clone(), initial: core.initial_udids.lookup(name),
+                bundle_id: bundle.trim(), cancel: std.sync.Atomic.new(false),
             })
         }
     }
@@ -769,16 +850,28 @@ priv fn log_watchers(core: sekans.runtime.AppCore) -> LogWatcherRegistry {
 
 // One owner per target serializes replacement. The prior child is always
 // aborted and reaped before a new selection starts, even across rapid switches.
-priv fn watch_target(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: LogTarget, stop: std.sync.Atomic<bool>)
+priv fn watch_target(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: LogTarget, stop: std.sync.Atomic<bool>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !sekans.ios.is_xcrun_available() { return }
+    let first_discovery = target.initial.clone()
     while !stop.load(.Acquire) {
         let active = Shared.with_mutex(shared) { mut core =>
             target.cancel.store(false, .Release)
             core.ios_hub.get_active_udid(target.name)
         }
-        if sekans.ios.resolve_udid(target.configured, active) is .Some(udid) {
-            sekans.ios.spawn_log_watcher_task(shared, udid, target.bundle_id, target.cancel, stop)
+        let resolved: Option<str> = match (active.is_none(), first_discovery) {
+            (true, .Some(seeded)) => {
+                first_discovery = Option.None
+                seeded
+            },
+            _ => {
+                first_discovery = Option.None
+                sekans.ios.resolve_udid(target.configured, active)
+            },
+        }
+        if resolved is .Some(udid) {
+            sekans.ios.spawn_log_watcher_task_notifying(shared, udid, target.bundle_id, target.cancel, stop, sse_wakers)
         }
         // A missing simulator or exited command waits for a new selection.
         while !target.cancel.load(.Acquire) && !stop.load(.Acquire) {
@@ -881,7 +974,7 @@ priv struct Navigation {
 priv fn no_device() -> HttpResponse { error_json(503, "No active iOS Simulator or device found.") }
 
 priv fn navigate(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest)
-    -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
+    -> (HttpResponse, bool) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
     let b: Navigation = decode(req)?
     let (cfg, matched) = Shared.with_mutex(shared) { mut core =>
         let screen: Option<sekans.types.ScreenConfig> = match b.screen_id {
@@ -916,7 +1009,7 @@ priv fn navigate(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req
             }
         }
     }
-    json_response(200, "{\"ok\":true,\"via\":${std.json.encode(via)}}")
+    (json_response(200, "{\"ok\":true,\"via\":${std.json.encode(via)}}"), queued)
 }
 
 @derive(std.Json)
@@ -926,7 +1019,7 @@ priv struct Settings {
     @std.Json(default: true) status_bar_preset: Option<str>,
 }
 
-priv fn settings(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest) -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
+priv fn settings(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
     let body: Option<Settings> = if req.method == "POST" { Option.Some(decode(req)?) } else { Option.None }
     let .Some(udid) = resolve_udid(shared, target, .None) else { fail no_device() }
     let .Some(b) = body else {
@@ -1043,14 +1136,24 @@ priv fn match_route(req: HttpRequest) -> (Route, str) fails { HttpResponse } {
     fail error_json(404, "Not found")
 }
 
-priv fn mcp(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn mcp_with_wakers(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>)
+    -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let protocol = get_header(req.headers, "MCP-Protocol-Version")
     let body = std.text.from_utf8(req.body) catch { std.Malformed { .. } => return error_json(400, "Invalid UTF-8") }
-    let result = sekans.mcp.handle_mcp_http_shared(shared, req.method, protocol, body)
+    let result = sekans.mcp.handle_mcp_http_shared_notifying(shared, req.method, protocol, body, sse_wakers, bridge_wakers)
     let headers: Vec<(str, str)> = []
     if result.content_type is .Some(mime) { headers.push(("Content-Type", mime.clone())) }
     if result.allow_header is .Some(allow) { headers.push(("Allow", allow.clone())) }
     response(result.status, move headers, std.bytes.of_str(result.body))
+}
+
+priv fn mcp(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sse = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move sse)
+    let bridge = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move bridge)
+    mcp_with_wakers(shared, req, sse, bridge)
 }
 
 priv fn local_request(mut core: sekans.runtime.AppCore, route: Route, id: str, req: HttpRequest)
@@ -1080,9 +1183,20 @@ priv fn require_json(req: HttpRequest, route: Route) fails { HttpResponse } {
 
 priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id: str, req: HttpRequest, watchers: LogWatcherRegistry)
     -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } fails { HttpResponse } {
+    let sse = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move sse)
+    let br = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move br)
+    buffered_live(shared, route, id, req, watchers, sse, br)?
+}
+
+priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id: str, req: HttpRequest,
+    watchers: LogWatcherRegistry, sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>)
+    -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } fails { HttpResponse } {
     require_json(req, route)?
     match route {
-        .Mcp => mcp(shared, req),
+        .Mcp => mcp_with_wakers(shared, req, sse_wakers, bridge_wakers),
         .Index => response(200, [
             ("Content-Type", "text/html; charset=utf-8"), ("Content-Security-Policy", "frame-ancestors 'none'"),
             ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
@@ -1093,25 +1207,55 @@ priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id
                 std.bytes.of_str(sekans.assets.bridge_js(port, capture)))
         },
         .Thumb => thumbnail(shared, id),
-        .Issue => export_issue(shared, id),
-        .Agent => agent_request(shared, req)?,
+        .Issue => {
+            let res = export_issue(shared, id)
+            if res.status == 201 { sekans.runtime.wake_registry_wake_all(sse_wakers) }
+            res
+        },
+        .Agent => {
+            let res = agent_request(shared, req)?
+            if res.status == 201 { sekans.runtime.wake_registry_wake_all(sse_wakers) }
+            res
+        },
         .Devices => devices(shared),
-        .Device => select_device(shared, id, req, watchers)?,
-        .Navigate => navigate(shared, id, req)?,
+        .Device => {
+            let res = select_device(shared, id, req, watchers)?
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
+            res
+        },
+        .Navigate => {
+            let (res, queued) = navigate(shared, id, req)?
+            if queued { sekans.runtime.wake_registry_wake_all(bridge_wakers) }
+            res
+        },
         .Display => display(shared, id, resolve_udid(shared, id, .None)),
         .Tree => {
             let params = parse_query_params(req.query)
             let .Some(u) = resolve_udid(shared, id, params.lookup("udid")) else { fail no_device() }
             tree(shared, u, params)?
         },
-        .Input => ios_input(shared, id, req, parse_query_params(req.query).lookup("screen_id"))?,
+        .Input => {
+            let res = ios_input(shared, id, req, parse_query_params(req.query).lookup("screen_id"))?
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
+            res
+        },
         .Settings => settings(shared, id, req)?,
-        .Screenshot => screenshot(shared, id, req)?,
-        _ => Shared.with_mutex(shared) { mut core =>
-            local_request(mut core, route, id, req) catch {
-                sekans.util.SekansError { message } => error_json(500, message),
-                res => res,
+        .Screenshot => {
+            let res = screenshot(shared, id, req)?
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
+            res
+        },
+        _ => {
+            let (res, woke_sse) = Shared.with_mutex(shared) { mut core =>
+                let seq0 = core.next_event_seq
+                let r = local_request(mut core, route, id, req) catch {
+                    sekans.util.SekansError { message } => error_json(500, message),
+                    err_res => err_res,
+                }
+                (r, core.next_event_seq != seq0)
             }
+            if woke_sse { sekans.runtime.wake_registry_wake_all(sse_wakers) }
+            res
         },
     }
 }
@@ -1132,47 +1276,77 @@ priv fn send_chunk(fd: std.os.Fd, data: str) needs { std.sys.Net, std.sys.Poll }
     send_bytes(fd, "$size\r\n$data\r\n")?
 }
 
-priv fn events(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>, req: HttpRequest, port: u16)
+priv fn events(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, stop: std.sync.Atomic<bool>, req: HttpRequest, port: u16)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
-    let cursor = Shared.with_mutex(shared) { mut core => sekans.runtime.current_event_cursor(core) }
     let res = response(200, [
         ("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"),
         ("Connection", "keep-alive"), ("Transfer-Encoding", "chunked"),
     ], [])
     cors(mut res, req, port)
+    if req.method == "HEAD" {
+        write_head(fd, res, true)?
+        return
+    }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail sekans.util.err("SSE poller failed: ${kind.message()}") }
+    defer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("SSE register failed: ${kind.message()}")
+    }
+    let waker = poller.waker(std.sys.Token { raw: 2 }) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("SSE waker failed: ${kind.message()}")
+    }
+    // Register the waker before reading the cursor so concurrent events never miss a wakeup.
+    let wake_id = sekans.runtime.wake_registry_register(sse_wakers, move waker)
+    defer sekans.runtime.wake_registry_unregister(sse_wakers, wake_id)
+    let cursor = Shared.with_mutex(shared) { mut core => sekans.runtime.current_event_cursor(core) }
     write_head(fd, res, true)?
-    if req.method == "HEAD" { return }
     let last = std.sys.Clock.now()
+    let ready: Vec<std.sys.PollEvent> = []
     while !stop.load(.Acquire) {
-        if disconnected(fd) { return }
         let (next, messages) = Shared.with_mutex(shared) { mut core => sekans.runtime.poll_events_since(core, cursor) }
         cursor = next
-        for message in messages {
-            send_chunk(fd, "data: $message\n\n")?
-            last = std.sys.Clock.now()
+        if !messages.is_empty() {
+            for message in messages {
+                send_chunk(fd, "data: $message\n\n")?
+                last = std.sys.Clock.now()
+            }
+            continue
         }
-        if std.sys.Clock.now() - last >= 15000000000 {
+        let now = std.sys.Clock.now()
+        if now - last >= 15000000000 {
             send_chunk(fd, ": keep-alive\n\n")?
             last = std.sys.Clock.now()
+            continue
         }
-        std.sys.Clock.sleep(std.time.millis(25))
+        let rem = 15000000000u64 - (now - last)
+        let wait_ns = if rem < 250000000u64 { rem } else { 250000000u64 }
+        let _ = std.sys.Poll.wait(mut poller, mut ready, Option.Some(wait_ns)) catch {
+            std.sys.IoError { .. } => return
+        }
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == 1u64 && (ev.hangup || ev.error || ev.readable) {
+                if disconnected(fd) { return }
+            }
+        }
     }
     send_bytes(fd, "0\r\n\r\n")?
 }
 
-priv fn bridge_text(mut core: sekans.runtime.AppCore, id: str, text: str) needs { std.sys.Clock } {
+priv fn bridge_text(mut core: sekans.runtime.AppCore, id: str, text: str) -> bool needs { std.sys.Clock } {
     let now = sekans.util.utc_now_rfc3339()
     let event = sekans.ios.handle_bridge_message(mut core.ios_hub, id, text, core.config.raw.targets,
         core.config.raw.project.capture_response_body, now)
     match event {
-        .Ignored | .Reply { .. } => return, // ping replies are already queued by the hub
+        .Ignored | .Reply { .. } => return false, // ping replies are already queued by the hub
         .SyncState | .SourceMapUpdated { .. } => {
             sekans.runtime.publish_event(mut core, .SyncState)
-            return
+            return true
         },
         .RouteChanged { target, path, screen_id } => {
             sekans.runtime.publish_event(mut core, .IosRouteChanged { target, path, screen_id })
-            return
+            return true
         },
         .Error { entry } => sekans.runtime.push_runtime_error(mut core, entry.kind, entry.message, entry.source, entry.screen_id, .Some(now)),
         .Network { entry } => sekans.runtime.push_network_entry(mut core, entry.kind, entry.method, entry.url,
@@ -1180,13 +1354,16 @@ priv fn bridge_text(mut core: sekans.runtime.AppCore, id: str, text: str) needs 
         .Breadcrumb { entry } => sekans.runtime.push_breadcrumb(mut core, entry.kind, entry.label, entry.url, entry.screen_id, .Some(now)),
     }
     sekans.runtime.publish_event(mut core, .TelemetryUpdated)
+    true
 }
 
-priv fn set_connected(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str, connected: bool) {
+priv fn set_connected(shared: Shared<Mutex<sekans.runtime.AppCore>>, sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    id: str, connected: bool) {
     Shared.with_mutex(shared) { mut core =>
         if connected { core.ios_hub.register_client(id) } else { core.ios_hub.unregister_client(id) }
         sekans.runtime.publish_event(mut core, .SyncState)
     }
+    sekans.runtime.wake_registry_wake_all(sse_wakers)
 }
 
 priv fn send_ws(fd: std.os.Fd, msg: sekans.ws.WsMessage)
@@ -1208,8 +1385,10 @@ priv fn upgrade_key(req: HttpRequest) -> str fails { HttpResponse } {
     key
 }
 
-priv fn bridge(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    req: HttpRequest, port: u16, mut rx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { HttpResponse, sekans.util.SekansError } {
+priv fn bridge(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    stop: std.sync.Atomic<bool>, req: HttpRequest, port: u16, mut rx: std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { HttpResponse, sekans.util.SekansError } {
     let key = upgrade_key(req)?
     let res = response(101, [
         ("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", sekans.ws.compute_accept_key(key)),
@@ -1217,10 +1396,21 @@ priv fn bridge(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, sto
     cors(mut res, req, port)
     write_head(fd, res, true)?
     if req.method == "HEAD" { return }
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail sekans.util.err("WS poller failed: ${kind.message()}") }
+    defer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WS register failed: ${kind.message()}")
+    }
+    let waker = poller.waker(std.sys.Token { raw: 2 }) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WS waker failed: ${kind.message()}")
+    }
+    let wake_id = sekans.runtime.wake_registry_register(bridge_wakers, move waker)
+    defer sekans.runtime.wake_registry_unregister(bridge_wakers, wake_id)
     let id = sekans.util.uuid_v4()
-    set_connected(shared, id, true)
-    defer set_connected(shared, id, false)
+    set_connected(shared, sse_wakers, id, true)
+    defer set_connected(shared, sse_wakers, id, false)
     let decoder = sekans.ws.WsDecoder.new(sekans.ios.SEKANS_KIT_MAX_WS_BYTES, true)
+    let ready: Vec<std.sys.PollEvent> = []
     while !stop.load(.Acquire) {
         if !rx.is_empty() {
             let messages: Vec<sekans.ws.WsMessage> = []
@@ -1232,20 +1422,31 @@ priv fn bridge(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, sto
                 }
             }
             rx.clear()
+            let published_sse = false
             for msg in messages {
                 match msg {
-                    .Text { text } => Shared.with_mutex(shared) { mut core => bridge_text(mut core, id, text) },
+                    .Text { text } => {
+                        let did_pub = Shared.with_mutex(shared) { mut core => bridge_text(mut core, id, text) }
+                        if did_pub { published_sse = true }
+                    },
                     .Ping { data } => send_ws(fd, .Pong { data: data.clone() })?,
-                    .Close { .. } => { send_ws(fd, msg)?; return },
+                    .Close { .. } => {
+                        if published_sse { sekans.runtime.wake_registry_wake_all(sse_wakers) }
+                        send_ws(fd, msg)?
+                        return
+                    },
                     _ => {},
                 }
             }
+            if published_sse { sekans.runtime.wake_registry_wake_all(sse_wakers) }
         }
         let outbox = Shared.with_mutex(shared) { mut core => core.ios_hub.drain_outbox(id) }
         for text in outbox { send_ws(fd, .Text { text: text.clone() })? }
         let n = std.sys.Net.recv(fd, mut rx) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
-                std.sys.Clock.sleep(std.time.millis(10))
+                let _ = std.sys.Poll.wait(mut poller, mut ready, Option.Some(100000000u64)) catch {
+                    std.sys.IoError { .. } => return
+                }
                 continue
             },
             std.sys.IoError { .. } => return,
@@ -1272,92 +1473,161 @@ priv fn video_head(fd: std.os.Fd, req: HttpRequest, port: u16)
     write_head(fd, res, true)?
 }
 
-priv struct VideoSlot {
+priv linear struct VideoSlot {
+    slot_id: u64,
     udid: str,
     params: sekans.ios.StreamParams,
     subscribers: u64,
     frame_seq: u64,
-    latest_chunk: Vec<u8>,
+    latest_chunk: Option<Shared<std.bytes.Bytes>>,
     last_error: Option<str>,
     running: bool,
     generation: u64,
+    wakers: sekans.runtime.WakeList,
 }
 
-priv struct VideoHub {
+priv linear struct VideoHub {
+    next_slot_id: u64,
     slots: Vec<VideoSlot>,
 }
 
-priv enum VideoPoll {
-    Frame { seq: u64, chunk: Vec<u8> },
+priv linear enum VideoPoll {
+    Frame { seq: u64, chunk: Shared<std.bytes.Bytes> },
     Waiting,
     Closed { err: Option<str> },
 }
 
-priv fn video_subscribe(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams) -> (u64, u64, u64, bool) {
-    Shared.with_mutex(hub) { mut h =>
-        for i in 0..h.slots.len() {
-            if h.slots[i].udid == udid {
-                h.slots[i].subscribers += 1u64
-                if !h.slots[i].running {
-                    h.slots[i].params = params
-                    h.slots[i].running = true
-                    h.slots[i].last_error = Option.None
-                    h.slots[i].latest_chunk = []
-                    h.slots[i].generation += 1u64
-                    return (i, h.slots[i].generation, h.slots[i].frame_seq, true)
+priv fn release_opt_chunk(move chunk: Option<Shared<std.bytes.Bytes>>) {
+    match move chunk {
+        .Some(c) => Shared.release(move c),
+        .None => (),
+    }
+}
+
+priv fn release_video_slot(move slot: VideoSlot) {
+    let VideoSlot { latest_chunk, wakers, .. } = move slot
+    release_opt_chunk(move latest_chunk)
+    sekans.runtime.wake_list_release(move wakers)
+}
+
+priv fn release_video_hub(move hub: VideoHub) {
+    let VideoHub { slots, .. } = move hub
+    std.Vec.drain_with(move slots) { move s => release_video_slot(move s) }
+}
+
+priv fn find_slot_index_by_udid(slots: Vec<VideoSlot>, udid: str) -> Option<u64> {
+    let items = std.Vec.view_linear(slots)
+    for i in 0..items.len() {
+        if items[i].udid == udid { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn video_subscribe(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams,
+    move waker: std.sys.Waker) -> (u64, u64, u64, u64, bool) {
+    let (res, old_chunk): ((u64, u64, u64, u64, bool), Option<Shared<std.bytes.Bytes>>) = Shared.with_mutex(hub) { mut h =>
+        if find_slot_index_by_udid(h.slots, udid) is .Some(idx) {
+            if (try std.Vec.swap_remove(mut h.slots, idx)) is .Ok(slot) {
+                slot.subscribers += 1u64
+                let wake_id = sekans.runtime.wake_list_register(mut slot.wakers, move waker)
+                if !slot.running {
+                    slot.params = params
+                    slot.running = true
+                    slot.last_error = Option.None
+                    let prev = std.mem.replace(mut slot.latest_chunk, Option<Shared<std.bytes.Bytes>>.None)
+                    slot.generation += 1u64
+                    let out = (slot.slot_id, slot.generation, slot.frame_seq, wake_id, true)
+                    std.Vec.push_linear(mut h.slots, move slot)
+                    return (out, move prev)
                 }
-                let seen = if h.slots[i].frame_seq > 0u64 && !h.slots[i].latest_chunk.is_empty() {
-                    h.slots[i].frame_seq - 1u64
+                let has_frame = match slot.latest_chunk {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                let seen = if slot.frame_seq > 0u64 && has_frame {
+                    slot.frame_seq - 1u64
                 } else {
-                    h.slots[i].frame_seq
+                    slot.frame_seq
                 }
-                return (i, h.slots[i].generation, seen, false)
+                let out = (slot.slot_id, slot.generation, seen, wake_id, false)
+                std.Vec.push_linear(mut h.slots, move slot)
+                return (out, Option<Shared<std.bytes.Bytes>>.None)
             }
         }
-        let idx = h.slots.len()
-        h.slots.push(VideoSlot {
+        let sid = h.next_slot_id
+        h.next_slot_id += 1u64
+        let wakers = sekans.runtime.wake_list_new()
+        let wake_id = sekans.runtime.wake_list_register(mut wakers, move waker)
+        std.Vec.push_linear(mut h.slots, VideoSlot {
+            slot_id: sid,
             udid: udid.clone(),
             params,
             subscribers: 1u64,
             frame_seq: 0u64,
-            latest_chunk: [],
+            latest_chunk: Option<Shared<std.bytes.Bytes>>.None,
             last_error: Option.None,
             running: true,
             generation: 1u64,
+            wakers: move wakers,
         })
-        (idx, 1u64, 0u64, true)
+        ((sid, 1u64, 0u64, wake_id, true), Option<Shared<std.bytes.Bytes>>.None)
     }
+    release_opt_chunk(move old_chunk)
+    res
 }
 
 priv fn video_slot_config(hub: Shared<Mutex<VideoHub>>, slot_id: u64, gen: u64) -> Option<(str, sekans.ios.StreamParams)> {
     Shared.with_mutex(hub) { mut h =>
-        if slot_id < h.slots.len() && h.slots[slot_id].generation == gen && h.slots[slot_id].running {
-            return Option.Some((h.slots[slot_id].udid.clone(), h.slots[slot_id].params))
+        let items = std.Vec.view_linear(h.slots)
+        for i in 0..items.len() {
+            if items[i].slot_id == slot_id && items[i].generation == gen && items[i].running {
+                return Option.Some((items[i].udid.clone(), items[i].params))
+            }
         }
         Option.None
     }
 }
 
-priv fn video_unsubscribe(hub: Shared<Mutex<VideoHub>>, udid: str) {
-    Shared.with_mutex(hub) { mut h =>
-        for slot in mut h.slots {
-            if slot.udid == udid && slot.subscribers > 0u64 {
-                slot.subscribers -= 1u64
-                return
+priv fn video_unsubscribe(hub: Shared<Mutex<VideoHub>>, udid: str, wake_id: u64) {
+    let old_chunk: Option<Shared<std.bytes.Bytes>> = Shared.with_mutex(hub) { mut h =>
+        if find_slot_index_by_udid(h.slots, udid) is .Some(idx) {
+            if (try std.Vec.swap_remove(mut h.slots, idx)) is .Ok(slot) {
+                if slot.subscribers > 0u64 {
+                    slot.subscribers -= 1u64
+                }
+                sekans.runtime.wake_list_unregister(mut slot.wakers, wake_id)
+                if !slot.running && slot.subscribers == 0u64 {
+                    let prev = std.mem.replace(mut slot.latest_chunk, Option<Shared<std.bytes.Bytes>>.None)
+                    release_video_slot(move slot)
+                    return move prev
+                }
+                std.Vec.push_linear(mut h.slots, move slot)
             }
         }
+        Option<Shared<std.bytes.Bytes>>.None
     }
+    release_opt_chunk(move old_chunk)
 }
 
 priv fn video_poll(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64, last_seq: u64) -> VideoPoll {
     Shared.with_mutex(hub) { mut h =>
-        for slot in h.slots {
-            if slot.udid == udid {
-                if slot.frame_seq > last_seq && !slot.latest_chunk.is_empty() {
-                    return VideoPoll.Frame { seq: slot.frame_seq, chunk: slot.latest_chunk.clone() }
+        let items = std.Vec.view_linear(h.slots)
+        for i in 0..items.len() {
+            if items[i].udid == udid {
+                // Validate generation FIRST so an old subscriber can never receive a
+                // replacement producer's frame or mask an error.
+                if items[i].generation != gen {
+                    return VideoPoll.Closed { err: items[i].last_error.clone() }
                 }
-                if !slot.running || slot.generation != gen {
-                    return VideoPoll.Closed { err: slot.last_error.clone() }
+                // Offer any unseen frame produced by this generation before reporting closure,
+                // so subscribers scheduled after producer finish still receive the final frame.
+                if items[i].frame_seq > last_seq {
+                    if items[i].latest_chunk is .Some(chunk_ref) {
+                        return VideoPoll.Frame { seq: items[i].frame_seq, chunk: Shared.share(chunk_ref) }
+                    }
+                }
+                if !items[i].running {
+                    return VideoPoll.Closed { err: items[i].last_error.clone() }
                 }
                 return VideoPoll.Waiting
             }
@@ -1368,9 +1638,10 @@ priv fn video_poll(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64, last_seq: 
 
 priv fn video_producer_active(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64) -> bool {
     Shared.with_mutex(hub) { mut h =>
-        for slot in h.slots {
-            if slot.udid == udid {
-                return slot.generation == gen && slot.running && slot.subscribers > 0u64
+        let items = std.Vec.view_linear(h.slots)
+        for i in 0..items.len() {
+            if items[i].udid == udid {
+                return items[i].generation == gen && items[i].running && items[i].subscribers > 0u64
             }
         }
         false
@@ -1378,17 +1649,26 @@ priv fn video_producer_active(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64)
 }
 
 priv fn video_producer_publish(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64, move chunk: Vec<u8>) -> bool {
-    Shared.with_mutex(hub) { mut h =>
-        for slot in mut h.slots {
-            if slot.udid == udid {
-                if slot.generation != gen || !slot.running { return false }
+    let shared_chunk = Shared.new(std.bytes.Bytes.from_vec(move chunk))
+    let (active, to_drop): (bool, Option<Shared<std.bytes.Bytes>>) = Shared.with_mutex(hub) { mut h =>
+        if find_slot_index_by_udid(h.slots, udid) is .Some(idx) {
+            if (try std.Vec.swap_remove(mut h.slots, idx)) is .Ok(slot) {
+                if slot.generation != gen || !slot.running {
+                    std.Vec.push_linear(mut h.slots, move slot)
+                    return (false, Option.Some(move shared_chunk))
+                }
                 slot.frame_seq += 1u64
-                slot.latest_chunk = move chunk
-                return slot.subscribers > 0u64
+                let prev = std.mem.replace(mut slot.latest_chunk, Option.Some(move shared_chunk))
+                sekans.runtime.wake_list_wake_all(slot.wakers)
+                let still_active = slot.subscribers > 0u64
+                std.Vec.push_linear(mut h.slots, move slot)
+                return (still_active, move prev)
             }
         }
-        false
+        (false, Option.Some(move shared_chunk))
     }
+    release_opt_chunk(move to_drop)
+    active
 }
 
 /// Finalizes a producer under the hub lock. Returns `true` if a new subscriber
@@ -1396,38 +1676,69 @@ priv fn video_producer_publish(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64
 /// instead of stranding the subscriber.
 priv fn video_producer_finish(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64,
     err: Option<str>, force_stop: bool) -> bool {
-    Shared.with_mutex(hub) { mut h =>
-        for slot in mut h.slots {
-            if slot.udid == udid && slot.generation == gen {
-                if !force_stop && err.is_none() && slot.subscribers > 0u64 {
-                    return true
+    let (keep, old_chunk): (bool, Option<Shared<std.bytes.Bytes>>) = Shared.with_mutex(hub) { mut h =>
+        if find_slot_index_by_udid(h.slots, udid) is .Some(idx) {
+            if (try std.Vec.swap_remove(mut h.slots, idx)) is .Ok(slot) {
+                if slot.generation == gen {
+                    if !force_stop && err.is_none() && slot.subscribers > 0u64 {
+                        std.Vec.push_linear(mut h.slots, move slot)
+                        return (true, Option<Shared<std.bytes.Bytes>>.None)
+                    }
+                    slot.running = false
+                    slot.last_error = err.clone()
+                    sekans.runtime.wake_list_wake_all(slot.wakers)
+                    if slot.subscribers == 0u64 {
+                        let prev = std.mem.replace(mut slot.latest_chunk, Option<Shared<std.bytes.Bytes>>.None)
+                        release_video_slot(move slot)
+                        return (false, move prev)
+                    } else {
+                        // Retain latest_chunk for active same-generation subscribers until they
+                        // unsubscribe or a replacement generation starts in video_subscribe.
+                        std.Vec.push_linear(mut h.slots, move slot)
+                        return (false, Option<Shared<std.bytes.Bytes>>.None)
+                    }
                 }
-                slot.running = false
-                slot.last_error = err.clone()
-                slot.latest_chunk = []
-                return false
+                std.Vec.push_linear(mut h.slots, move slot)
             }
         }
-        false
+        (false, Option<Shared<std.bytes.Bytes>>.None)
+    }
+    release_opt_chunk(move old_chunk)
+    keep
+}
+
+priv fn video_wake_all(hub: Shared<Mutex<VideoHub>>) {
+    Shared.with_mutex(hub) { mut h =>
+        let items = std.Vec.view_linear(h.slots)
+        for i in 0..items.len() {
+            sekans.runtime.wake_list_wake_all(items[i].wakers)
+        }
     }
 }
 
+priv enum AxeSessionOutcome {
+    Recycle { emitted: u64 },
+    Idle { emitted: u64 },
+    Eof { emitted: u64 },
+    Error { emitted: u64, message: str },
+}
+
 priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams,
-    gen: u64, stop: std.sync.Atomic<bool>, frame_limit: u64, had_frames: bool) -> (bool, u64, Option<str>)
+    gen: u64, stop: std.sync.Atomic<bool>, frame_limit: u64) -> AxeSessionOutcome
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let child = sekans.ios.spawn_mjpeg_child(udid, params) catch {
-        sekans.util.SekansError { message } => return (false, 0u64, Option.Some(message))
+        sekans.util.SekansError { message } => return AxeSessionOutcome.Error { emitted: 0u64, message }
     }
     defer std.sys.IoChild.abort(move child)
-    let reader = sekans.ios.RawFrameReader.new()
+    let reader = sekans.ios.MjpegFrameReader.new()
     let started = std.sys.Clock.now()
     let stderr = std.bytes.Bytes.new()
     let stderr_open = true
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
     let emitted: u64 = 0u64
     while !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
         if emitted >= frame_limit || (emitted > 0u64 && std.sys.Clock.now() - started >= sekans.ios.AXE_STREAM_RECYCLE_NS) {
-            return (true, emitted, Option.None)
+            return AxeSessionOutcome.Recycle { emitted }
         }
         // Drain AXe diagnostics to prevent a full stderr pipe blocking video.
         if stderr_open {
@@ -1441,34 +1752,40 @@ priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.
         let read: Option<u64> = try { Option.Some(child.read_stdout_within(mut buf, 25000000)?) } catch {
             std.sys.IoError { kind: .TimedOut, .. } => Option.None,
             std.sys.IoError { kind, .. } => {
-                if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
-                return (false, emitted, Option.Some("Failed reading AXe stream: ${kind.message()}"))
+                return AxeSessionOutcome.Error { emitted, message: "Failed reading AXe stream: ${kind.message()}" }
             },
         }
         if read == Option.Some(0u64) {
-            if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
-            return (false, emitted, Option.Some("AXe exited before the first video frame"))
+            return AxeSessionOutcome.Eof { emitted }
         }
         if read is .Some(_) {
-            let frames = reader.feed(buf.view_of()) catch {
-                sekans.util.SekansError { message } => {
-                    if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
-                    return (false, emitted, Option.Some(message))
-                }
+            let chunks: Vec<Vec<u8>> = []
+            let feed_err: Option<str> = try {
+                reader.feed_into(buf.view_of(), mut chunks)?
+                Option.None
+            } catch {
+                sekans.util.SekansError { message } => Option.Some(message),
             }
-            for data in frames {
-                let chunk = sekans.ios.build_mjpeg_chunk(data.view_of())
+            let hit_limit = false
+            for chunk in move chunks {
                 emitted += 1u64
                 if !video_producer_publish(hub, udid, gen, move chunk) {
-                    return (false, emitted, Option.None)
+                    return AxeSessionOutcome.Idle { emitted }
                 }
                 if emitted >= frame_limit {
-                    return (true, emitted, Option.None)
+                    hit_limit = true
+                    break
                 }
+            }
+            if feed_err is .Some(message) {
+                return AxeSessionOutcome.Error { emitted, message }
+            }
+            if hit_limit {
+                return AxeSessionOutcome.Recycle { emitted }
             }
         }
     }
-    (false, emitted, Option.None)
+    AxeSessionOutcome.Idle { emitted }
 }
 
 priv fn produce_video(hub: Shared<Mutex<VideoHub>>, signals: std.sync.Channel<StreamEvent>, key: u64,
@@ -1479,18 +1796,41 @@ priv fn produce_video(hub: Shared<Mutex<VideoHub>>, signals: std.sync.Channel<St
     let frame_limit = sekans.ios.stream_recycle_frame_limit()
     let total_frames: u64 = 0u64
     while !stop.load(.Acquire) {
-        let (recycle, emitted, err) = run_axe_session(hub, udid, params, gen, stop, frame_limit, total_frames > 0u64)
-        total_frames += emitted
-        if err is .Some(msg) {
-            let _ = video_producer_finish(hub, udid, gen, Option.Some(msg), true)
-            return
+        match run_axe_session(hub, udid, params, gen, stop, frame_limit) {
+            .Recycle { emitted } => {
+                total_frames += emitted
+                if !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
+                    continue
+                }
+                let keep_going = video_producer_finish(hub, udid, gen, Option.None, stop.load(.Acquire))
+                if !keep_going { return }
+            },
+            .Idle { emitted } => {
+                total_frames += emitted
+                let keep_going = video_producer_finish(hub, udid, gen, Option.None, stop.load(.Acquire))
+                if !keep_going { return }
+            },
+            .Eof { emitted } => {
+                total_frames += emitted
+                let err_msg: Option<str> = if total_frames == 0u64 {
+                    Option.Some("AXe exited before the first video frame")
+                } else {
+                    Option.None
+                }
+                let _ = video_producer_finish(hub, udid, gen, err_msg, true)
+                return
+            },
+            .Error { emitted, message } => {
+                total_frames += emitted
+                let err_msg: Option<str> = if total_frames == 0u64 {
+                    Option.Some(message)
+                } else {
+                    Option.None
+                }
+                let _ = video_producer_finish(hub, udid, gen, err_msg, true)
+                return
+            },
         }
-        if recycle && !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
-            continue
-        }
-        let exited_on_eof = emitted == 0u64 && total_frames > 0u64
-        let keep_going = video_producer_finish(hub, udid, gen, Option.None, stop.load(.Acquire) || exited_on_eof)
-        if !keep_going { return }
     }
     let _ = video_producer_finish(hub, udid, gen, Option.None, true)
 }
@@ -1504,8 +1844,16 @@ priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
     let params = sekans.ios.clamp_stream_params(byte_param(q, "fps")?, byte_param(q, "quality")?, float_param(q, "scale")?)
     let .Some(udid) = resolve_udid(shared, target, q.lookup("udid")) else { fail no_device() }
     if req.method == "HEAD" { video_head(fd, req, port)?; return }
-    let (slot_id, gen, last_seq, start_producer) = video_subscribe(video_hub, udid.clone(), params)
-    defer video_unsubscribe(video_hub, udid)
+    let poller = std.sys.Poll.open() catch { std.sys.IoError { kind, .. } => fail sekans.util.err("Video poller failed: ${kind.message()}") }
+    defer close_poller_quiet(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Video register failed: ${kind.message()}")
+    }
+    let waker = poller.waker(std.sys.Token { raw: 2 }) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Video waker failed: ${kind.message()}")
+    }
+    let (slot_id, gen, last_seq, wake_id, start_producer) = video_subscribe(video_hub, udid.clone(), params, move waker)
+    defer video_unsubscribe(video_hub, udid, wake_id)
     if start_producer {
         if signals.try_send(.StartVideo { slot_id, gen }) is .Err(_) {
             let _ = video_producer_finish(video_hub, udid, gen, Option.Some("Stream manager unavailable"), true)
@@ -1514,26 +1862,55 @@ priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
     }
     let started = std.sys.Clock.now()
     let sent = false
-    while !stop.load(.Acquire) && !disconnected(fd) {
-        match video_poll(video_hub, udid, gen, last_seq) {
+    let ready: Vec<std.sys.PollEvent> = []
+    while !stop.load(.Acquire) {
+        match move video_poll(video_hub, udid, gen, last_seq) {
             .Frame { seq, chunk } => {
                 last_seq = seq
                 if !sent {
-                    video_head(fd, req, port)?
+                    let head_res: Result<(), sekans.util.SekansError> = try video_head(fd, req, port)
+                    match head_res {
+                        .Ok(_) => {},
+                        .Err(e) => {
+                            Shared.release(move chunk)
+                            fail e
+                        },
+                    }
                     sent = true
                 }
-                send_bytes(fd, chunk.view_of())?
+                let send_res: Result<(), sekans.util.SekansError> = Shared.with(chunk) { tx =>
+                    try sekans.ws.ws_send_buf_poll_deadline(fd, tx, 500_000_000u64)
+                }
+                Shared.release(move chunk)
+                send_res?
             },
             .Closed { err } => {
                 if sent { return }
                 fail error_json(502, err ?? "AXe exited before the first video frame")
             },
             .Waiting => {
-                if !sent && std.sys.Clock.now() - started >= 1500000000 {
-                    video_head(fd, req, port)?
-                    sent = true
+                let wait_ns: u64 = if !sent {
+                    let elapsed = std.sys.Clock.now() - started
+                    if elapsed >= 1500000000u64 {
+                        video_head(fd, req, port)?
+                        sent = true
+                        100000000u64
+                    } else {
+                        let rem = 1500000000u64 - elapsed
+                        if rem < 100000000u64 { rem } else { 100000000u64 }
+                    }
+                } else {
+                    100000000u64
                 }
-                std.sys.Clock.sleep(std.time.millis(15))
+                let _ = std.sys.Poll.wait(mut poller, mut ready, Option.Some(wait_ns)) catch {
+                    std.sys.IoError { .. } => return
+                }
+                for i in 0..ready.len() {
+                    let ev = ready[i]
+                    if ev.token.raw == 1u64 && (ev.hangup || ev.error || ev.readable) {
+                        if disconnected(fd) { return }
+                    }
+                }
             },
         }
     }
@@ -1554,16 +1931,47 @@ priv linear struct ActiveStream {
     task: std.tasks.Task<(), std.tasks.NoError>,
 }
 
-priv fn write_reply(fd: std.os.Fd, res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn write_reply(fd: std.os.Fd, move res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
     if head_only {
         let _ = try write_head(fd, res, false)
     } else {
-        let _ = try write_http_response(fd, res)
+        let _ = try write_http_response_owned(fd, move res)
     }
 }
 
-priv fn reply_and_close(move fd: std.os.Fd, res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
-    write_reply(fd, res, head_only)
+priv fn reply_and_close(move fd: std.os.Fd, move res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
+    write_reply(fd, move res, head_only)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn reply_index_and_close(move fd: std.os.Fd, req: HttpRequest, port: u16, head_only: bool,
+    studio_html: Shared<std.bytes.Bytes>) needs { std.sys.Net, std.sys.Poll } {
+    let body_len = Shared.with(studio_html) { tx => tx.len() }
+    let head_buf = std.bytes.Bytes.with_capacity(320u64)
+    head_buf.push_str("HTTP/1.1 200 OK\r\n")
+    head_buf.push_str("Content-Type: text/html; charset=utf-8\r\n")
+    head_buf.push_str("Content-Security-Policy: frame-ancestors 'none'\r\n")
+    head_buf.push_str("X-Frame-Options: DENY\r\n")
+    head_buf.push_str("Referrer-Policy: no-referrer\r\n")
+    if get_header(req.headers, "origin") is .Some(origin) {
+        if sekans.runtime.is_allowed_origin_for_port(origin, port) {
+            head_buf.push_str("Access-Control-Allow-Origin: ")
+            head_buf.push_str(origin)
+            head_buf.push_str("\r\nVary: Origin\r\n")
+        }
+    }
+    head_buf.push_str("Content-Length: ")
+    head_buf.push_u64(body_len)
+    head_buf.push_str("\r\nConnection: close\r\n\r\n")
+    let _ = try {
+        send_buf(fd, head_buf)?
+        if !head_only {
+            let body_res: Result<(), sekans.util.SekansError> = Shared.with(studio_html) { tx =>
+                try send_buf(fd, tx)
+            }
+            body_res?
+        }
+    }
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -1574,6 +1982,7 @@ priv fn close_job(move job: StreamJob) needs { std.sys.Net } {
 
 priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
     shared: Shared<Mutex<sekans.runtime.AppCore>>, video_hub: Shared<Mutex<VideoHub>>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
     stop: std.sync.Atomic<bool>, key: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     defer { let _ = signals.try_send(.Finished { id: key }) }
@@ -1583,8 +1992,8 @@ priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channe
     if stop.load(.Acquire) { return }
     try {
         match route {
-            .Events => events(fd, shared, stop, req, port)?,
-            .Bridge => bridge(fd, shared, stop, req, port, mut extra)?,
+            .Events => events(fd, shared, sse_wakers, stop, req, port)?,
+            .Bridge => bridge(fd, shared, sse_wakers, bridge_wakers, stop, req, port, mut extra)?,
             .Stream => video(fd, shared, video_hub, signals, stop, req, port, id)?,
             _ => (),
         }
@@ -1593,7 +2002,7 @@ priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channe
         sekans.util.SekansError { .. } => return,
         res => {
             cors(mut res, req, port)
-            write_reply(fd, res, req.method == "HEAD")
+            write_reply(fd, move res, req.method == "HEAD")
         },
     }
 }
@@ -1615,6 +2024,7 @@ priv fn reap_stream(mut active: Vec<ActiveStream>, id: u64) needs { std.tasks.Ta
 // completion even when no further requests arrive.
 priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
     shared: Shared<Mutex<sekans.runtime.AppCore>>, video_hub: Shared<Mutex<VideoHub>>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
     stop: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let active = Vec.new_linear<ActiveStream>()
@@ -1626,7 +2036,7 @@ priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Chan
                 .Start => {
                     let key = next
                     next += 1
-                    let task = fork { serve_stream(jobs, signals, shared, video_hub, stop, key) }
+                    let task = fork { serve_stream(jobs, signals, shared, video_hub, sse_wakers, bridge_wakers, stop, key) }
                     active.push_linear(ActiveStream { id: key, task: move task })
                 },
                 .StartVideo { slot_id, gen } => {
@@ -1646,24 +2056,30 @@ priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Chan
 }
 
 priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry)
+    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    studio_html: Shared<std.bytes.Bytes>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
     let extra = std.bytes.Bytes.new()
     let req = read_request(fd, stop, mut extra) catch {
-        err => { reply_and_close(move fd, err, false); return }
+        err => { reply_and_close(move fd, move err, false); return }
     }
     let head_only = req.method == "HEAD"
     let (port, proxies) = Shared.with_mutex(shared) { mut core => (core.studio_port, core.proxies.clone()) }
     if check_studio_guards(req, port, proxies) is .Some(early) {
-        reply_and_close(move fd, early, head_only)
+        reply_and_close(move fd, move early, head_only)
         return
     }
     let (route, id) = match_route(req) catch {
         err => {
             cors(mut err, req, port)
-            reply_and_close(move fd, err, head_only)
+            reply_and_close(move fd, move err, head_only)
             return
         }
+    }
+    if route == Route.Index {
+        reply_index_and_close(move fd, req, port, head_only, studio_html)
+        return
     }
     if route == Route.Events || route == Route.Bridge || route == Route.Stream {
         let job = StreamJob { fd, req, extra, route, id, port }
@@ -1674,17 +2090,19 @@ priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime
         }
         return
     }
-    let res = buffered(shared, route, id, req, watchers) catch { err => err }
+    let res = buffered_live(shared, route, id, req, watchers, sse_wakers, bridge_wakers) catch { err => err }
     cors(mut res, req, port)
-    reply_and_close(move fd, res, head_only)
+    reply_and_close(move fd, move res, head_only)
 }
 
 priv fn worker(queue: std.sync.Channel<std.os.Fd>, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry)
+    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    studio_html: Shared<std.bytes.Bytes>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
     while !stop.load(.Acquire) {
         let fd = queue.recv() catch { std.sync.ChannelClosed {} => return }
-        serve_connection(move fd, shared, stop, jobs, signals, watchers)
+        serve_connection(move fd, shared, stop, jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html)
     }
 }
 
@@ -1722,8 +2140,14 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
     let queue = std.sync.Channel.new<std.os.Fd>(32)
     let jobs = std.sync.Channel.unbounded<StreamJob>()
     let signals = std.sync.Channel.unbounded<StreamEvent>()
-    let video_hub = Shared.new_mutex(VideoHub { slots: [] })
-    defer Shared.release_mutex(move video_hub)
+    let video_hub = Shared.new_mutex(VideoHub { next_slot_id: 1u64, slots: Vec.new_linear() })
+    defer Shared.release_mutex_with(move video_hub) { move h => release_video_hub(move h) }
+    let sse_wakers = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move sse_wakers)
+    let bridge_wakers = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move bridge_wakers)
+    let studio_html = Shared.new(std.bytes.Bytes.from_vec(std.bytes.of_str(sekans.assets.studio_html())))
+    defer Shared.release(move studio_html)
     // SystemEnv is not shareable across forked workers. Freeze the injected
     // environment once, including any test overrides, before starting them.
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) catch {
@@ -1733,12 +2157,12 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for i in 0..watchers.targets.len() {
-                let t = fork { watch_target(shared_core, watchers.targets[i], stop) }
+                let t = fork { watch_target(shared_core, watchers.targets[i], stop, sse_wakers) }
                 tasks.push_linear(move t)
             }
-            let manager = fork { manage_streams(jobs, signals, shared_core, video_hub, stop) }
+            let manager = fork { manage_streams(jobs, signals, shared_core, video_hub, sse_wakers, bridge_wakers, stop) }
             for _ in 0..16u64 {
-                let t = fork { worker(queue, shared_core, stop, jobs, signals, watchers) }
+                let t = fork { worker(queue, shared_core, stop, jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html) }
                 tasks.push_linear(move t)
             }
             accept_connections(bound.listener, queue, stop, std.tasks.scope_token()) catch {
@@ -1748,6 +2172,9 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
             for i in 0..watchers.targets.len() {
                 cancel_watcher(watchers.targets[i])
             }
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
+            sekans.runtime.wake_registry_wake_all(bridge_wakers)
+            video_wake_all(video_hub)
             queue.close()
             signals.close()
             jobs.close()

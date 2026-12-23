@@ -577,20 +577,18 @@ priv fn ws_send_bytes_poll_deadline_slow(
     }
 }
 
-/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
-/// when a non-blocking socket reports `WouldBlock`. Enforces a single absolute monotonic
-/// deadline (`start_ns + timeout_ns`) across the entire write call, polling in bounded slices.
-pub fn ws_send_bytes_poll_deadline(
+/// Zero-copy deadline writer: writes all of `tx` to `fd` using `std.sys.Net.send_from`,
+/// waiting via `std.sys.Poll` when a non-blocking socket reports `WouldBlock`. Enforces a
+/// single absolute monotonic deadline (`start_ns + timeout_ns`) across the entire write call.
+pub fn ws_send_buf_poll_deadline(
     fd: std.os.Fd,
-    data: [u8],
+    tx: std.bytes.Bytes,
     timeout_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
-    if data.len == 0u64 {
+    let total = tx.len()
+    if total == 0u64 {
         return
     }
-    let tx = std.bytes.Bytes.with_capacity(data.len)
-    tx.push_bytes(data)
-    let total = tx.len()
     let start_ns = std.sys.Clock.now()
     let deadline_ns = if timeout_ns > std.u64.MAX - start_ns {
         std.u64.MAX
@@ -619,6 +617,22 @@ pub fn ws_send_bytes_poll_deadline(
             },
         }
     }
+}
+
+/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
+/// when a non-blocking socket reports `WouldBlock`. Enforces a single absolute monotonic
+/// deadline (`start_ns + timeout_ns`) across the entire write call, polling in bounded slices.
+pub fn ws_send_bytes_poll_deadline(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    if data.len == 0u64 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    ws_send_buf_poll_deadline(fd, tx, timeout_ns)?
 }
 
 priv fn ws_send_bytes_poll_budget_slow(
@@ -691,20 +705,18 @@ priv fn ws_send_bytes_poll_budget_slow(
     }
 }
 
-/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
-/// when a non-blocking socket reports `WouldBlock`. Enforces a single total timeout budget
-/// across the entire write call (without resetting on partial writes), polling in bounded slices.
-pub fn ws_send_bytes_poll(
+/// Zero-copy writer: writes all of `tx` to `fd` using `std.sys.Net.send_from`, waiting via
+/// `std.sys.Poll` when a non-blocking socket reports `WouldBlock`. Enforces a single total
+/// timeout budget across the entire write call (without resetting on partial writes).
+pub fn ws_send_buf_poll(
     fd: std.os.Fd,
-    data: [u8],
+    tx: std.bytes.Bytes,
     timeout_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
-    if data.len == 0u64 {
+    let total = tx.len()
+    if total == 0u64 {
         return
     }
-    let tx = std.bytes.Bytes.with_capacity(data.len)
-    tx.push_bytes(data)
-    let total = tx.len()
     let pos: u64 = 0u64
     while pos < total {
         let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
@@ -724,6 +736,22 @@ pub fn ws_send_bytes_poll(
             },
         }
     }
+}
+
+/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
+/// when a non-blocking socket reports `WouldBlock`. Enforces a single total timeout budget
+/// across the entire write call (without resetting on partial writes), polling in bounded slices.
+pub fn ws_send_bytes_poll(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    if data.len == 0u64 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    ws_send_buf_poll(fd, tx, timeout_ns)?
 }
 
 /// Encodes and writes a `WsMessage` to `fd` using `std.sys.Net.send_from` (safe on non-blocking sockets).
