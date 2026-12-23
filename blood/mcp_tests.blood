@@ -82,13 +82,15 @@ test "MCP rejects non-POST methods, malformed JSON, bad envelopes and unknown me
         }
         for body in [
             r#"{"id":2,"method":"ping"}"#, r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#,
-            r#"{"jsonrpc":2,"id":2,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":2}"#,
         ] {
             let res = post(mut core, body)
             assert res.status == 400
             let rpc = std.json.Value.parse(res.body)?
             assert rpc.get("id")?.as_u64() == Option.Some(2)
             assert rpc.get("error")?.get("code")?.as_i64() == Option.Some(-32600)
+        }
+        for body in [r#"{"jsonrpc":2,"id":2,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":2}"#, "{}"] {
+            assert post(mut core, body).status == 422
         }
         let unknown = post(mut core, r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"bad\"method"}"#)
         assert unknown.status == 200
@@ -119,7 +121,7 @@ test "MCP protocol compliance, notifications, version negotiation and client res
         assert core.mcp_client.is_none() && core.events.is_empty()
         let notif = post(mut core, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         assert notif == McpHttpResponse { status: 202 }
-        assert core.mcp_client is .Some(c) && c.initialized && c.name == "MCP Client"
+        assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client"
         assert core.events.len() == 1 && core.events[0].1 == r#"{"type":"sync_state"}"#
 
         let init = request(mut core, "initialize", r#"{
@@ -172,7 +174,7 @@ test "MCP activity updates timestamps on every request and broadcasts at the 30 
         assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client"
         std.sys.Clock.Test.advance(std.time.nanos(29_999_999_999))
         let _ = post(mut core, r#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#)
-        assert core.mcp_client is .Some(c) && c.initialized && c.last_seen_at != c.connected_at
+        assert core.mcp_client is .Some(c) && !c.initialized && c.last_seen_at != c.connected_at
         assert core.events.len() == 1
         std.sys.Clock.Test.advance(std.time.nanos(1))
         let _ = request(mut core, "tools/list", "{}")?
@@ -564,6 +566,7 @@ test "iOS tools report unavailable devices, tree errors and capture failures wit
 // including their arguments and the screenshot they write into MemFs.
 priv layer IosCommands: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 30_000_000_000
         let line = std.text.join(cmd.args, " ")
         let log = std.sys.Fs.read_text("/commands") ?? ""
         std.sys.write_text("/commands", "$log$line\n")?
@@ -659,5 +662,18 @@ test "native reload runs simctl once, then opens deep links and reports partial 
                 simctl openurl SIM-123 acme://failure
                 """.trim()
         }
+    }
+}
+
+test "notifications record activity and preserve the last initialize state" {
+    provide { McpHost } {
+        let core = test_core()
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert post(mut core, body).status == 202
+        assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client" && !c.last_seen_at.is_empty()
+        let _ = request(mut core, "initialize", "{}")?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert post(mut core, body).status == 202
+        assert core.mcp_client is .Some(c) && c.initialized && c.last_seen_at != c.connected_at
     }
 }

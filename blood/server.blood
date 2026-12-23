@@ -399,7 +399,13 @@ priv fn thumbnail(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> Htt
 }
 
 priv fn decode<T: std.Json>(req: HttpRequest) -> T fails { HttpResponse } {
-    std.json.decode_bytes(req.body.view_of()) catch { _ => fail error_json(400, "Invalid JSON request body") }
+    std.json.decode_bytes(req.body.view_of()) catch {
+        _ => {
+            // Only parse twice on rejection, to distinguish syntax from data errors.
+            let _ = std.json.Value.parse_bytes(req.body.view_of()) catch { _ => fail error_json(400, "Invalid JSON request body") }
+            fail error_json(422, "JSON body does not match the request schema")
+        }
+    }
 }
 
 @derive(std.Json)
@@ -413,7 +419,7 @@ priv struct ErrorBody {
 @derive(std.Json)
 priv struct NetworkBody {
     kind: str, method: str, url: str, status: u16, ok: bool,
-    @std.Json(default: true) duration_ms: Option<u64>,
+    @std.Json(default: true) duration_ms: u64,
     @std.Json(default: true) error_body: Option<str>,
     @std.Json(default: true) error_body_truncated: bool,
     @std.Json(default: true) page_url: Option<str>,
@@ -436,7 +442,7 @@ priv fn telemetry(mut core: sekans.runtime.AppCore, req: HttpRequest) -> HttpRes
     } else if req.path == "/api/network" {
         let b: NetworkBody = decode(req)?
         sekans.runtime.push_network_entry(mut core, sekans.util.take_chars(b.kind, 24), sekans.util.take_chars(b.method, 16),
-            b.url, b.status, b.ok, b.duration_ms, b.error_body, b.error_body_truncated, b.page_url, b.screen_id, b.timestamp)
+            b.url, b.status, b.ok, .Some(b.duration_ms), b.error_body, b.error_body_truncated, b.page_url, b.screen_id, b.timestamp)
     } else if req.path == "/api/breadcrumbs" {
         let b: BreadcrumbBody = decode(req)?
         sekans.runtime.push_breadcrumb(mut core, sekans.util.take_chars(b.kind, 32), b.label, b.url, b.screen_id, b.timestamp)
@@ -454,9 +460,9 @@ priv fn telemetry(mut core: sekans.runtime.AppCore, req: HttpRequest) -> HttpRes
 @derive(std.Json)
 priv struct AddScreen {
     path: str,
-    @std.Json(default: true) title: Option<str>,
-    @std.Json(default: true) group: Option<str>,
-    @std.Json(default: true) target: Option<str>,
+    @std.Json(default: true) title: str,
+    @std.Json(default: true) group: str,
+    @std.Json(default: true) target: str,
     @std.Json(default: true) persist: bool,
     @std.Json(default: true) launch_args: Vec<str>,
 }
@@ -469,7 +475,8 @@ priv fn edit_config(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str)
     } else if req.path == "/api/screens" {
         let b: AddScreen = decode(req)?
         if b.path.trim().is_empty() { fail error_json(400, "Route path cannot be empty") }
-        let (sc, _screen_ephemeral) = sekans.config.add_screen(mut core.config, b.path, b.title, b.group, b.target, b.persist, b.launch_args)?
+        let (sc, _screen_ephemeral) = sekans.config.add_screen(mut core.config, b.path,
+            .Some(b.title.clone()), .Some(b.group.clone()), .Some(b.target.clone()), b.persist, b.launch_args)?
         let view_json = std.json.encode(screen_view(core, sc))
         json_response(201, "{\"screen\":$view_json,\"is_ephemeral\":${core.config.is_ephemeral}}")
     } else {
@@ -490,12 +497,12 @@ priv struct ReviewPatch {
 priv fn review(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> HttpResponse
     needs { std.sys.Fs, std.sys.Clock } fails { HttpResponse, sekans.util.SekansError } {
     let b: ReviewPatch = decode(req)?
-    let .Some(sc) = sekans.runtime.find_screen(core, id) else { fail error_json(404, "Screen not found: $id") }
     let status: Option<sekans.types.ScreenStatus> = Option.None
     if b.status is .Some(raw) {
         status = sekans.types.ScreenStatus.from_str(raw)
-        if status.is_none() { fail error_json(400, "Unknown review status") }
+        if status.is_none() { fail error_json(422, "Unknown review status") }
     }
+    let .Some(sc) = sekans.runtime.find_screen(core, id) else { fail error_json(404, "Screen not found: $id") }
     if b.check_index is .Some(i) {
         if i >= sc.checklist.len() { fail error_json(400, "Checklist index $i out of range (screen has ${sc.checklist.len()} items)") }
     }
@@ -643,7 +650,7 @@ priv fn export_issue(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> 
 @derive(std.Json)
 priv struct AgentInput {
     screen_id: str,
-    @std.Json(default: true) prompt: Option<str>,
+    @std.Json(default: true) prompt: str,
     @std.Json(default: true) pin_ids: Vec<str>,
     @std.Json(default: true) include_open_pins: bool,
     @std.Json(default: true) console_errors: Vec<str>,
@@ -652,7 +659,7 @@ priv struct AgentInput {
 priv fn prepare_task(core: sekans.runtime.AppCore, b: AgentInput) -> sekans.runtime.PreparedAgentTask fails { HttpResponse } {
     if sekans.runtime.find_screen(core, b.screen_id).is_none() { fail error_json(404, "Screen not found") }
     let ids: Option<Vec<str>> = if b.pin_ids.is_empty() { Option.None } else { Option.Some(b.pin_ids.clone()) }
-    sekans.runtime.prepare_agent_task(core, b.screen_id, b.prompt, ids, b.include_open_pins, b.console_errors) catch {
+    sekans.runtime.prepare_agent_task(core, b.screen_id, .Some(b.prompt.clone()), ids, b.include_open_pins, b.console_errors) catch {
         sekans.util.SekansError { message } => fail error_json(400, message)
     }
 }
@@ -699,7 +706,7 @@ priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRe
         let safe = sekans.redact.sanitize_url(link)
         result.link = if safe.is_empty() { Option.None } else { Option.Some(safe) }
     }
-    let warning = Shared.with_mutex(shared) { mut core => record_task(mut core, task, result, title, b.prompt ?? "") }
+    let warning = Shared.with_mutex(shared) { mut core => record_task(mut core, task, result, title, b.prompt) }
     let payload = "{\"task\":{\"task_id\":${std.json.encode(result.task_id)},\"link\":${std.json.encode(result.link)}"
     payload.push(",\"summary\":${std.json.encode(result.summary)},\"adapter\":${std.json.encode(result.adapter)}}")
     payload.push(",\"warning\":${std.json.encode(warning)}}")
@@ -735,15 +742,63 @@ priv fn devices(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse n
     json_buffer(move out)
 }
 
+priv struct LogTarget {
+    name: str, configured: Option<str>, bundle_id: str, cancel: std.sync.Atomic<bool>,
+}
+
+pub struct LogWatcherRegistry {
+    targets: Vec<LogTarget> = [],
+}
+
+priv fn cancel_watcher(watcher: LogTarget) {
+    watcher.cancel.store(true, .Release)
+}
+
+priv fn log_watchers(core: sekans.runtime.AppCore) -> LogWatcherRegistry {
+    let targets: Vec<LogTarget> = []
+    for (name, cfg) in core.config.raw.targets.entries() {
+        if cfg.kind == sekans.types.TargetKind.Ios && cfg.bundle_id is .Some(bundle) {
+            targets.push(LogTarget {
+                name: name.clone(), configured: cfg.udid.clone(), bundle_id: bundle.trim(),
+                cancel: std.sync.Atomic.new(false),
+            })
+        }
+    }
+    LogWatcherRegistry { targets }
+}
+
+// One owner per target serializes replacement. The prior child is always
+// aborted and reaped before a new selection starts, even across rapid switches.
+priv fn watch_target(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: LogTarget, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !sekans.ios.is_xcrun_available() { return }
+    while !stop.load(.Acquire) {
+        let active = Shared.with_mutex(shared) { mut core =>
+            target.cancel.store(false, .Release)
+            core.ios_hub.get_active_udid(target.name)
+        }
+        if sekans.ios.resolve_udid(target.configured, active) is .Some(udid) {
+            sekans.ios.spawn_log_watcher_task(shared, udid, target.bundle_id, target.cancel, stop)
+        }
+        // A missing simulator or exited command waits for a new selection.
+        while !target.cancel.load(.Acquire) && !stop.load(.Acquire) {
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+}
+
 @derive(std.Json)
 priv struct DeviceBody { udid: str }
 
-priv fn select_device(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest)
+priv fn select_device(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest, watchers: LogWatcherRegistry)
     -> HttpResponse fails { HttpResponse } {
     let b: DeviceBody = decode(req)?
     let udid = sekans.ios.validate_udid(b.udid) catch { sekans.util.SekansError { message } => fail error_json(400, message) }
     Shared.with_mutex(shared) { mut core =>
         core.ios_hub.set_active_udid(target, udid)
+        for i in 0..watchers.targets.len() {
+            if watchers.targets[i].name == target { cancel_watcher(watchers.targets[i]) }
+        }
         sekans.runtime.publish_event(mut core, .SyncState)
     }
     json_response(200, "{\"ok\":true,\"udid\":${std.json.encode(udid)}}")
@@ -801,13 +856,14 @@ priv fn tree(shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, params: M
     json_buffer(move out)
 }
 
-priv fn ios_input(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, udid: str, req: HttpRequest, sid: Option<str>)
+priv fn ios_input(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest, sid: Option<str>)
     -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HttpResponse } {
-    let json = std.text.from_utf8(req.body) catch { _ => fail error_json(400, "Invalid input") }
-    let label = try {
-        let action = sekans.ios.parse_and_validate_input_action(json)?
-        sekans.ios.execute_input_action(udid, action)?
-    } catch { sekans.util.SekansError { message } => fail error_json(400, message) }
+    let json = std.json.Value.parse_bytes(req.body.view_of()) catch { _ => fail error_json(400, "Invalid input") }
+    let action = sekans.ios.parse_input_action(json) catch {
+        sekans.util.SekansError { message } => fail error_json(422, message)
+    }
+    let .Some(udid) = resolve_udid(shared, target, .None) else { fail no_device() }
+    let label = sekans.ios.execute_input_action(udid, action) catch { sekans.util.SekansError { message } => fail error_json(400, message) }
     Shared.with_mutex(shared) { mut core =>
         sekans.runtime.push_breadcrumb(mut core, "ios_input", label, .Some(target.clone()), sid, .None)
         sekans.runtime.publish_event(mut core, .TelemetryUpdated)
@@ -870,14 +926,15 @@ priv struct Settings {
     @std.Json(default: true) status_bar_preset: Option<str>,
 }
 
-priv fn settings(udid: str, req: HttpRequest) -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
-    if req.method == "GET" {
+priv fn settings(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest) -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { HttpResponse } {
+    let body: Option<Settings> = if req.method == "POST" { Option.Some(decode(req)?) } else { Option.None }
+    let .Some(udid) = resolve_udid(shared, target, .None) else { fail no_device() }
+    let .Some(b) = body else {
         let value = sekans.ios.get_ios_settings(udid) catch {
             sekans.util.SekansError { message } => fail error_json(502, message)
         }
         return json_response(200, "{\"udid\":${std.json.encode(udid)},\"settings\":${value.encode()}}")
     }
-    let b: Settings = decode(req)?
     let json = sekans.ios.apply_ios_settings(udid, b.appearance, b.text_size, b.status_bar_preset) catch {
         sekans.util.SekansError { message } => fail error_json(400, message)
     }
@@ -907,13 +964,11 @@ priv fn associate_thumbnail(mut core: sekans.runtime.AppCore, id: Option<str>, r
     .None
 }
 
-priv fn screenshot(shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, req: HttpRequest)
+priv fn screenshot(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req: HttpRequest)
     -> HttpResponse needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { HttpResponse } {
     let b: Screenshot = decode(req)?
-    let stem = match b.screen_id {
-        .Some(sid) => sekans.util.slugify(sid),
-        .None => "ios-${std.sys.Clock.wall().ns / 1000000000}",
-    }
+    let .Some(udid) = resolve_udid(shared, target, .None) else { fail no_device() }
+    let stem = sekans.ios.screenshot_stem(b.screen_id, "ios")
     let rel = ".sekans/thumbs/$stem.png"
     let root = Shared.with_mutex(shared) { mut core => core.config.project_root.clone() }
     let abs = sekans.util.safe_join(root, rel) catch { sekans.util.SekansError { message } => fail error_json(403, message) }
@@ -934,9 +989,11 @@ priv enum Route {
 }
 
 priv fn checked(req: HttpRequest, route: Route, allowed: str, id: str) -> (Route, str) fails { HttpResponse } {
-    if !allowed.split(", ").contains(req.method) {
+    let methods = allowed.split(", ")
+    let get = methods.contains("GET")
+    if !methods.contains(req.method) && !(get && req.method == "HEAD") {
         let res = error_json(405, "Method not allowed")
-        res.headers.push(("Allow", allowed.clone()))
+        res.headers.push(("Allow", if get { "$allowed, HEAD" } else { allowed.clone() }))
         fail move res
     }
     let decoded = ""
@@ -948,7 +1005,7 @@ priv fn match_route(req: HttpRequest) -> (Route, str) fails { HttpResponse } {
     let path = req.path
     if path == "/" { return checked(req, .Index, "GET", "")? }
     if path == "/__sekans/bridge.js" { return checked(req, .BridgeJs, "GET", "")? }
-    if path == "/mcp" { return (.Mcp, "") }
+    if path == "/mcp" { return checked(req, .Mcp, "POST", "")? }
     if path == "/api/events" { return checked(req, .Events, "GET", "")? }
     if path == "/api/bootstrap" { return checked(req, .Bootstrap, "GET", "")? }
     if path == "/api/errors" || path == "/api/network" || path == "/api/breadcrumbs" {
@@ -986,10 +1043,10 @@ priv fn match_route(req: HttpRequest) -> (Route, str) fails { HttpResponse } {
     fail error_json(404, "Not found")
 }
 
-priv fn mcp(mut core: sekans.runtime.AppCore, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn mcp(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let protocol = get_header(req.headers, "MCP-Protocol-Version")
     let body = std.text.from_utf8(req.body) catch { std.Malformed { .. } => return error_json(400, "Invalid UTF-8") }
-    let result = sekans.mcp.handle_mcp_http(mut core, req.method, protocol, body)
+    let result = sekans.mcp.handle_mcp_http_shared(shared, req.method, protocol, body)
     let headers: Vec<(str, str)> = []
     if result.content_type is .Some(mime) { headers.push(("Content-Type", mime.clone())) }
     if result.allow_header is .Some(allow) { headers.push(("Allow", allow.clone())) }
@@ -997,9 +1054,8 @@ priv fn mcp(mut core: sekans.runtime.AppCore, req: HttpRequest) -> HttpResponse 
 }
 
 priv fn local_request(mut core: sekans.runtime.AppCore, route: Route, id: str, req: HttpRequest)
-    -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { HttpResponse, sekans.util.SekansError } {
+    -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { HttpResponse, sekans.util.SekansError } {
     match route {
-        .Mcp => mcp(mut core, req),
         .Bootstrap => bootstrap(core),
         .Telemetry => telemetry(mut core, req)?,
         .Config => edit_config(mut core, req, id)?,
@@ -1010,9 +1066,23 @@ priv fn local_request(mut core: sekans.runtime.AppCore, route: Route, id: str, r
     }
 }
 
-priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id: str, req: HttpRequest)
+priv fn require_json(req: HttpRequest, route: Route) fails { HttpResponse } {
+    if req.method != "POST" && req.method != "PATCH" { return }
+    if route == Route.Issue || req.path == "/api/config/save" { return }
+    let raw = get_header(req.headers, "Content-Type") ?? ""
+    let mime = sekans.util.to_ascii_lower(raw.split(";")[0].trim())
+    if mime == "application/json" { return }
+    if mime.starts_with("application/") && mime.ends_with("+json") && mime.len() > "application/+json".len() {
+        if http.token_end(mime, "application/".len(), mime.len()) == mime.len() { return }
+    }
+    fail error_json(415, "Expected request with Content-Type: application/json")
+}
+
+priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id: str, req: HttpRequest, watchers: LogWatcherRegistry)
     -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } fails { HttpResponse } {
+    require_json(req, route)?
     match route {
+        .Mcp => mcp(shared, req),
         .Index => response(200, [
             ("Content-Type", "text/html; charset=utf-8"), ("Content-Security-Policy", "frame-ancestors 'none'"),
             ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"),
@@ -1026,20 +1096,17 @@ priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id
         .Issue => export_issue(shared, id),
         .Agent => agent_request(shared, req)?,
         .Devices => devices(shared),
-        .Device => select_device(shared, id, req)?,
+        .Device => select_device(shared, id, req, watchers)?,
         .Navigate => navigate(shared, id, req)?,
         .Display => display(shared, id, resolve_udid(shared, id, .None)),
-        .Tree | .Input | .Settings | .Screenshot => {
+        .Tree => {
             let params = parse_query_params(req.query)
-            let override_udid: Option<str> = if route == Route.Tree { params.lookup("udid") } else { Option.None }
-            let .Some(u) = resolve_udid(shared, id, override_udid) else { fail no_device() }
-            match route {
-                .Tree => tree(shared, u, params)?,
-                .Input => ios_input(shared, id, u, req, params.lookup("screen_id"))?,
-                .Settings => settings(u, req)?,
-                _ => screenshot(shared, u, req)?,
-            }
+            let .Some(u) = resolve_udid(shared, id, params.lookup("udid")) else { fail no_device() }
+            tree(shared, u, params)?
         },
+        .Input => ios_input(shared, id, req, parse_query_params(req.query).lookup("screen_id"))?,
+        .Settings => settings(shared, id, req)?,
+        .Screenshot => screenshot(shared, id, req)?,
         _ => Shared.with_mutex(shared) { mut core =>
             local_request(mut core, route, id, req) catch {
                 sekans.util.SekansError { message } => error_json(500, message),
@@ -1074,6 +1141,7 @@ priv fn events(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, sto
     ], [])
     cors(mut res, req, port)
     write_head(fd, res, true)?
+    if req.method == "HEAD" { return }
     let last = std.sys.Clock.now()
     while !stop.load(.Acquire) {
         if disconnected(fd) { return }
@@ -1148,6 +1216,7 @@ priv fn bridge(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, sto
     ], [])
     cors(mut res, req, port)
     write_head(fd, res, true)?
+    if req.method == "HEAD" { return }
     let id = sekans.util.uuid_v4()
     set_connected(shared, id, true)
     defer set_connected(shared, id, false)
@@ -1193,11 +1262,22 @@ priv fn byte_param(params: Map<str, str>, key: str) -> Option<u8> fails { HttpRe
     .Some(n.to_u8())
 }
 
+priv fn video_head(fd: std.os.Fd, req: HttpRequest, port: u16)
+    needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let res = response(200, [
+        ("Content-Type", "multipart/x-mixed-replace; boundary=${sekans.ios.MJPEG_BOUNDARY}"),
+        ("Cache-Control", "no-store, no-cache"), ("Connection", "close"),
+    ], [])
+    cors(mut res, req, port)
+    write_head(fd, res, true)?
+}
+
 priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
     req: HttpRequest, port: u16, target: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { HttpResponse, sekans.util.SekansError } {
     let q = parse_query_params(req.query)
     let params = sekans.ios.clamp_stream_params(byte_param(q, "fps")?, byte_param(q, "quality")?, float_param(q, "scale")?)
     let .Some(udid) = resolve_udid(shared, target, q.lookup("udid")) else { fail no_device() }
+    if req.method == "HEAD" { video_head(fd, req, port)?; return }
     let child = sekans.ios.spawn_mjpeg_child(udid, params) catch { sekans.util.SekansError { message } => fail error_json(502, message) }
     defer std.sys.IoChild.abort(move child)
     let reader = sekans.ios.RawFrameReader.new()
@@ -1240,12 +1320,7 @@ priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop
         }
         if !sent {
             if frames.is_empty() && std.sys.Clock.now() - started < 1500000000 { continue }
-            let res = response(200, [
-                ("Content-Type", "multipart/x-mixed-replace; boundary=${sekans.ios.MJPEG_BOUNDARY}"),
-                ("Cache-Control", "no-store, no-cache"), ("Connection", "close"),
-            ], [])
-            cors(mut res, req, port)
-            write_head(fd, res, true)?
+            video_head(fd, req, port)?
             sent = true
         }
         for data in frames {
@@ -1255,50 +1330,140 @@ priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop
     }
 }
 
-priv fn serve_request(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>, req: HttpRequest,
-    mut extra: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } fails { sekans.util.SekansError } {
-    let (port, rejected) = Shared.with_mutex(shared) { mut core =>
-        (core.studio_port, check_studio_guards(req, core.studio_port, core.proxies))
-    }
-    if rejected is .Some(early) {
-        write_http_response(fd, early)?
-        return
-    }
-    let res = try {
-        let (route, id) = match_route(req)?
-        match route {
-            .Events => { events(fd, shared, stop, req, port)?; return },
-            .Bridge => { bridge(fd, shared, stop, req, port, mut extra)?; return },
-            .Stream => { video(fd, shared, stop, req, port, id)?; return },
-            _ => buffered(shared, route, id, req)?,
-        }
-    } catch {
-        sekans.util.SekansError { message } => fail sekans.util.err(message),
-        err => err,
-    }
-    cors(mut res, req, port)
-    write_http_response(fd, res)?
+priv linear struct StreamJob {
+    fd: std.os.Fd, req: HttpRequest, extra: std.bytes.Bytes, route: Route, id: str, port: u16,
 }
 
-priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
+priv enum StreamEvent { Start, Finished { id: u64 } }
+
+priv linear struct ActiveStream {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+priv fn write_reply(fd: std.os.Fd, res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
+    if head_only {
+        let _ = try write_head(fd, res, false)
+    } else {
+        let _ = try write_http_response(fd, res)
+    }
+}
+
+priv fn reply_and_close(move fd: std.os.Fd, res: HttpResponse, head_only: bool) needs { std.sys.Net, std.sys.Poll } {
+    write_reply(fd, res, head_only)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_job(move job: StreamJob) needs { std.sys.Net } {
+    let StreamJob { fd, .. } = move job
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>, key: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    defer { let _ = signals.try_send(.Finished { id: key }) }
+    let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+    let StreamJob { fd, req, extra, route, id, port } = move job
     defer std.sys.Net.close_quiet(move fd)
+    if stop.load(.Acquire) { return }
+    try {
+        match route {
+            .Events => events(fd, shared, stop, req, port)?,
+            .Bridge => bridge(fd, shared, stop, req, port, mut extra)?,
+            .Stream => video(fd, shared, stop, req, port, id)?,
+            _ => (),
+        }
+    } catch {
+        // A transport failure after headers have been sent just closes the socket.
+        sekans.util.SekansError { .. } => return,
+        res => {
+            cors(mut res, req, port)
+            write_reply(fd, res, req.method == "HEAD")
+        },
+    }
+}
+
+priv fn reap_stream(mut active: Vec<ActiveStream>, id: u64) needs { std.tasks.Tasks } {
+    let index: Option<u64> = .None
+    let items = std.Vec.view_linear(active)
+    for i in 0..items.len() {
+        if items[i].id == id { index = .Some(i); break }
+    }
+    if index is .Some(i) {
+        let entry = std.Vec.swap_remove(mut active, i) catch { std.NotFound {} => return }
+        let ActiveStream { task, .. } = move entry
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+// The channel owns the linear socket until a scoped task receives it. Reap on
+// completion even when no further requests arrive.
+priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
+    let active = Vec.new_linear<ActiveStream>()
+    let next: u64 = 0
+    scope {
+        while !stop.load(.Acquire) {
+            let event = signals.recv() catch { std.sync.ChannelClosed {} => break }
+            match event {
+                .Start => {
+                    let key = next
+                    next += 1
+                    let task = fork { serve_stream(jobs, signals, shared, stop, key) }
+                    active.push_linear(ActiveStream { id: key, task: move task })
+                },
+                .Finished { id } => reap_stream(mut active, id),
+            }
+        }
+        for entry in move active {
+            let ActiveStream { task, .. } = move entry
+            std.tasks.Task.join_ok(move task)
+        }
+    }
+}
+
+priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
+    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
     let extra = std.bytes.Bytes.new()
     let req = read_request(fd, stop, mut extra) catch {
+        err => { reply_and_close(move fd, err, false); return }
+    }
+    let head_only = req.method == "HEAD"
+    let (port, proxies) = Shared.with_mutex(shared) { mut core => (core.studio_port, core.proxies.clone()) }
+    if check_studio_guards(req, port, proxies) is .Some(early) {
+        reply_and_close(move fd, early, head_only)
+        return
+    }
+    let (route, id) = match_route(req) catch {
         err => {
-            write_http_response(fd, err) catch { sekans.util.SekansError { .. } => return }
+            cors(mut err, req, port)
+            reply_and_close(move fd, err, head_only)
             return
         }
     }
-    // Once headers are sent, a transport error just closes this connection.
-    serve_request(fd, shared, stop, req, mut extra) catch { sekans.util.SekansError { .. } => return }
+    if route == Route.Events || route == Route.Bridge || route == Route.Stream {
+        let job = StreamJob { fd, req, extra, route, id, port }
+        match move jobs.try_send(move job) {
+            .Ok(_) => { let _ = signals.try_send(.Start) },
+            .Err(.Full { item }) => close_job(move item),
+            .Err(.Closed { item }) => close_job(move item),
+        }
+        return
+    }
+    let res = buffered(shared, route, id, req, watchers) catch { err => err }
+    cors(mut res, req, port)
+    reply_and_close(move fd, res, head_only)
 }
 
-priv fn worker(queue: std.sync.Channel<std.os.Fd>, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>)
+priv fn worker(queue: std.sync.Channel<std.os.Fd>, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
+    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
     while !stop.load(.Acquire) {
         let fd = queue.recv() catch { std.sync.ChannelClosed {} => return }
-        serve_connection(move fd, shared, stop)
+        serve_connection(move fd, shared, stop, jobs, signals, watchers)
     }
 }
 
@@ -1324,14 +1489,18 @@ priv fn accept_connections(listener: std.os.Fd, queue: std.sync.Channel<std.os.F
     }
 }
 
-// A bounded pool keeps live streams independent of ordinary requests. The
-// channel owns accepted descriptors until a worker takes them or shutdown drains it.
+// The bounded request pool handles parsing and short responses only.
 pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>)
     needs { std.sys.Host, http.Client, std.tasks.Tasks } {
     defer close_bound_studio(move bound)
     let port = bound.port
-    Shared.with_mutex(shared_core) { mut core => core.studio_port = port }
+    let watchers = Shared.with_mutex(shared_core) { mut core =>
+        core.studio_port = port
+        log_watchers(core)
+    }
     let queue = std.sync.Channel.new<std.os.Fd>(32)
+    let jobs = std.sync.Channel.unbounded<StreamJob>()
+    let signals = std.sync.Channel.unbounded<StreamEvent>()
     // SystemEnv is not shareable across forked workers. Freeze the injected
     // environment once, including any test overrides, before starting them.
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) catch {
@@ -1340,17 +1509,30 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
     provide { std.sys.Env.Fixed(move env) } {
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..watchers.targets.len() {
+                let t = fork { watch_target(shared_core, watchers.targets[i], stop) }
+                tasks.push_linear(move t)
+            }
+            let manager = fork { manage_streams(jobs, signals, shared_core, stop) }
             for _ in 0..16u64 {
-                let t = fork { worker(queue, shared_core, stop) }
+                let t = fork { worker(queue, shared_core, stop, jobs, signals, watchers) }
                 tasks.push_linear(move t)
             }
             accept_connections(bound.listener, queue, stop, std.tasks.scope_token()) catch {
                 std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Studio listener stopped: ${kind.message()}")
             }
             stop.store(true, .Release)
+            for i in 0..watchers.targets.len() {
+                cancel_watcher(watchers.targets[i])
+            }
             queue.close()
+            signals.close()
+            jobs.close()
+            std.tasks.Task.join_ok(move manager)
             for task in move tasks { std.tasks.Task.join_ok(move task) }
         }
     }
+    std.sync.Channel.release(move signals)
+    for job in move std.sync.Channel.into_vec(move jobs) { close_job(move job) }
     for fd in move std.sync.Channel.into_vec(move queue) { std.sys.Net.close_quiet(move fd) }
 }

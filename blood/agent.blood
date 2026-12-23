@@ -194,7 +194,7 @@ pub fn format_agent_prompt(project_name: str, screen: sekans.types.ScreenConfig,
 pub struct DispatchResult {
     pub task_id: str,
     pub link: Option<str>,
-    pub summary: str,
+    pub summary: Option<str>,
     pub adapter: str,
 }
 
@@ -338,15 +338,15 @@ pub fn dispatch_command(cfg: sekans.types.ResolvedConfig, screen: sekans.types.S
         if !detail.is_empty() { message.push(": ${sekans.util.take_chars(detail, 320)}") }
         fail sekans.util.err(move message)
     }
-    let summary = ""
+    let summary: Option<str> = .None
     for line in out.lines() {
         if !line.trim().is_empty() {
-            summary = sekans.util.take_chars(line.trim(), 180)
+            summary = .Some(sekans.util.take_chars(line.trim(), 180))
             break
         }
     }
-    let link: Option<str> = if summary.starts_with("https://") || summary.starts_with("http://") {
-        Option.Some(summary.clone())
+    let link: Option<str> = if summary is .Some(line) && (line.starts_with("https://") || line.starts_with("http://")) {
+        Option.Some(line.clone())
     } else { Option.None }
     let id = sekans.util.uuid_v4()
     DispatchResult { task_id: "cmd-${id[0..8]}", link, summary, adapter: status.label }

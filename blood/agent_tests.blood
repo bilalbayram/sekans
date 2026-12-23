@@ -133,7 +133,7 @@ printf '\n  https://site.test/task/1  \nmore\n'"#
         provide { std.sys.Env.Fixed(move env) } {
             let result = dispatch_command(cfg, screen_fixture(), "Title", "Hello\nSekans", "mcp", true)?
             assert result.link == Option.Some("https://site.test/task/1")
-            assert result.summary == "https://site.test/task/1" && result.adapter == "Agent CLI"
+            assert result.summary == Option.Some("https://site.test/task/1") && result.adapter == "Agent CLI"
             assert result.task_id.starts_with("cmd-") && result.task_id.len() == 12
             assert std.sys.Fs.read_text("$root/prompt")? == "Hello\nSekans"
             assert std.sys.Fs.read_text("$root/info")? == "$root\nmcp\nhome\n/home\nTitle\nok\n\na b\n"
@@ -188,15 +188,26 @@ test "dispatch bounds summary and error by characters after redaction" {
         let text = std.text.repeat("ö", 450)
         let cfg = config_fixture(".", ["/bin/sh", "-c", "cat"])
         let result = dispatch_command(cfg, screen_fixture(), "", text, "", true)?
-        assert result.summary == sekans.util.take_chars(text, 180) && result.link.is_none()
+        assert result.summary == Option.Some(sekans.util.take_chars(text, 180)) && result.link.is_none()
         let secret = "password=example"
         let redacted = dispatch_command(cfg, screen_fixture(), "", secret, "", true)?
-        assert redacted.summary == sekans.redact.redact_text_truncated(secret, false)
+        assert redacted.summary == Option.Some(sekans.redact.redact_text_truncated(secret, false))
         let fail_cfg = config_fixture(".", ["/bin/sh", "-c", "echo '$text' >&2; exit 1"])
         let failure = dispatch_failure(fail_cfg)
         let snippet = sekans.util.take_chars(text, 320)
         assert failure.ends_with(": $snippet")
         let overflow = config_fixture(".", ["/bin/sh", "-c", "head -c 70000 /dev/zero; echo message >&2; exit 1"])
         assert dispatch_failure(overflow).ends_with("(output truncated): message")
+    }
+}
+
+test "silent dispatch returns a null summary and link" {
+    provide { std.sys.Host } {
+        for script in ["exit 0", "printf '  \n  \n'"] {
+            let cfg = config_fixture(".", ["/bin/sh", "-c", script.clone()])
+            let result = dispatch_command(cfg, screen_fixture(), "Title", "Prompt", "", true)?
+            assert result.summary.is_none() && result.link.is_none()
+            assert std.json.encode(result.summary) == "null"
+        }
     }
 }

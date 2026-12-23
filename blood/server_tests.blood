@@ -197,7 +197,7 @@ priv fn make_req(method: str, target: str, body: str) -> HttpRequest {
     HttpRequest {
         method: method.clone(), target: target.clone(), path: target[0..idx].clone(),
         query: if idx < target.len() { target[(idx + 1)..target.len()].clone() } else { "" },
-        headers: [("hOsT", "localhost:7777")], body: std.bytes.of_str(body),
+        headers: [("hOsT", "localhost:7777"), ("Content-Type", "application/json")], body: std.bytes.of_str(body),
     }
 }
 
@@ -205,7 +205,7 @@ priv fn call(shared: Shared<Mutex<sekans.runtime.AppCore>>, method: str, path: s
     -> HttpResponse needs { std.sys.Host, http.Client } {
     let req = make_req(method, path, body)
     let (route, id) = match_route(req) catch { res => return res }
-    buffered(shared, route, id, req) catch { res => res }
+    buffered(shared, route, id, req, LogWatcherRegistry {}) catch { res => res }
 }
 
 priv fn content(res: HttpResponse) -> str { std.text.from_utf8_lossy(res.body.view_of()) }
@@ -273,7 +273,7 @@ test "Studio assets security headers bootstrap and MCP method restrictions" {
         assert screens[1].live_url == "/api/ios/ios/stream" && screens[1].viewport == "mobile"
         assert !screens[1].has_thumbnail && screens[1].target_kind == "ios"
         assert snap.contains(r#""telemetry":{"errors":[],"network":[],"breadcrumbs":[]}"#)
-        for method in ["GET", "DELETE"] {
+        for method in ["GET", "HEAD", "DELETE", "PATCH"] {
             let res = call(shared, method, "/mcp", "")
             assert res.status == 405 && get_header(res.headers, "allow") == Option.Some("POST")
         }
@@ -312,7 +312,7 @@ test "HTTP review and pin CRUD persist without broadcast and roll back on write 
         let check = r#"{"status":"approved","check_index":0,"checked":true}"#
         assert call(shared, "PATCH", "/api/screens/missing/review", check).status == 404
         assert call(shared, "PATCH", path, r#"{"check_index":1,"checked":false}"#).status == 400
-        assert call(shared, "PATCH", path, r#"{"status":"bad"}"#).status == 400
+        assert call(shared, "PATCH", path, r#"{"status":"bad"}"#).status == 422
         let review_res = call(shared, "PATCH", path, check)
         assert review_res.status == 200 && content(review_res).contains("\"0\":true")
         let url = "/api/pins"
@@ -440,6 +440,7 @@ test "trust verifies current fingerprint before approval and revoke blocks subse
             assert res.status == 200 && content(res).contains("\"trusted\":true")
             let dispatched = call(shared, "POST", dispatch, body)
             assert dispatched.status == 201 && content(dispatched).contains("\"warning\":null")
+            assert std.json.Value.parse(content(dispatched))?.get("task")?.get("summary")?.is_str()
             let saved = sekans.state.load_state(tmp.join("state.json")?)?
             assert saved.agent_dispatches.len() == 1 && saved.agent_dispatches[0].pin_count == 1
             assert saved.pins[0].agent_task_id == Option.Some(saved.agent_dispatches[0].task_id.clone())
@@ -468,7 +469,7 @@ test "Forgejo and command dispatch keep successful external results on failed lo
             let block = tmp.join("file")?
             std.sys.write_text(block, "blocked")?
             core.config.state_path = "$block/state.json"
-            core.config.raw.agent = .Some(sekans.types.AgentConfig { command: ["/bin/sh", "-c", "echo Ready"] })
+            core.config.raw.agent = .Some(sekans.types.AgentConfig { command: ["/bin/sh", "-c", "exit 0"] })
             let fg = sekans.types.ForgejoConfig { base_url: "https://forge.test", repo: "team/ui", token_env: "TEST_FORGE" }
             let fp = sekans.agent.forgejo_fingerprint(fg)
             core.config.raw.forgejo = .Some(move fg)
@@ -489,6 +490,7 @@ test "Forgejo and command dispatch keep successful external results on failed lo
             Shared.with_mutex(shared) { mut c => c.session_trust = true }
             let task = call(shared, "POST", "/api/agent/dispatch", r#"{"screen_id":"home","include_open_pins":true}"#)
             assert task.status == 201 && content(task).contains("Task dispatched, but failed")
+            assert std.json.Value.parse(content(task))?.get("task")?.get("summary")?.is_null()
             let (state, count) = Shared.with_mutex(shared) { mut c => (c.state.clone(), c.events.len()) }
             assert count == 3 && state.agent_dispatches.len() == 1
             assert state.pins[0].forgejo_issue_number == Option.Some(42u64)
@@ -521,9 +523,7 @@ case "$1" in
     type) /bin/cat >/dev/null ;;
 esac
 "##
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 448)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, script)?
+    write_executable(path, script)?
 }
 
 test "iOS AXe devices display tree input settings and screenshot routes" {
@@ -548,7 +548,7 @@ test "iOS AXe devices display tree input settings and screenshot routes" {
             assert value.get("udid")?.as_str() == Option.Some("ABC")
             assert value.get("hit")?.get("label")?.as_str() == Option.Some("Save")
             assert call(shared, "GET", "$path/tree?x=bad", "").status == 400
-            assert call(shared, "POST", "$path/input", r#"{"action":"unknown"}"#).status == 400
+            assert call(shared, "POST", "$path/input", r#"{"action":"unknown"}"#).status == 422
             let typed = call(shared, "POST", "$path/input?screen_id=se%74tings", r#"{"action":"type","text":"private"}"#)
             assert typed.status == 200 && content(typed).contains("redacted") && !content(typed).contains("private")
             let log = Shared.with_mutex(shared) { mut c => c.telemetry.breadcrumbs.clone() }
@@ -662,5 +662,305 @@ test "HTTP wire rejects over-limit request bodies before reading payload" {
         let rejected = try parse_http_request_from_fd(server)
         let .Err(res) = rejected else { assert false; return }
         assert res.status == 413
+    }
+}
+
+test "Studio JSON routes distinguish media type, invalid syntax and schema errors" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-http-json-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let shared = Shared.new_mutex(fixture(tmp.path(), 7777))
+        defer Shared.release_mutex(move shared)
+        for path in ["/mcp", "/api/errors", "/api/network", "/api/breadcrumbs", "/api/screens",
+                     "/api/screens/home/review", "/api/pins", "/api/pins/p", "/api/agent/dispatch", "/api/agent/prompt",
+                     "/api/trust", "/api/ios/ios/device", "/api/ios/ios/input", "/api/ios/ios/navigate",
+                     "/api/ios/ios/settings", "/api/ios/ios/screenshot"] {
+            let method = if path.ends_with("/review") || path.ends_with("/p") { "PATCH" } else { "POST" }
+            let req = make_req(method, path, "{}")
+            let (route, id) = match_route(req)?
+            req.headers = []
+            let missing = buffered(shared, route, id, req, LogWatcherRegistry {}) catch { res => res }
+            assert missing.status == 415
+            req.headers = [("Content-Type", "text/plain")]
+            let plain = buffered(shared, route, id, req, LogWatcherRegistry {}) catch { res => res }
+            assert plain.status == 415
+            assert call(shared, method, path, "{").status == 400
+            assert call(shared, method, path, "[]").status == 422
+        }
+        assert call(shared, "POST", "/mcp", r#"{"jsonrpc":"2.0","id":1}"#).status == 422
+        assert call(shared, "POST", "/api/errors", "{}").status == 422
+        for mime in ["Application/Json; charset=utf-8", "application/vnd.example+JSON; charset=UTF-8"] {
+            let req = make_req("POST", "/api/errors", r#"{"kind":"error","message":"Hello"}"#)
+            req.headers = [("content-type", mime.clone())]
+            let res = buffered(shared, .Telemetry, "", req, LogWatcherRegistry {})?
+            assert res.status == 204
+        }
+        for path in ["/api/config/save", "/api/pins/p/forgejo"] {
+            let req = make_req("POST", path, "")
+            req.headers = []
+            let (route, id) = match_route(req)?
+            let res = buffered(shared, route, id, req, LogWatcherRegistry {}) catch { err => err }
+            assert res.status == (if path == "/api/config/save" { 200 } else { 400 })
+        }
+    }
+}
+
+priv fn check_head(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sekans.util.SekansError } {
+    for path in ["/api/bootstrap", "/", "/__sekans/bridge.js"] {
+        let get = request_live(port, "GET", path, "")?
+        let head = request_live(port, "HEAD", path, "")?
+        let end = get.find("\r\n\r\n") ?? get.len()
+        if !head.starts_with("HTTP/1.1 200 OK") || !head.ends_with("\r\n\r\n") || end >= get.len() ||
+            head != get[0..(end + 4)] {
+            fail sekans.util.err("Unexpected HEAD $path response: $head")
+        }
+    }
+    for path in ["/api/events", "/api/ios/ios/stream"] {
+        let head = request_live(port, "HEAD", path, "")?
+        if !head.starts_with("HTTP/1.1 200 OK") || !head.ends_with("\r\n\r\n") {
+            fail sekans.util.err("HEAD $path did not terminate at the headers: $head")
+        }
+    }
+    let missing = request_live(port, "HEAD", "/api/missing", "")?
+    if !missing.starts_with("HTTP/1.1 404") || !missing.ends_with("\r\n\r\n") {
+        fail sekans.util.err("HEAD rejection included a body")
+    }
+}
+
+test "live HEAD returns GET headers and content length without response bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bound = bind_studio(0)?
+        let port = bound.port
+        let shared = Shared.new_mutex(fixture(".", port))
+        defer Shared.release_mutex(move shared)
+        let stop = std.sync.Atomic.new(false)
+        let result = scope {
+            let client = fork {
+                let outcome = try { check_head(port)?; "" } catch {
+                    std.sys.IoError { kind, .. } => kind.message(),
+                    sekans.util.SekansError { message } => message,
+                }
+                stop.store(true, .Release)
+                outcome
+            }
+            serve_studio_loop(move bound, shared, stop)
+            std.tasks.Task.join_ok(move client)
+        }
+        assert result == ""
+    }
+}
+
+priv fn fast_bootstrap(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sekans.util.SekansError } {
+    let start = std.sys.Clock.now()
+    let response = request_live(port, "GET", "/api/bootstrap", "")?
+    let elapsed = std.sys.Clock.now() - start
+    if !response.starts_with("HTTP/1.1 200 OK") || !response.contains("Studio Demo") || elapsed >= 100_000_000 {
+        fail sekans.util.err("Bootstrap failed or took ${elapsed / 1_000_000} ms")
+    }
+}
+
+priv fn many_streams(port: u16, mut clients: Vec<std.os.Fd>)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sekans.util.SekansError } {
+    for i in 0..18u64 {
+        let fd = dial(port)?
+        clients.push_linear(move fd)
+        let open = std.Vec.view_linear(clients)
+        std.sys.Net.send(open[i], "GET /api/events HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+        let head = receive_until(open[i], "\r\n\r\n")?
+        if !head.starts_with("HTTP/1.1 200 OK") { fail sekans.util.err("Failed to subscribe client $i") }
+    }
+    fast_bootstrap(port)?
+    let _ = request_live(port, "POST", "/api/ios/ios/device", r#"{"udid":"SIM-ABC"}"#)?
+    let open = std.Vec.view_linear(clients)
+    for i in 0..open.len() {
+        let data = receive_until(open[i], "\n\n")?
+        if !data.contains("sync_state") { fail sekans.util.err("SSE client $i lost its subscription") }
+    }
+}
+
+test "live bootstrap stays responsive with 18 concurrent SSE streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let bound = bind_studio(0)?
+        let port = bound.port
+        let shared = Shared.new_mutex(fixture(".", port))
+        defer Shared.release_mutex(move shared)
+        let stop = std.sync.Atomic.new(false)
+        let result = scope {
+            let client = fork {
+                let fds = Vec.new_linear<std.os.Fd>()
+                let outcome = try { many_streams(port, mut fds)?; "" } catch {
+                    std.sys.IoError { kind, .. } => kind.message(),
+                    sekans.util.SekansError { message } => message,
+                }
+                for fd in move fds { std.sys.Net.close_quiet(move fd) }
+                stop.store(true, .Release)
+                outcome
+            }
+            serve_studio_loop(move bound, shared, stop)
+            std.tasks.Task.join_ok(move client)
+        }
+        assert result == ""
+    }
+}
+
+priv fn write_executable(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 448)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, script)?
+}
+
+priv fn slow_mcp(port: u16, axe: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, sekans.util.SekansError } {
+    for (tool, command) in [
+        ("sekans_ios_devices", "list-simulators"), ("sekans_ios_inspect", "displays"), ("sekans_navigate", "openurl"),
+    ] {
+        let fd = dial(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let body = """
+            {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"$tool","arguments":{"target":"ios","screen_id":"settings"}}}
+            """
+        let head = "POST /mcp HTTP/1.1\r\nHost: localhost:$port\r\nContent-Type: application/json\r\n"
+        std.sys.Net.send(fd, "${head}Content-Length: ${body.len()}\r\n\r\n$body")?
+        let start = std.sys.Clock.now()
+        while !std.sys.Fs.exists("$axe.$command")? {
+            if std.sys.Clock.now() - start > 2_000_000_000 { fail sekans.util.err("$tool never launched AXe") }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        fast_bootstrap(port)?
+        if std.sys.Fs.exists("$axe.$command.done")? { fail sekans.util.err("Bootstrap waited for $tool") }
+        let response = receive_until(fd, "")?
+        if !response.starts_with("HTTP/1.1 200 OK") || !response.contains("\"isError\":false") {
+            fail sekans.util.err("Unexpected MCP result: $response")
+        }
+    }
+}
+
+test "live bootstrap stays below 100ms during slow MCP device discovery, inspection and navigation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-mcp-slow-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+        write_executable(axe, r##"#!/bin/sh
+command=$3
+if [ "$1" = simctl ]; then command=$2; fi
+case "$command" in
+    list-simulators|displays|openurl)
+        echo started > "$0.$command"
+        /bin/sleep 0.3
+        echo done > "$0.$command.done"
+        ;;
+esac
+echo '[]'
+"##)?
+        let env = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone()), ("SEKANS_XCRUN_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let shared = Shared.new_mutex(fixture(tmp.path(), port))
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            let result = scope {
+                let client = fork {
+                    let outcome = try { slow_mcp(port, axe)?; "" } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        sekans.util.SekansError { message } => message,
+                    }
+                    stop.store(true, .Release)
+                    outcome
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move client)
+            }
+            assert result == ""
+            let events = Shared.with_mutex(shared) { mut c => c.events.clone() }
+            assert !events.is_empty() && events[events.len() - 1].1.contains(r#""skip_ios_action":true"#)
+        }
+    }
+}
+
+priv fn watcher_alive(path: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, sekans.util.SekansError } {
+    let pid = std.num.parse_u64(std.sys.Fs.read_text(path)?.trim()) catch { _ => fail sekans.util.err("Missing watcher PID") }
+    std.sys.Process.kill(pid, 0) catch { std.os.Errno { .. } => return false }
+    true
+}
+
+priv fn await_log(port: u16, device: str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, sekans.util.SekansError } {
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < 3_000_000_000 {
+        let bootstrap = request_live(port, "GET", "/api/bootstrap", "")?
+        if bootstrap.contains("Failure on $device") { return }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail sekans.util.err("No simulator log from $device")
+}
+
+priv fn switch_watcher(port: u16, xcrun: str)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, sekans.util.SekansError } {
+    await_log(port, "SIM-1234-ABCD")?
+    await_log(port, "SIM-TABLET")?
+    let tablet = "$xcrun.SIM-TABLET.pid"
+    let tablet_pid = std.sys.Fs.read(tablet)?
+    let old = "$xcrun.SIM-1234-ABCD.pid"
+    if !watcher_alive(old)? { fail sekans.util.err("Startup log watcher exited") }
+    let sse = dial(port)?
+    defer std.sys.Net.close_quiet(move sse)
+    std.sys.Net.send(sse, "GET /api/events HTTP/1.1\r\nHost: localhost:$port\r\n\r\n")?
+    let _ = receive_until(sse, "\r\n\r\n")?
+    let selected = request_live(port, "POST", "/api/ios/ios/device", r#"{"udid":"SIM-NEW"}"#)?
+    if !selected.starts_with("HTTP/1.1 200") { fail sekans.util.err("Failed to switch device") }
+    let update = receive_until(sse, "telemetry_updated")?
+    if !update.contains("telemetry_updated") { fail sekans.util.err("Missing telemetry broadcast") }
+    await_log(port, "SIM-NEW")?
+    if !watcher_alive(tablet)? || std.sys.Fs.read(tablet)? != tablet_pid {
+        fail sekans.util.err("Switching the phone interrupted the tablet watcher")
+    }
+    if watcher_alive(old)? || !watcher_alive("$xcrun.SIM-NEW.pid")? { fail sekans.util.err("Wrong watcher running after switch") }
+}
+
+test "live simctl watcher drains both pipes, publishes errors and reaps on switch and shutdown" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-simctl-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let xcrun = tmp.join("xcrun")?
+        write_executable(xcrun, r##"#!/bin/sh
+[ "$1 $2 $4 $5 $6 $7 $8 $9" = "simctl spawn log stream --style ndjson --level error" ] || exit 1
+echo "$$" > "$0.$3.pid"
+/usr/bin/head -c 200000 /dev/zero >&2
+echo '{"messageType":"Error","subsystem":"unrelated","eventMessage":"ignore"}'
+printf '{"messageType":"Error","subsystem":"com.acme.demo",'
+/bin/sleep 0.03
+printf '"eventMessage":"Failure on %s"}\n' "$3"
+exec /bin/sleep 20
+"##)?
+        let env = std.sys.EnvMap.from([("SEKANS_XCRUN_BIN", xcrun.clone())])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let bound = bind_studio(0)?
+            let port = bound.port
+            let core = fixture(tmp.path(), port)
+            core.config.raw.targets.insert("tablet", sekans.types.TargetConfig {
+                kind: .Ios, udid: .Some("SIM-TABLET"), bundle_id: .Some("com.acme.demo"),
+            })
+            let shared = Shared.new_mutex(move core)
+            defer Shared.release_mutex(move shared)
+            let stop = std.sync.Atomic.new(false)
+            let result = scope {
+                let client = fork {
+                    let outcome = try { switch_watcher(port, xcrun)?; "" } catch {
+                        std.sys.IoError { kind, .. } => kind.message(),
+                        sekans.util.SekansError { message } => message,
+                    }
+                    stop.store(true, .Release)
+                    outcome
+                }
+                serve_studio_loop(move bound, shared, stop)
+                std.tasks.Task.join_ok(move client)
+            }
+            assert result == ""
+            assert !watcher_alive("$xcrun.SIM-NEW.pid")? && !watcher_alive("$xcrun.SIM-TABLET.pid")?
+            let (errors, events) = Shared.with_mutex(shared) { mut c => (c.telemetry.errors.clone(), c.events.clone()) }
+            assert errors.len() == 3 && errors[0].kind == "ios_error" && !errors[0].timestamp.is_empty()
+            assert errors[2].message == "Failure on SIM-NEW"
+            assert events.len() == 4 && events[0].1 == r#"{"type":"telemetry_updated"}"# && events[3].1 == events[0].1
+        }
     }
 }

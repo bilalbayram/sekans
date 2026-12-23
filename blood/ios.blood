@@ -217,8 +217,11 @@ priv fn exit_is_success(ex: std.sys.Exit) -> bool {
     }
 }
 
+priv const IOS_COMMAND_TIMEOUT_NS: u64 = 20_000_000_000
+
 priv fn run_cmd(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { sekans.util.SekansError } {
     let cmd = std.sys.command(program)
+    cmd.timeout_ns = IOS_COMMAND_TIMEOUT_NS
     for a in args {
         std.sys.arg(mut cmd, a)
     }
@@ -364,6 +367,10 @@ pub fn find_axe_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn find_xcrun_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SEKANS_XCRUN_BIN") is .Some(env_path) {
+        let trimmed = env_path.trim()
+        if !trimmed.is_empty() && is_regular_file(trimmed) { return .Some(trimmed) }
+    }
     if is_regular_file("/usr/bin/xcrun") {
         return Option.Some("/usr/bin/xcrun")
     }
@@ -1175,6 +1182,10 @@ pub fn parse_and_validate_input_action(json_str: str) -> IosInputAction fails { 
     let val = std.json.Value.parse(json_str.trim()) catch {
         std.json.Bad { .. } => fail sekans.util.err("Invalid input action JSON")
     }
+    validate_input_action(parse_input_action(val)?)?
+}
+
+pub fn parse_input_action(val: std.json.Value) -> IosInputAction fails { sekans.util.SekansError } {
     let .Some(kind) = json_get_str(val, "action") else {
         fail sekans.util.err("Missing 'action' field")
     }
@@ -1239,7 +1250,7 @@ pub fn parse_and_validate_input_action(json_str: str) -> IosInputAction fails { 
     } else {
         fail sekans.util.err("Unsupported input action: $kind")
     }
-    validate_input_action(parsed)?
+    parsed
 }
 
 pub fn input_action_breadcrumb(action: IosInputAction) -> str fails { sekans.util.SekansError } {
@@ -1357,6 +1368,7 @@ pub fn execute_input_action(
     let out: std.sys.Output = match spec.stdin_payload {
         .Some(payload) => {
             let cmd = std.sys.command(axe_bin)
+            cmd.timeout_ns = IOS_COMMAND_TIMEOUT_NS
             for a in spec.args {
                 std.sys.arg(mut cmd, a)
             }
@@ -1888,6 +1900,76 @@ pub fn parse_simctl_log_line(
     parse_simctl_log_line_with_now(line, bundle_id, "")
 }
 
+priv fn publish_log_line(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, line: std.bytes.Bytes, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Clock } {
+    let text = line.to_str() catch { _ => return }
+    let .Some(entry) = parse_simctl_log_line(text, .Some(bundle_id.clone())) else { return }
+    Shared.with_mutex(shared) { mut core =>
+        // Device selection sets cancel while holding this same mutex. Never
+        // append a delayed line from a previous selection.
+        if !cancel.load(.Acquire) && !stop.load(.Acquire) {
+            sekans.runtime.push_runtime_error(mut core, entry.kind, entry.message, entry.source, entry.screen_id, .Some(entry.timestamp))
+            sekans.runtime.publish_event(mut core, .TelemetryUpdated)
+        }
+    }
+}
+
+// A scoped Studio task owns the child, including both ends of its lifetime.
+// Drain stderr in bounded chunks and poll stdout so a quiet process is cancellable.
+pub fn spawn_log_watcher_task(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = build_log_stream_args(udid, bundle_id) catch { _ => return }
+    let .Some(xcrun) = find_xcrun_binary() else { return }
+    if cancel.load(.Acquire) || stop.load(.Acquire) { return }
+    let cmd = std.sys.command(xcrun)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) catch { _ => return }
+    defer std.sys.IoChild.abort(move child)
+
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let oversized = false
+    let stderr_open = true
+    while !cancel.load(.Acquire) && !stop.load(.Acquire) {
+        let timeout: u64 = 25_000_000
+        if stderr_open {
+            buf.clear()
+            stderr_open = try { child.read_stderr_within(mut buf, 0)? > 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                _ => false,
+            }
+            if !buf.is_empty() { timeout = 0 }
+        }
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, timeout) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => return,
+        }
+        if n == 0 {
+            if !oversized && !line.is_empty() { publish_log_line(shared, line, bundle_id, cancel, stop) }
+            return
+        }
+        for byte in buf.view_of() {
+            if byte == 10 {
+                if cancel.load(.Acquire) || stop.load(.Acquire) { return }
+                if !oversized { publish_log_line(shared, line, bundle_id, cancel, stop) }
+                line.clear()
+                oversized = false
+            } else if line.len() < 65536 {
+                line.push_byte(byte)
+            } else {
+                oversized = true
+            }
+        }
+    }
+}
+
 // =========================================================================
 // Navigation priority planner & live executors (simctl / axe)
 // =========================================================================
@@ -2158,6 +2240,15 @@ pub fn apply_ios_settings(
     }
     resp.push_byte(125u8)
     resp.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+pub fn screenshot_stem(screen_id: Option<str>, prefix: str) -> str needs { std.sys.Clock } {
+    if screen_id is .Some(id) {
+        // A sentinel avoids the shared slugifier's fallback for punctuation-only ids.
+        let slug = sekans.util.slugify("x-$id")
+        if slug.len() > 2 { return slug[2..slug.len()].clone() }
+    }
+    "$prefix-${std.time.wall_ns() / 1_000_000_000}"
 }
 
 pub fn capture_screenshot(

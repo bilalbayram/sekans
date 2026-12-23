@@ -900,3 +900,24 @@ test "JSON encoders produce valid JSON for IosDevice AxNode and ConnectedClientI
     assert cv.get("client_id")?.as_str() == Option.Some("c1")
 }
 
+
+test "xcrun override precedes system binary and PATH, and invalid overrides fall through" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/xcrun", "")?
+        std.sys.write_text("/custom", "")?
+        std.sys.Env.Test.set("SEKANS_XCRUN_BIN", "  /custom  ")
+        assert find_xcrun_binary() == Option.Some("/custom")
+        std.sys.Env.Test.set("SEKANS_XCRUN_BIN", "/missing")
+        assert find_xcrun_binary() == Option.Some("/usr/bin/xcrun")
+    }
+}
+
+test "screenshot names use a timestamp for empty slugs and keep real screen names" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(23))
+        assert screenshot_stem(.Some("../!"), "ios") == "ios-23"
+        assert screenshot_stem(.Some("screen"), "ios") == "screen"
+        assert screenshot_stem(.None, "ios") == "ios-23"
+    }
+}
