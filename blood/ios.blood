@@ -354,6 +354,40 @@ pub fn find_axe_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
             return Option.Some(trimmed)
         }
     }
+    if std.sys.Env.var("SEKANS_LIBEXEC_DIR") is .Some(libexec) {
+        let trimmed = libexec.trim()
+        if !trimmed.is_empty() {
+            let cand = std.path.join(std.path.join(trimmed, "axe"), "axe")
+            if is_regular_file(cand) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            let cand = std.path.join(std.path.join(std.path.join(trimmed, "sekans"), "axe"), "axe")
+            if is_regular_file(cand) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            let xdg_default = std.path.join(
+                std.path.join(std.path.join(std.path.join(trimmed, ".local"), "share"), "sekans"),
+                std.path.join("axe", "axe"),
+            )
+            if is_regular_file(xdg_default) {
+                return Option.Some(xdg_default)
+            }
+            let dot_sekans = std.path.join(std.path.join(std.path.join(trimmed, ".sekans"), "axe"), "axe")
+            if is_regular_file(dot_sekans) {
+                return Option.Some(dot_sekans)
+            }
+        }
+    }
     if find_in_path("axe") is .Some(in_path) {
         return Option.Some(in_path)
     }
@@ -1034,9 +1068,102 @@ pub fn get_display_size(udid: str) -> DisplayInfo needs { std.sys.Env, std.sys.F
 // =========================================================================
 
 /// Recycle long-lived `axe stream-video` children periodically to bound upstream
-/// CoreGraphics/CGImage memory accumulation inside `axe` (~6 MB/frame in AXe v2.x).
+/// CoreGraphics/CGImage memory accumulation inside older AXe (< 2.3.0, ~6 MB/frame).
+/// AXe >= 2.3.0 (e.g., `bilalbayram/AXe` direct-CGImage build) uses flat memory and
+/// relaxes recycling to avoid periodic frame-pacing hitches.
 pub const AXE_STREAM_RECYCLE_FRAMES: u64 = 60u64
 pub const AXE_STREAM_RECYCLE_NS: u64 = 15000000000u64
+pub const AXE_STREAM_RECYCLE_FRAMES_MODERN: u64 = 36000u64
+pub const AXE_STREAM_RECYCLE_NS_MODERN: u64 = 1800000000000u64
+priv const AXE_VERSION_TIMEOUT_NS: u64 = 2000000000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamRecyclePolicy {
+    pub max_frames: u64,
+    pub max_ns: u64,
+}
+
+pub fn parse_axe_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ascii_digit(raw.byte(i)) {
+            let p1 = i
+            while p1 < n && is_ascii_digit(raw.byte(p1)) { p1 += 1u64 }
+            if p1 < n && raw.byte(p1) == 46u8 {
+                let s2 = p1 + 1u64
+                let p2 = s2
+                while p2 < n && is_ascii_digit(raw.byte(p2)) { p2 += 1u64 }
+                if p2 > s2 && p2 < n && raw.byte(p2) == 46u8 {
+                    let s3 = p2 + 1u64
+                    let p3 = s3
+                    while p3 < n && is_ascii_digit(raw.byte(p3)) { p3 += 1u64 }
+                    if p3 > s3 {
+                        let parsed: Option<(u64, u64, u64)> = try {
+                            let maj = std.num.parse_u64(raw[i..p1])?
+                            let min = std.num.parse_u64(raw[s2..p2])?
+                            let pat = std.num.parse_u64(raw[s3..p3])?
+                            Option.Some((maj, min, pat))
+                        } catch {
+                            _ => Option.None,
+                        }
+                        if parsed is .Some(v) {
+                            return Option.Some(v)
+                        }
+                    }
+                }
+            }
+            i = p1
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+pub fn is_leak_free_axe_version(raw: str) -> bool {
+    match parse_axe_semver(raw) {
+        .Some((major, minor, _)) => major > 2u64 || (major == 2u64 && minor >= 3u64),
+        .None => false,
+    }
+}
+
+pub fn detect_axe_version() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(axe) = find_axe_binary() else { return Option.None }
+    let cmd = std.sys.command(axe.clone())
+    cmd.timeout_ns = AXE_VERSION_TIMEOUT_NS
+    std.sys.arg(mut cmd, "--version")
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let cli_ver: Option<str> = match run_res {
+        .Ok(out) => {
+            if exit_is_success(out.status) {
+                let trimmed = out.stdout.trim()
+                if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+            } else {
+                Option.None
+            }
+        },
+        .Err(_) => Option.None,
+    }
+    if cli_ver is .Some(v) {
+        if parse_axe_semver(v).is_some() {
+            return Option.Some(v.clone())
+        }
+    }
+    // Fallback for tagless fork builds installed by scripts/build-axe.sh: read sibling VERSION stamp.
+    let dir = std.path.parent(axe) catch { std.NotFound { .. } => "" }
+    if !dir.is_empty() {
+        let stamp_path = std.path.join(dir, "VERSION")
+        let stamp_res: Option<str> = try std.sys.Fs.read_text(stamp_path)
+        if stamp_res is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return Option.Some(trimmed)
+            }
+        }
+    }
+    cli_ver
+}
 
 pub fn stream_recycle_frame_limit() -> u64 needs { std.sys.Env } {
     if std.sys.Env.var("SEKANS_AXE_RECYCLE_FRAMES") is .Some(raw) {
@@ -1044,6 +1171,24 @@ pub fn stream_recycle_frame_limit() -> u64 needs { std.sys.Env } {
         if parsed > 0u64 { return parsed }
     }
     AXE_STREAM_RECYCLE_FRAMES
+}
+
+pub fn stream_recycle_policy() -> StreamRecyclePolicy needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("SEKANS_AXE_RECYCLE_FRAMES") is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+        if parsed > 0u64 {
+            return StreamRecyclePolicy { max_frames: parsed, max_ns: AXE_STREAM_RECYCLE_NS }
+        }
+    }
+    if detect_axe_version() is .Some(ver) {
+        if is_leak_free_axe_version(ver) {
+            return StreamRecyclePolicy {
+                max_frames: AXE_STREAM_RECYCLE_FRAMES_MODERN,
+                max_ns: AXE_STREAM_RECYCLE_NS_MODERN,
+            }
+        }
+    }
+    StreamRecyclePolicy { max_frames: AXE_STREAM_RECYCLE_FRAMES, max_ns: AXE_STREAM_RECYCLE_NS }
 }
 
 @derive(Copy, std.Eq, std.Show)

@@ -51,7 +51,21 @@ function resolveBinary() {
     }
   }
 
-  // Fallback: build release binary once if Cargo.toml is present
+  // Fallback: build Blood release binary if blood toolchain is present
+  const bloodDir = join(pkgRoot, "blood");
+  const bloodCmd = process.env.BLOOD_BIN || join(process.env.HOME || "", ".blood", "bin", `blood${ext}`);
+  if (existsSync(bloodDir) && existsSync(bloodCmd)) {
+    console.error("[sekans] Local binary not found — building with `blood build --release`…");
+    const build = spawnSync(bloodCmd, ["build", "--release", "-o", `sekans${ext}`], {
+      cwd: bloodDir,
+      stdio: "inherit",
+    });
+    if (build.status === 0 && existsSync(bloodBin)) {
+      return bloodBin;
+    }
+  }
+
+  // Legacy fallback: build Rust release binary if Cargo.toml is present
   if (existsSync(join(pkgRoot, "Cargo.toml"))) {
     console.error("[sekans] Local binary not found — building with `cargo build --release`…");
     const build = spawnSync("cargo", ["build", "--release"], {
@@ -64,16 +78,23 @@ function resolveBinary() {
   }
 
   console.error(
-    "[sekans] Executable binary not found. Please run `cargo build --release` or `cargo install --path .`."
+    "[sekans] Executable binary not found. Please build `blood/sekans` with `blood build --release`."
   );
   process.exit(1);
 }
 
 const bin = resolveBinary();
+const childEnv = { ...process.env };
+if (!childEnv.SEKANS_LIBEXEC_DIR) {
+  const inTreeLibexec = join(pkgRoot, "blood", "libexec");
+  if (existsSync(join(inTreeLibexec, "axe", "axe"))) {
+    childEnv.SEKANS_LIBEXEC_DIR = inTreeLibexec;
+  }
+}
 const res = spawnSync(bin, process.argv.slice(2), {
   cwd: process.cwd(),
   stdio: "inherit",
-  env: process.env,
+  env: childEnv,
 });
 
 if (res.error) {

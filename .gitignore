@@ -3,6 +3,7 @@
 .build/
 .swiftpm/
 /blood/.blood/
+/blood/libexec/
 /blood/sekans
 *.swp
 .DS_Store

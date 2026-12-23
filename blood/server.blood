@@ -1724,7 +1724,7 @@ priv enum AxeSessionOutcome {
 }
 
 priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams,
-    gen: u64, stop: std.sync.Atomic<bool>, frame_limit: u64) -> AxeSessionOutcome
+    gen: u64, stop: std.sync.Atomic<bool>, policy: sekans.ios.StreamRecyclePolicy) -> AxeSessionOutcome
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let child = sekans.ios.spawn_mjpeg_child(udid, params) catch {
         sekans.util.SekansError { message } => return AxeSessionOutcome.Error { emitted: 0u64, message }
@@ -1737,7 +1737,7 @@ priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.
     let buf = std.bytes.Bytes.with_capacity(65536u64)
     let emitted: u64 = 0u64
     while !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
-        if emitted >= frame_limit || (emitted > 0u64 && std.sys.Clock.now() - started >= sekans.ios.AXE_STREAM_RECYCLE_NS) {
+        if emitted >= policy.max_frames || (emitted > 0u64 && std.sys.Clock.now() - started >= policy.max_ns) {
             return AxeSessionOutcome.Recycle { emitted }
         }
         // Drain AXe diagnostics to prevent a full stderr pipe blocking video.
@@ -1772,7 +1772,7 @@ priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.
                 if !video_producer_publish(hub, udid, gen, move chunk) {
                     return AxeSessionOutcome.Idle { emitted }
                 }
-                if emitted >= frame_limit {
+                if emitted >= policy.max_frames {
                     hit_limit = true
                     break
                 }
@@ -1793,10 +1793,10 @@ priv fn produce_video(hub: Shared<Mutex<VideoHub>>, signals: std.sync.Channel<St
     needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     defer { let _ = signals.try_send(.Finished { id: key }) }
     let .Some((udid, params)) = video_slot_config(hub, slot_id, gen) else { return }
-    let frame_limit = sekans.ios.stream_recycle_frame_limit()
+    let policy = sekans.ios.stream_recycle_policy()
     let total_frames: u64 = 0u64
     while !stop.load(.Acquire) {
-        match run_axe_session(hub, udid, params, gen, stop, frame_limit) {
+        match run_axe_session(hub, udid, params, gen, stop, policy) {
             .Recycle { emitted } => {
                 total_frames += emitted
                 if !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {

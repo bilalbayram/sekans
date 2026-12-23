@@ -1042,3 +1042,99 @@ fi
         assert elapsed_ns < 1_500_000_000u64
     }
 }
+
+test "find_axe_binary prefers SEKANS_AXE_BIN, managed sidecars, then PATH and Homebrew" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/opt/homebrew/bin")?
+        std.sys.write_text("/opt/homebrew/bin/axe", "")?
+        assert find_axe_binary() == Option.Some("/opt/homebrew/bin/axe")
+
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/axe", "")?
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+        assert find_axe_binary() == Option.Some("/usr/bin/axe")
+
+        std.sys.Fs.make_dir_all("/home/u/.sekans/axe")?
+        std.sys.write_text("/home/u/.sekans/axe/axe", "")?
+        std.sys.Env.Test.set("HOME", "/home/u")
+        assert find_axe_binary() == Option.Some("/home/u/.sekans/axe/axe")
+
+        std.sys.Fs.make_dir_all("/home/u/.local/share/sekans/axe")?
+        std.sys.write_text("/home/u/.local/share/sekans/axe/axe", "")?
+        assert find_axe_binary() == Option.Some("/home/u/.local/share/sekans/axe/axe")
+
+        std.sys.Fs.make_dir_all("/xdg/sekans/axe")?
+        std.sys.write_text("/xdg/sekans/axe/axe", "")?
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg")
+        assert find_axe_binary() == Option.Some("/xdg/sekans/axe/axe")
+
+        std.sys.Fs.make_dir_all("/pkg/libexec/axe")?
+        std.sys.write_text("/pkg/libexec/axe/axe", "")?
+        std.sys.Env.Test.set("SEKANS_LIBEXEC_DIR", "/pkg/libexec")
+        assert find_axe_binary() == Option.Some("/pkg/libexec/axe/axe")
+
+        std.sys.write_text("/custom-axe", "")?
+        std.sys.Env.Test.set("SEKANS_AXE_BIN", " /custom-axe ")
+        assert find_axe_binary() == Option.Some("/custom-axe")
+    }
+}
+
+test "parse_axe_semver and stream_recycle_policy distinguish leak-free AXe >= 2.3.0" {
+    assert parse_axe_semver("v2.3.0-1-g3e6ad07") == Option.Some((2u64, 3u64, 0u64))
+    assert parse_axe_semver("AXe v2.0.4\n") == Option.Some((2u64, 0u64, 4u64))
+    assert parse_axe_semver("3.1.2+local") == Option.Some((3u64, 1u64, 2u64))
+    assert parse_axe_semver("unknown") == Option.None
+
+    assert is_leak_free_axe_version("v2.3.0-1-g3e6ad07")
+    assert is_leak_free_axe_version("2.3.0")
+    assert is_leak_free_axe_version("v3.0.0")
+    assert !is_leak_free_axe_version("v2.0.4")
+    assert !is_leak_free_axe_version("v2.2.9")
+    assert !is_leak_free_axe_version("v1.9.0")
+    assert !is_leak_free_axe_version("")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-axe-ver-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let axe = tmp.join("axe")?
+
+        write_test_exec(axe, "#!/bin/sh\necho 'v2.3.0-1-g3e6ad07'\n")?
+        let env_modern = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env_modern) } {
+            let pol = stream_recycle_policy()
+            assert pol.max_frames == AXE_STREAM_RECYCLE_FRAMES_MODERN
+            assert pol.max_ns == AXE_STREAM_RECYCLE_NS_MODERN
+        }
+
+        // Explicit env override still wins even on modern AXe
+        let env_override = std.sys.EnvMap.from([
+            ("SEKANS_AXE_BIN", axe.clone()),
+            ("SEKANS_AXE_RECYCLE_FRAMES", "12"),
+        ])?
+        provide { std.sys.Env.Fixed(move env_override) } {
+            let pol = stream_recycle_policy()
+            assert pol.max_frames == 12u64
+            assert pol.max_ns == AXE_STREAM_RECYCLE_NS
+        }
+
+        // Older AXe < 2.3.0 keeps the defensive 60-frame / 15s safeguard
+        write_test_exec(axe, "#!/bin/sh\necho 'v2.0.4'\n")?
+        let env_old = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env_old) } {
+            let pol = stream_recycle_policy()
+            assert pol.max_frames == AXE_STREAM_RECYCLE_FRAMES
+            assert pol.max_ns == AXE_STREAM_RECYCLE_NS
+        }
+
+        // Tagless fork build (bare git SHA) falls back to sibling VERSION stamp
+        write_test_exec(axe, "#!/bin/sh\necho '3e6ad07'\n")?
+        let ver_stamp = tmp.join("VERSION")?
+        std.sys.write_text(ver_stamp, "v2.3.0-sekans-3e6ad07\n")?
+        let env_stamp = std.sys.EnvMap.from([("SEKANS_AXE_BIN", axe.clone())])?
+        provide { std.sys.Env.Fixed(move env_stamp) } {
+            let pol = stream_recycle_policy()
+            assert pol.max_frames == AXE_STREAM_RECYCLE_FRAMES_MODERN
+            assert pol.max_ns == AXE_STREAM_RECYCLE_NS_MODERN
+        }
+    }
+}
