@@ -3394,10 +3394,17 @@ function stopIosStream() {
 
 window.addEventListener("beforeunload", stopIosStream);
 window.addEventListener("pagehide", stopIosStream);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopIosStream();
+  } else {
+    startIosStream(true);
+  }
+});
 
 function startIosStream(forceReconnect = false) {
   const s = curScreen();
-  if (!s || !isIosScreen(s) || mode !== "sequence") return;
+  if (!s || !isIosScreen(s) || mode !== "sequence" || document.hidden) return;
   const target = s.target;
   const targetObj = getTarget(target);
   const udid = targetObj?.udid || "";
@@ -3410,7 +3417,7 @@ function startIosStream(forceReconnect = false) {
   const statusEl = document.getElementById("iosStreamStatus");
   const img = document.getElementById("iosStream");
   statusEl.classList.remove("on");
-  const qs = new URLSearchParams({ fps: "20", quality: "75", scale: "0.5", t: String(Date.now()) });
+  const qs = new URLSearchParams({ fps: "10", quality: "75", scale: "0.5", t: String(Date.now()) });
   if (udid) qs.set("udid", udid);
   img.onload = () => {
     statusEl.classList.remove("on");

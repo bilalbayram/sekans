@@ -881,6 +881,19 @@ pub fn get_display_size(udid: str) -> DisplayInfo needs { std.sys.Env, std.sys.F
 // Raw MJPEG frame parser (cancel-safe) & stream builder
 // =========================================================================
 
+/// Recycle long-lived `axe stream-video` children periodically to bound upstream
+/// CoreGraphics/CGImage memory accumulation inside `axe` (~6 MB/frame in AXe v2.x).
+pub const AXE_STREAM_RECYCLE_FRAMES: u64 = 60u64
+pub const AXE_STREAM_RECYCLE_NS: u64 = 15000000000u64
+
+pub fn stream_recycle_frame_limit() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("SEKANS_AXE_RECYCLE_FRAMES") is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+        if parsed > 0u64 { return parsed }
+    }
+    AXE_STREAM_RECYCLE_FRAMES
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub struct StreamParams {
     pub fps: u8,

@@ -1272,21 +1272,163 @@ priv fn video_head(fd: std.os.Fd, req: HttpRequest, port: u16)
     write_head(fd, res, true)?
 }
 
-priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    req: HttpRequest, port: u16, target: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { HttpResponse, sekans.util.SekansError } {
-    let q = parse_query_params(req.query)
-    let params = sekans.ios.clamp_stream_params(byte_param(q, "fps")?, byte_param(q, "quality")?, float_param(q, "scale")?)
-    let .Some(udid) = resolve_udid(shared, target, q.lookup("udid")) else { fail no_device() }
-    if req.method == "HEAD" { video_head(fd, req, port)?; return }
-    let child = sekans.ios.spawn_mjpeg_child(udid, params) catch { sekans.util.SekansError { message } => fail error_json(502, message) }
+priv struct VideoSlot {
+    udid: str,
+    params: sekans.ios.StreamParams,
+    subscribers: u64,
+    frame_seq: u64,
+    latest_chunk: Vec<u8>,
+    last_error: Option<str>,
+    running: bool,
+    generation: u64,
+}
+
+priv struct VideoHub {
+    slots: Vec<VideoSlot>,
+}
+
+priv enum VideoPoll {
+    Frame { seq: u64, chunk: Vec<u8> },
+    Waiting,
+    Closed { err: Option<str> },
+}
+
+priv fn video_subscribe(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams) -> (u64, u64, u64, bool) {
+    Shared.with_mutex(hub) { mut h =>
+        for i in 0..h.slots.len() {
+            if h.slots[i].udid == udid {
+                h.slots[i].subscribers += 1u64
+                if !h.slots[i].running {
+                    h.slots[i].params = params
+                    h.slots[i].running = true
+                    h.slots[i].last_error = Option.None
+                    h.slots[i].latest_chunk = []
+                    h.slots[i].generation += 1u64
+                    return (i, h.slots[i].generation, h.slots[i].frame_seq, true)
+                }
+                let seen = if h.slots[i].frame_seq > 0u64 && !h.slots[i].latest_chunk.is_empty() {
+                    h.slots[i].frame_seq - 1u64
+                } else {
+                    h.slots[i].frame_seq
+                }
+                return (i, h.slots[i].generation, seen, false)
+            }
+        }
+        let idx = h.slots.len()
+        h.slots.push(VideoSlot {
+            udid: udid.clone(),
+            params,
+            subscribers: 1u64,
+            frame_seq: 0u64,
+            latest_chunk: [],
+            last_error: Option.None,
+            running: true,
+            generation: 1u64,
+        })
+        (idx, 1u64, 0u64, true)
+    }
+}
+
+priv fn video_slot_config(hub: Shared<Mutex<VideoHub>>, slot_id: u64, gen: u64) -> Option<(str, sekans.ios.StreamParams)> {
+    Shared.with_mutex(hub) { mut h =>
+        if slot_id < h.slots.len() && h.slots[slot_id].generation == gen && h.slots[slot_id].running {
+            return Option.Some((h.slots[slot_id].udid.clone(), h.slots[slot_id].params))
+        }
+        Option.None
+    }
+}
+
+priv fn video_unsubscribe(hub: Shared<Mutex<VideoHub>>, udid: str) {
+    Shared.with_mutex(hub) { mut h =>
+        for slot in mut h.slots {
+            if slot.udid == udid && slot.subscribers > 0u64 {
+                slot.subscribers -= 1u64
+                return
+            }
+        }
+    }
+}
+
+priv fn video_poll(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64, last_seq: u64) -> VideoPoll {
+    Shared.with_mutex(hub) { mut h =>
+        for slot in h.slots {
+            if slot.udid == udid {
+                if slot.frame_seq > last_seq && !slot.latest_chunk.is_empty() {
+                    return VideoPoll.Frame { seq: slot.frame_seq, chunk: slot.latest_chunk.clone() }
+                }
+                if !slot.running || slot.generation != gen {
+                    return VideoPoll.Closed { err: slot.last_error.clone() }
+                }
+                return VideoPoll.Waiting
+            }
+        }
+        VideoPoll.Closed { err: Option.None }
+    }
+}
+
+priv fn video_producer_active(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64) -> bool {
+    Shared.with_mutex(hub) { mut h =>
+        for slot in h.slots {
+            if slot.udid == udid {
+                return slot.generation == gen && slot.running && slot.subscribers > 0u64
+            }
+        }
+        false
+    }
+}
+
+priv fn video_producer_publish(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64, move chunk: Vec<u8>) -> bool {
+    Shared.with_mutex(hub) { mut h =>
+        for slot in mut h.slots {
+            if slot.udid == udid {
+                if slot.generation != gen || !slot.running { return false }
+                slot.frame_seq += 1u64
+                slot.latest_chunk = move chunk
+                return slot.subscribers > 0u64
+            }
+        }
+        false
+    }
+}
+
+/// Finalizes a producer under the hub lock. Returns `true` if a new subscriber
+/// arrived during shutdown of a clean idle exit so the producer should restart
+/// instead of stranding the subscriber.
+priv fn video_producer_finish(hub: Shared<Mutex<VideoHub>>, udid: str, gen: u64,
+    err: Option<str>, force_stop: bool) -> bool {
+    Shared.with_mutex(hub) { mut h =>
+        for slot in mut h.slots {
+            if slot.udid == udid && slot.generation == gen {
+                if !force_stop && err.is_none() && slot.subscribers > 0u64 {
+                    return true
+                }
+                slot.running = false
+                slot.last_error = err.clone()
+                slot.latest_chunk = []
+                return false
+            }
+        }
+        false
+    }
+}
+
+priv fn run_axe_session(hub: Shared<Mutex<VideoHub>>, udid: str, params: sekans.ios.StreamParams,
+    gen: u64, stop: std.sync.Atomic<bool>, frame_limit: u64, had_frames: bool) -> (bool, u64, Option<str>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let child = sekans.ios.spawn_mjpeg_child(udid, params) catch {
+        sekans.util.SekansError { message } => return (false, 0u64, Option.Some(message))
+    }
     defer std.sys.IoChild.abort(move child)
     let reader = sekans.ios.RawFrameReader.new()
     let started = std.sys.Clock.now()
-    let sent = false
     let stderr = std.bytes.Bytes.new()
     let stderr_open = true
     let buf = std.bytes.Bytes.new()
-    while !stop.load(.Acquire) && !disconnected(fd) {
+    let emitted: u64 = 0u64
+    while !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
+        if emitted >= frame_limit || (emitted > 0u64 && std.sys.Clock.now() - started >= sekans.ios.AXE_STREAM_RECYCLE_NS) {
+            return (true, emitted, Option.None)
+        }
         // Drain AXe diagnostics to prevent a full stderr pipe blocking video.
         if stderr_open {
             stderr.clear()
@@ -1295,37 +1437,104 @@ priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop
                 std.sys.IoError { .. } => false,
             }
         }
-        // Check the absolute startup deadline and peer after every pipe read,
-        // even if AXe trickles out a partial frame without ever going idle.
         buf.clear()
         let read: Option<u64> = try { Option.Some(child.read_stdout_within(mut buf, 25000000)?) } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => {
-                if sent || std.sys.Clock.now() - started < 1500000000 { continue }
-                Option.None
-            },
+            std.sys.IoError { kind: .TimedOut, .. } => Option.None,
             std.sys.IoError { kind, .. } => {
-                if sent { return }
-                fail error_json(502, "Failed reading AXe stream: ${kind.message()}")
+                if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
+                return (false, emitted, Option.Some("Failed reading AXe stream: ${kind.message()}"))
             },
         }
         if read == Option.Some(0u64) {
-            if sent { return }
-            fail error_json(502, "AXe exited before the first video frame")
+            if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
+            return (false, emitted, Option.Some("AXe exited before the first video frame"))
         }
-        let frames = reader.feed(buf.view_of()) catch {
-            sekans.util.SekansError { message } => {
-                if sent { return }
-                fail error_json(502, message)
+        if read is .Some(_) {
+            let frames = reader.feed(buf.view_of()) catch {
+                sekans.util.SekansError { message } => {
+                    if had_frames || emitted > 0u64 { return (false, emitted, Option.None) }
+                    return (false, emitted, Option.Some(message))
+                }
+            }
+            for data in frames {
+                let chunk = sekans.ios.build_mjpeg_chunk(data.view_of())
+                emitted += 1u64
+                if !video_producer_publish(hub, udid, gen, move chunk) {
+                    return (false, emitted, Option.None)
+                }
+                if emitted >= frame_limit {
+                    return (true, emitted, Option.None)
+                }
             }
         }
-        if !sent {
-            if frames.is_empty() && std.sys.Clock.now() - started < 1500000000 { continue }
-            video_head(fd, req, port)?
-            sent = true
+    }
+    (false, emitted, Option.None)
+}
+
+priv fn produce_video(hub: Shared<Mutex<VideoHub>>, signals: std.sync.Channel<StreamEvent>, key: u64,
+    slot_id: u64, gen: u64, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    defer { let _ = signals.try_send(.Finished { id: key }) }
+    let .Some((udid, params)) = video_slot_config(hub, slot_id, gen) else { return }
+    let frame_limit = sekans.ios.stream_recycle_frame_limit()
+    let total_frames: u64 = 0u64
+    while !stop.load(.Acquire) {
+        let (recycle, emitted, err) = run_axe_session(hub, udid, params, gen, stop, frame_limit, total_frames > 0u64)
+        total_frames += emitted
+        if err is .Some(msg) {
+            let _ = video_producer_finish(hub, udid, gen, Option.Some(msg), true)
+            return
         }
-        for data in frames {
-            let chunk = sekans.ios.build_mjpeg_chunk(data.view_of())
-            send_bytes(fd, chunk.view_of())?
+        if recycle && !stop.load(.Acquire) && video_producer_active(hub, udid, gen) {
+            continue
+        }
+        let exited_on_eof = emitted == 0u64 && total_frames > 0u64
+        let keep_going = video_producer_finish(hub, udid, gen, Option.None, stop.load(.Acquire) || exited_on_eof)
+        if !keep_going { return }
+    }
+    let _ = video_producer_finish(hub, udid, gen, Option.None, true)
+}
+
+priv fn video(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
+    video_hub: Shared<Mutex<VideoHub>>, signals: std.sync.Channel<StreamEvent>,
+    stop: std.sync.Atomic<bool>, req: HttpRequest, port: u16, target: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process }
+    fails { HttpResponse, sekans.util.SekansError } {
+    let q = parse_query_params(req.query)
+    let params = sekans.ios.clamp_stream_params(byte_param(q, "fps")?, byte_param(q, "quality")?, float_param(q, "scale")?)
+    let .Some(udid) = resolve_udid(shared, target, q.lookup("udid")) else { fail no_device() }
+    if req.method == "HEAD" { video_head(fd, req, port)?; return }
+    let (slot_id, gen, last_seq, start_producer) = video_subscribe(video_hub, udid.clone(), params)
+    defer video_unsubscribe(video_hub, udid)
+    if start_producer {
+        if signals.try_send(.StartVideo { slot_id, gen }) is .Err(_) {
+            let _ = video_producer_finish(video_hub, udid, gen, Option.Some("Stream manager unavailable"), true)
+            fail error_json(502, "Stream manager unavailable")
+        }
+    }
+    let started = std.sys.Clock.now()
+    let sent = false
+    while !stop.load(.Acquire) && !disconnected(fd) {
+        match video_poll(video_hub, udid, gen, last_seq) {
+            .Frame { seq, chunk } => {
+                last_seq = seq
+                if !sent {
+                    video_head(fd, req, port)?
+                    sent = true
+                }
+                send_bytes(fd, chunk.view_of())?
+            },
+            .Closed { err } => {
+                if sent { return }
+                fail error_json(502, err ?? "AXe exited before the first video frame")
+            },
+            .Waiting => {
+                if !sent && std.sys.Clock.now() - started >= 1500000000 {
+                    video_head(fd, req, port)?
+                    sent = true
+                }
+                std.sys.Clock.sleep(std.time.millis(15))
+            },
         }
     }
 }
@@ -1334,7 +1543,11 @@ priv linear struct StreamJob {
     fd: std.os.Fd, req: HttpRequest, extra: std.bytes.Bytes, route: Route, id: str, port: u16,
 }
 
-priv enum StreamEvent { Start, Finished { id: u64 } }
+priv enum StreamEvent {
+    Start,
+    StartVideo { slot_id: u64, gen: u64 },
+    Finished { id: u64 },
+}
 
 priv linear struct ActiveStream {
     id: u64,
@@ -1360,7 +1573,8 @@ priv fn close_job(move job: StreamJob) needs { std.sys.Net } {
 }
 
 priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
-    shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>, key: u64)
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, video_hub: Shared<Mutex<VideoHub>>,
+    stop: std.sync.Atomic<bool>, key: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
     defer { let _ = signals.try_send(.Finished { id: key }) }
     let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
@@ -1371,7 +1585,7 @@ priv fn serve_stream(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channe
         match route {
             .Events => events(fd, shared, stop, req, port)?,
             .Bridge => bridge(fd, shared, stop, req, port, mut extra)?,
-            .Stream => video(fd, shared, stop, req, port, id)?,
+            .Stream => video(fd, shared, video_hub, signals, stop, req, port, id)?,
             _ => (),
         }
     } catch {
@@ -1400,7 +1614,8 @@ priv fn reap_stream(mut active: Vec<ActiveStream>, id: u64) needs { std.tasks.Ta
 // The channel owns the linear socket until a scoped task receives it. Reap on
 // completion even when no further requests arrive.
 priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
-    shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>)
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, video_hub: Shared<Mutex<VideoHub>>,
+    stop: std.sync.Atomic<bool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.tasks.Tasks } {
     let active = Vec.new_linear<ActiveStream>()
     let next: u64 = 0
@@ -1411,7 +1626,13 @@ priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Chan
                 .Start => {
                     let key = next
                     next += 1
-                    let task = fork { serve_stream(jobs, signals, shared, stop, key) }
+                    let task = fork { serve_stream(jobs, signals, shared, video_hub, stop, key) }
+                    active.push_linear(ActiveStream { id: key, task: move task })
+                },
+                .StartVideo { slot_id, gen } => {
+                    let key = next
+                    next += 1
+                    let task = fork { produce_video(video_hub, signals, key, slot_id, gen, stop) }
                     active.push_linear(ActiveStream { id: key, task: move task })
                 },
                 .Finished { id } => reap_stream(mut active, id),
@@ -1501,6 +1722,8 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
     let queue = std.sync.Channel.new<std.os.Fd>(32)
     let jobs = std.sync.Channel.unbounded<StreamJob>()
     let signals = std.sync.Channel.unbounded<StreamEvent>()
+    let video_hub = Shared.new_mutex(VideoHub { slots: [] })
+    defer Shared.release_mutex(move video_hub)
     // SystemEnv is not shareable across forked workers. Freeze the injected
     // environment once, including any test overrides, before starting them.
     let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), std.sys.Env.vars_bytes()) catch {
@@ -1513,7 +1736,7 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
                 let t = fork { watch_target(shared_core, watchers.targets[i], stop) }
                 tasks.push_linear(move t)
             }
-            let manager = fork { manage_streams(jobs, signals, shared_core, stop) }
+            let manager = fork { manage_streams(jobs, signals, shared_core, video_hub, stop) }
             for _ in 0..16u64 {
                 let t = fork { worker(queue, shared_core, stop, jobs, signals, watchers) }
                 tasks.push_linear(move t)
