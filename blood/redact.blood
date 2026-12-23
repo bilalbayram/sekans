@@ -1,0 +1,1576 @@
+namespace sekans.redact
+
+// Delimiters are ASCII. Advance by a whole scalar wherever a later operation
+// can slice the input or inspect Unicode whitespace.
+priv fn at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn before(s: str, i: u64) -> u8 {
+    if i > 0 { s.byte(i - 1) } else { 0 }
+}
+
+priv fn step(s: str, i: u64) -> u64 {
+    if s.byte(i) < 128 { 1 } else { std.text.decode_char(s, i).len }
+}
+
+priv fn past_escape(s: str, i: u64) -> u64 {
+    if i + 1 < s.len() { i + 1 + step(s, i + 1) } else { i + 1 }
+}
+
+priv fn run_end(s: str, start: u64, b: u8) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) == b { i += 1 }
+    i
+}
+
+priv fn finish(move out: std.bytes.Bytes) -> str {
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => "[REDACTED]" }
+}
+
+priv fn own_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(s)
+    finish(move out)
+}
+
+priv fn alpha(b: u8) -> bool { std.text.is_ascii_alpha(b) }
+priv fn alnum(b: u8) -> bool { std.text.is_ascii_alnum(b) }
+priv fn digit(b: u8) -> bool { std.text.is_ascii_digit(b) }
+priv fn word(b: u8) -> bool { alnum(b) || b == '_' }
+priv fn ident(b: u8) -> bool { word(b) || b == '-' }
+priv fn route_char(b: u8) -> bool { ident(b) || b == '.' || b == '~' }
+priv fn scheme_char(b: u8) -> bool { alnum(b) || b is '+' | '-' | '.' }
+priv fn quote(b: u8) -> bool { b is '"' | '\'' }
+priv fn quoted(b: u8) -> bool { quote(b) || b == '`' }
+priv fn separator(b: u8) -> bool { b is '=' | ':' }
+priv fn comma(b: u8) -> bool { b is ',' | ';' }
+priv fn query(b: u8) -> bool { b is '?' | '#' }
+priv fn line_end(b: u8) -> bool { b is '\r' | '\n' }
+priv fn space(b: u8) -> bool { b is ' ' | '\t' }
+priv fn hard_break(b: u8) -> bool { b >= 10 && b <= 13 }
+priv fn ascii_ws(b: u8) -> bool { space(b) || hard_break(b) }
+
+// Rust White_Space plus ECMAScript's BOM. Dedicated URL trim excludes BOM.
+priv fn whitespace(s: str, i: u64, horizontal: bool, bom: bool) -> bool {
+    if i >= s.len() { return false }
+    let b = s.byte(i)
+    if b < 128 { return ascii_ws(b) && !(horizontal && line_end(b)) }
+    let c: u32 = std.text.decode_char(s, i).c
+    c is 0x85 | 0xa0 | 0x1680 | 0x202f | 0x205f | 0x3000
+        || (c >= 0x2000 && c <= 0x200a)
+        || (!horizontal && (c is 0x2028 | 0x2029))
+        || (bom && c == 0xfeff)
+}
+
+priv fn ws(s: str, i: u64) -> bool { whitespace(s, i, false, true) }
+priv fn hws(s: str, i: u64) -> bool { whitespace(s, i, true, true) }
+
+priv fn skip_horizontal(s: str, start: u64) -> u64 {
+    let i = start
+    while hws(s, i) { i += step(s, i) }
+    i
+}
+
+priv fn skip_ws(s: str, start: u64, escaped: bool) -> u64 {
+    let i = start
+    while i < s.len() {
+        if ws(s, i) {
+            i += step(s, i)
+        } else if escaped && s.byte(i) == '\\' {
+            let end = run_end(s, i, '\\')
+            if !(at(s, end) is 'n' | 'r' | 't') { break }
+            i = end + 1
+        } else { break }
+    }
+    i
+}
+
+priv fn trim_ws(s: str, start: u64, end: u64, horizontal: bool) -> u64 {
+    let i = end
+    while i > start {
+        let prev = s.floor_char_boundary(i - 1)
+        if !whitespace(s, prev, horizontal, true) { break }
+        i = prev
+    }
+    i
+}
+
+priv fn scheme_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && scheme_char(s.byte(i)) { i += 1 }
+    i
+}
+
+priv fn slash(b: u8) -> bool { b is '/' | '\\' }
+
+/// Strip userinfo, query and fragment from a URL field. Only browser special
+/// schemes accept a single slash. Mixed and redundant slashes are canonicalized.
+pub fn sanitize_url(raw: str) -> str {
+    let start: u64 = 0
+    let end = raw.len()
+    while whitespace(raw, start, false, false) { start += step(raw, start) }
+    while end > start {
+        let prev = raw.floor_char_boundary(end - 1)
+        if !whitespace(raw, prev, false, false) { break }
+        end = prev
+    }
+    for i in start..end {
+        if query(raw.byte(i)) {
+            end = i
+            break
+        }
+    }
+    let s: view str = raw[start..end]
+    let prefix: u64 = 0
+    let single = false
+    if alpha(at(s, 0)) {
+        let colon = scheme_end(s, 0)
+        if at(s, colon) != ':' { return s.to_owned() }
+        prefix = colon + 1
+        let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+        single = scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+    }
+    if !slash(at(s, prefix)) || (!single && !slash(at(s, prefix + 1))) { return s.to_owned() }
+    let i = prefix
+    while slash(at(s, i)) { i += 1 }
+    let host = i
+    while i < s.len() && !slash(s.byte(i)) {
+        if s.byte(i) == '@' { host = i + 1 }
+        i += 1
+    }
+    "${s[0..prefix]}//${s[host..s.len()]}"
+}
+
+@derive(Copy, Eq)
+priv enum Field { Ordinary, Sensitive, Header }
+
+priv fn classify(key: str) -> Field {
+    let buf = std.bytes.Bytes.with_capacity(key.len())
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if alnum(b) { buf.push_byte(std.text.ascii_lower(b)) }
+    }
+    let k = finish(move buf)
+    if k.contains("authorization") || k.contains("authheader") || k.contains("cookie") {
+        return .Header
+    }
+    if k.contains("password") || k.contains("passwd") || k.contains("passphrase")
+        || k.contains("secret") || k.contains("token") || k.contains("apikey")
+        || k.contains("accesskey") || k.contains("clientkey") || k.contains("masterkey")
+        || k.contains("signingkey") || k.contains("encryptionkey") || k.contains("sshkey")
+        || k.contains("sessionid") || k.contains("sessionkey") || k.contains("authkey")
+        || k.contains("privatekey") || k.contains("credential") {
+        return .Sensitive
+    }
+    .Ordinary
+}
+
+pub fn is_sensitive_field_key(key: str) -> bool {
+    classify(key) != .Ordinary
+}
+
+// Assignment keys in incomplete JSON and JavaScript may use non-JSON escapes.
+// Decode for classification only. Leave the spelling in the log untouched.
+priv fn hex_code(s: str, start: u64, end: u64) -> Option<u32> {
+    if end > s.len() || end == start { return .None }
+    let value: u32 = 0
+    for i in start..end {
+        let .Some(d) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        value = value * 16 + d.to_u32()
+        if value > 0x10ffff { return .None }
+    }
+    .Some(value)
+}
+
+priv fn key_escape(s: str, i: u64) -> Option<(u32, u64)> {
+    let kind = std.text.ascii_lower(at(s, i + 1))
+    if kind != 'x' && kind != 'u' { return .None }
+    if kind == 'u' && at(s, i + 2) == '{' {
+        let end = i + 3
+        while std.text.is_ascii_hexdigit(at(s, end)) { end += 1 }
+        if at(s, end) != '}' { return .None }
+        let .Some(c) = hex_code(s, i + 3, end) else { return .None }
+        if c >= 0xd800 && c <= 0xdfff { return .None }
+        return .Some((c, end + 1))
+    }
+    let end = if kind == 'x' { i + 4 } else { i + 6 }
+    let .Some(c) = hex_code(s, i + 2, end) else { return .None }
+    .Some((c, end))
+}
+
+priv fn key_kind(s: str, in_quotes: bool) -> Field {
+    if !s.contains("\\u") && !s.contains("\\U") && !s.contains("\\x") && !s.contains("\\X") {
+        return classify(s)
+    }
+    if in_quotes {
+        let wrapped = "\"$s\""
+        let decoded = try strict_string(wrapped, 0, wrapped.len())
+        if decoded is .Ok(value) { return classify(value) }
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' {
+            if key_escape(s, i) is .Some(found) {
+                // Only ASCII alphanumerics can survive normalization.
+                if found.0 < 128 { out.push_byte(found.0.to_u8()) }
+                i = found.1
+                continue
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    classify(finish(move out))
+}
+
+priv fn bracket_char(b: u8) -> bool {
+    ident(b) || quote(b) || b is '.' | '\\' | '{' | '}'
+}
+
+priv fn scheme_sep(s: str, i: u64) -> bool {
+    s.matches_at(i, "://") || s.matches_at(i, ":\\/\\/")
+}
+
+priv fn assignment(s: str, i: u64) -> bool {
+    separator(at(s, i)) && !scheme_sep(s, i)
+}
+
+priv fn slashes_before(s: str, start: u64, end: u64) -> u64 {
+    let i = end
+    while i > start && s.byte(i - 1) == '\\' { i -= 1 }
+    end - i
+}
+
+// When locating JSON spans, reserve the entire value for its parent assignment.
+// In particular, never split an embedded [1] away from a secret's suffix.
+priv fn preceding_key(s: str, start: u64, pos: u64) -> Field {
+    let sep = trim_ws(s, start, pos, false)
+    if sep <= start || !assignment(s, sep - 1) { return .Ordinary }
+    let end = trim_ws(s, start, sep - 1, false)
+    if end <= start { return .Ordinary }
+    let q = s.byte(end - 1)
+    if quote(q) {
+        let count = slashes_before(s, start, end - 1)
+        let escaped = count % 2 == 1
+        if escaped && (q == '\'' || count % 4 != 1) { return .Ordinary }
+        let close = if escaped { end - 1 - count } else { end - 1 }
+        let k = close
+        while k > start {
+            k -= 1
+            if line_end(s.byte(k)) { break }
+            if s.byte(k) == q {
+                let bs = slashes_before(s, start, k)
+                if (escaped && bs % 4 == 1) || (!escaped && bs % 2 == 0) {
+                    return key_kind(s[k + 1..close], true)
+                }
+            }
+        }
+        return .Ordinary
+    }
+    let k = end
+    while k > start {
+        let b = s.byte(k - 1)
+        if ident(b) || b == '.' {
+            k -= 1
+        } else if b == ']' {
+            let j = k - 1
+            while j > start {
+                let prev = s.floor_char_boundary(j - 1)
+                if !bracket_char(s.byte(prev)) && !hws(s, prev) { break }
+                j = prev
+            }
+            if j == start || s.byte(j - 1) != '[' { break }
+            k = trim_ws(s, start, j - 1, true)
+        } else { break }
+    }
+    if k == end { return .Ordinary }
+    let kind = key_kind(s[k..end], false)
+    if kind != .Ordinary { return kind }
+    let gap = trim_ws(s, start, k, true)
+    if gap < k {
+        let j = gap
+        while j > start && (ident(s.byte(j - 1)) || s.byte(j - 1) == '.') { j -= 1 }
+        if j < gap { return key_kind(s[j..end], false) }
+    }
+    .Ordinary
+}
+
+@derive(Copy)
+priv struct Key {
+    sep: u64,
+    kind: Field = .Ordinary,
+    delim: u8 = 0,
+    escaped: bool = false,
+}
+
+priv fn bare_key(s: str, start: u64) -> Key {
+    let end = start + 1
+    while end < s.len() {
+        let b = s.byte(end)
+        if ident(b) || (b == '.' && ident(at(s, end + 1))) {
+            end += 1
+        } else {
+            let open = skip_horizontal(s, end)
+            if at(s, open) != '[' { break }
+            let j = open + 1
+            while j < s.len() && (bracket_char(s.byte(j)) || hws(s, j)) { j += step(s, j) }
+            if at(s, j) != ']' { break }
+            end = j + 1
+        }
+    }
+    let sep = skip_horizontal(s, end)
+    if assignment(s, sep) {
+        let kind = key_kind(s[start..end], false)
+        if kind != .Ordinary { return Key { sep, kind } }
+    } else if sep > end && word(at(s, sep)) {
+        let j = sep + 1
+        while j < s.len() && (ident(s.byte(j)) || (s.byte(j) == '.' && alnum(at(s, j + 1)))) {
+            j += 1
+        }
+        let second = skip_horizontal(s, j)
+        if assignment(s, second) {
+            let kind = key_kind(s[start..j], false)
+            if kind != .Ordinary { return Key { sep: second, kind } }
+        }
+    }
+    // Consume an unmatched identifier once regardless of length.
+    Key { sep: end }
+}
+
+@derive(Copy)
+priv struct QuoteCache {
+    single: u64 = 0,
+    double: u64 = 0,
+    escaped: u64 = 0,
+}
+
+// After an unsuccessful escaped key, every interior \" would reach the
+// same closing quote. A suffix of an ordinary key is ordinary as long as the
+// decoder stays the same. Retry only where removing an invalid JSON escape
+// or the last Unicode/hex escape can change which decoder is used.
+priv fn escaped_retry(s: str, start: u64, end: u64) -> u64 {
+    let marker = end
+    for i in start..end {
+        if s.byte(i) == '\\' && (at(s, i + 1) is 'u' | 'U' | 'x' | 'X') { marker = i }
+    }
+    if marker == end { return end }
+    let piece = start
+    let retry = marker
+    for i in start..end {
+        if s.byte(i) != '"' { continue }
+        // A quote separates independently decodable pieces. Include the
+        // quote itself to check the parity of the preceding backslashes.
+        let wrapped = "\"${s[piece..i + 1]}\""
+        let decoded = try strict_string(wrapped, 0, wrapped.len())
+        if decoded is .Err(_) { retry = std.num.min(marker, i - 1) }
+        piece = i + 1
+    }
+    retry
+}
+
+priv fn quoted_key(s: str, start: u64, mut cache: QuoteCache) -> Key {
+    let miss = Key { sep: start + 1 }
+    let escaped = s.matches_at(start, "\\\"")
+    let q = if escaped { '"' } else { s.byte(start) }
+    if escaped {
+        if start < cache.escaped { return miss }
+    } else if !quote(q) || before(s, start) == '\\'
+        || (q == '"' && start < cache.double) || (q == '\'' && start < cache.single) {
+        return miss
+    }
+    let content = if escaped { start + 2 } else { start + 1 }
+    let k = content
+    while k < s.len() {
+        let b = s.byte(k)
+        if line_end(b) { break }
+        let end = run_end(s, k, '\\')
+        let bs = end - k
+        if bs > 0 {
+            if escaped {
+                if at(s, end) != '"' {
+                    k = end
+                    continue
+                }
+                if bs % 4 != 1 {
+                    k = end + 1
+                    continue
+                }
+            } else {
+                k = if bs % 2 == 1 && end < s.len() { end + step(s, end) } else { end }
+                continue
+            }
+        } else if b != q {
+            k += step(s, k)
+            continue
+        } else if escaped { break }
+        let sep = skip_ws(s, end + 1, escaped)
+        if separator(at(s, sep)) {
+            let kind = key_kind(s[content..k], true)
+            if kind != .Ordinary { return Key { sep, kind, delim: q, escaped } }
+            if escaped { cache.escaped = escaped_retry(s, content, k) }
+        } else if escaped {
+            cache.escaped = k
+        }
+        return miss
+    }
+    if escaped { cache.escaped = k } else if q == '"' { cache.double = k } else { cache.single = k }
+    miss
+}
+
+priv fn find_key(s: str, i: u64, mut cache: QuoteCache) -> Key {
+    let b = s.byte(i)
+    if quote(b) || b == '\\' { return quoted_key(s, i, mut cache) }
+    let prev = before(s, i)
+    if ident(b) && !ident(prev) && !(prev == '.' && i >= 2 && ident(s.byte(i - 2))) {
+        return bare_key(s, i)
+    }
+    Key { sep: i + step(s, i) }
+}
+
+// Shared endpoints for the JSON span finder and the plain assignment pass.
+priv fn header_end(s: str, start: u64) -> u64 {
+    let k = start
+    let depth: u64 = 0
+    let q: u8 = 0
+    while k < s.len() {
+        let b = s.byte(k)
+        if line_end(b) { break }
+        if q != 0 {
+            if b == '\\' {
+                k = past_escape(s, k)
+                continue
+            }
+            if b == q { q = 0 }
+        } else if quote(b) {
+            q = b
+        } else if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        k += step(s, k)
+    }
+    k
+}
+
+priv fn scalar_end(s: str, start: u64) -> u64 {
+    let i = start
+    let brackets: u64 = 0
+    let braces: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if ws(s, i) || comma(b) || (b is '&' | '"' | '`') { break }
+        if b == '[' { brackets += 1 }
+        if b == '{' { braces += 1 }
+        if b == ']' {
+            if brackets == 0 { break }
+            brackets -= 1
+        }
+        if b == '}' {
+            if braces == 0 { break }
+            braces -= 1
+        }
+        i += step(s, i)
+    }
+    i
+}
+
+priv fn quoted_end(s: str, start: u64, q: u8, escaped: bool) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            let end = run_end(s, i, '\\')
+            let bs = end - i
+            i = end
+            if escaped {
+                if at(s, end) == '"' {
+                    if bs % 2 == 0 { return end }
+                    if bs % 4 == 1 { return end + 1 }
+                    i += 1
+                }
+            } else if bs % 2 == 1 && end < s.len() {
+                i += step(s, end)
+            }
+        } else if escaped && (line_end(b) || b == '"') {
+            break
+        } else if b == q {
+            return i + 1
+        } else {
+            i += step(s, i)
+        }
+    }
+    i
+}
+
+priv fn container_end(s: str, start: u64, escaped: bool) -> u64 {
+    let open = s.byte(start)
+    let close: u8 = if open == '[' { ']' } else { '}' }
+    let depth: u64 = 1
+    let i = start + 1
+    let inside = false
+    while i < s.len() && depth > 0 {
+        let b = s.byte(i)
+        if escaped && b == '\\' {
+            let end = run_end(s, i, '\\')
+            let bs = end - i
+            i = end
+            if at(s, end) == '"' {
+                if bs % 2 == 0 { break }
+                if bs % 4 == 1 { inside = !inside }
+                i += 1
+            }
+            continue
+        }
+        if !escaped && quote(b) {
+            i = quoted_end(s, i + 1, b, false)
+            continue
+        }
+        if !inside {
+            if b == '"' { break }
+            if b == open { depth += 1 }
+            if b == close { depth -= 1 }
+        }
+        i += step(s, i)
+    }
+    while !escaped && i < s.len() {
+        let b = s.byte(i)
+        if ws(s, i) || comma(b) || quoted(b) || (b is '&' | '}' | ']') { break }
+        i += step(s, i)
+    }
+    i
+}
+
+@derive(Copy)
+priv struct ValueSpan {
+    end: u64,
+    delim: u8 = 0,
+    escaped: bool = false,
+}
+
+priv fn value_span(s: str, start: u64, key: Key, skipping: bool) -> ValueSpan {
+    let b = s.byte(start)
+    if b == '\\' {
+        let end = run_end(s, start, '\\')
+        if at(s, end) == '"' && (end - start) % 4 == 1 {
+            return ValueSpan { end: quoted_end(s, end + 1, '"', true), escaped: true }
+        }
+    }
+    if quoted(b) { return ValueSpan { end: quoted_end(s, start + 1, b, false), delim: b } }
+    if !skipping && s.matches_at(start, "[REDACTED]") {
+        let tail = start + 10
+        return ValueSpan { end: if key.kind == .Header { header_end(s, tail) } else { scalar_end(s, tail) } }
+    }
+    if b is '[' | '{' {
+        return ValueSpan { end: container_end(s, start, key.escaped), delim: '"', escaped: key.escaped }
+    }
+    let header = key.kind == .Header && !(skipping && b == '\\')
+    let end = if header { header_end(s, start) } else { scalar_end(s, start) }
+    let json = key.delim == '"' && s.byte(key.sep) == ':' && !header
+    ValueSpan { end, delim: if json { '"' } else { 0 }, escaped: key.escaped }
+}
+
+priv fn redact_fields(s: str) -> str {
+    if !s.contains("=") && !s.contains(":") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let cache = QuoteCache {}
+    let i: u64 = 0
+    let from_pos: u64 = 0
+    while i < s.len() {
+        let key = find_key(s, i, mut cache)
+        if key.kind == .Ordinary {
+            i = key.sep
+            continue
+        }
+        let value = skip_ws(s, key.sep + 1, true)
+        if value >= s.len() { break }
+        let span = value_span(s, value, key, false)
+        i = span.end
+        if i == value { continue }
+        out.push_str(s[from_pos..value])
+        if span.escaped {
+            out.push_str("\\\"[REDACTED]\\\"")
+        } else {
+            if span.delim != 0 { out.push_byte(span.delim) }
+            out.push_str("[REDACTED]")
+            if span.delim != 0 { out.push_byte(span.delim) }
+        }
+        from_pos = i
+    }
+    if from_pos == 0 { return s.clone() }
+    out.push_str(s[from_pos..s.len()])
+    finish(move out)
+}
+
+// Embedded URLs. Remember unsuccessful scheme and relative-route scans so
+// alternating letters and digits cannot trigger repeated scans of one token.
+@derive(Copy)
+priv struct UrlCache {
+    no_scheme_until: u64 = 0,
+    no_route_until: u64 = 0,
+}
+
+priv fn scheme_at(s: str, i: u64, mut cache: UrlCache) -> u64 {
+    if i < cache.no_scheme_until || !alpha(at(s, i)) || alpha(before(s, i)) { return 0 }
+    let end = scheme_end(s, i)
+    if scheme_sep(s, end) { return end }
+    cache.no_scheme_until = end
+    0
+}
+
+priv fn adjacent_url(s: str, i: u64, start: u64, mut cache: UrlCache) -> bool {
+    if i <= start { return false }
+    if s.matches_at(i, "//") {
+        return !(before(s, i) is ':' | '/') && i + 2 < s.len()
+            && !ascii_ws(s.byte(i + 2)) && s.byte(i + 2) != '/'
+    }
+    scheme_at(s, i, mut cache) != 0
+}
+
+priv fn after_scheme(s: str, colon: u64) -> u64 {
+    if s.matches_at(colon, "://") { return run_end(s, colon + 3, '/') }
+    let i = colon + 5
+    while s.matches_at(i, "\\/") { i += 2 }
+    i
+}
+
+priv fn punctuation_end(s: str, i: u64) -> bool {
+    let b = at(s, i)
+    i >= s.len() || ascii_ws(b) || quote(b) || b is '{' | '}' | ']' | ')'
+}
+
+priv fn relative_query(s: str, start: u64, mut cache: UrlCache) -> bool {
+    let first = s.byte(start)
+    if start < cache.no_route_until || !(route_char(first) || query(first)) { return false }
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if query(b) {
+            i += 1
+            let found = false
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == '=' {
+                    found = true
+                } else if comma(c) {
+                    if punctuation_end(s, i + 1) { break }
+                } else if c == '\'' {
+                    let next = at(s, i + 1)
+                    if i + 1 >= s.len() || ascii_ws(next) || comma(next) || (next is ')' | ']' | '}' | '>') { break }
+                } else if !route_char(c) && !query(c)
+                    && !(c is '%' | '[' | ']' | '&' | '+' | '/' | ':' | '!' | '$' | '*' | '@' | '(' | ')') {
+                    break
+                }
+                i += 1
+            }
+            if found { return true }
+            break
+        }
+        if !route_char(b) && b != '/' && (b < 128 || ws(s, i)) { break }
+        i += step(s, i)
+    }
+    cache.no_route_until = i
+    false
+}
+
+@derive(Copy)
+priv struct Url {
+    start: u64,
+    authority: bool = false,
+    escaped: bool = false,
+    wrapper: u8 = 0,
+}
+
+priv fn url_at(s: str, i: u64, mut cache: UrlCache) -> Option<Url> {
+    let prev = before(s, i)
+    let boundary = !route_char(prev)
+    let wrapper: u8 = if quoted(prev) || (prev is '(' | '[') { prev } else { 0 }
+    if s.matches_at(i, "//") {
+        if boundary && prev != ':' && i + 2 < s.len() && !ws(s, i + 2) && s.byte(i + 2) != '/' {
+            return .Some(Url { start: i + 2, authority: true, wrapper })
+        }
+    } else if s.byte(i) == '/' {
+        if boundary { return .Some(Url { start: i + 1, wrapper }) }
+    } else {
+        let colon = scheme_at(s, i, mut cache)
+        if colon > 0 {
+            return .Some(Url { start: after_scheme(s, colon), authority: true, escaped: s.byte(colon + 1) == '\\', wrapper })
+        }
+        if boundary && relative_query(s, i, mut cache) { return .Some(Url { start: i, wrapper }) }
+    }
+    .None
+}
+
+// Track the host and port incrementally, including while looking ahead for @.
+// An extra colon permanently rules out the host:port interpretation.
+@derive(Copy)
+priv struct Authority {
+    valid_host: bool = true,
+    dot: bool = false,
+    host_len: u64 = 0,
+    colon: bool = false,
+    valid_port: bool = true,
+    port_seen: bool = false,
+}
+
+priv fn Authority.push(mut state: Authority, b: u8) {
+    if state.colon {
+        state.port_seen = true
+        if !digit(b) { state.valid_port = false }
+    } else if b == ':' {
+        state.colon = true
+    } else {
+        state.host_len += 1
+        if b == '.' { state.dot = true } else if !alnum(b) && b != '-' { state.valid_host = false }
+    }
+}
+
+priv fn Authority.domain(state: Authority, s: str, start: u64) -> bool {
+    state.valid_host && (state.dot || (state.host_len == 9 && std.text.eq_ignore_ascii_case(s[start..start + 9], "localhost")))
+}
+
+priv fn Authority.userinfo(state: Authority, s: str, start: u64) -> bool {
+    state.colon && !(state.valid_port && state.port_seen && state.domain(s, start))
+}
+
+priv fn field_after(s: str, pos: u64) -> bool {
+    let q = at(s, pos + 1)
+    let start = if quote(q) { pos + 2 } else { pos + 1 }
+    let i = start
+    while ident(at(s, i)) || at(s, i) == '.' { i += 1 }
+    let end = i
+    if end == start { return false }
+    if quote(q) {
+        if at(s, i) != q { return false }
+        i += 1
+    }
+    while ascii_ws(at(s, i)) { i += 1 }
+    separator(at(s, i)) && is_sensitive_field_key(s[start..end])
+}
+
+priv fn url_delimiter(b: u8) -> bool { b is '"' | '`' | '<' | '>' }
+
+priv fn hard_separator(s: str, i: u64, domain: bool, userinfo: bool) -> bool {
+    let b = at(s, i + 1)
+    i + 1 >= s.len() || hard_break(b) || url_delimiter(b) || (b is '{' | '}')
+        || (space(b) && !userinfo) || (domain && field_after(s, i))
+}
+
+priv fn path_start(s: str, i: u64, escaped: bool) -> bool {
+    let b = at(s, i)
+    b == '/' || query(b) || (escaped && s.matches_at(i, "\\/"))
+}
+
+@derive(Copy)
+priv struct Lookahead {
+    next: u64 = 0,
+    exhausted: bool = false,
+}
+
+priv fn Lookahead.later_at(mut look: Lookahead, s: str, start: u64, url: Url, prefix: Authority) -> bool {
+    if look.exhausted { return false }
+    if look.next >= start { return true }
+    let state = prefix
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if path_start(s, i, url.escaped) || hard_break(b) { break }
+        let user = state.userinfo(s, url.start)
+        if space(b) && !user { break }
+        let domain = !state.colon && state.domain(s, url.start)
+        if url_delimiter(b) && (b == url.wrapper || domain) { break }
+        if comma(b) && hard_separator(s, i, domain, user) { break }
+        if b == '@' {
+            look.next = i
+            return true
+        }
+        state.push(b)
+        i += step(s, i)
+    }
+    look.exhausted = true
+    false
+}
+
+priv fn closes_apostrophe(s: str, i: u64, in_query: bool) -> bool {
+    let next = i + 1
+    if next >= s.len() { return true }
+    let b = s.byte(next)
+    if !in_query { return ws(s, next) || comma(b) || separator(b) || b is ')' | ']' | '}' | '>' }
+    if comma(b) { return punctuation_end(s, next + 1) }
+    if b is ')' | ']' | '}' | '>' {
+        let after = at(s, next + 1)
+        return next + 1 >= s.len() || ascii_ws(after) || quote(after) || (after is ')' | ']' | '}' | '>')
+            || ((comma(after) || after == '.') && punctuation_end(s, next + 2))
+    }
+    ws(s, next)
+}
+
+@derive(Copy)
+priv struct Nesting {
+    braces: u64 = 0,
+    brackets: u64 = 0,
+    parens: u64 = 0,
+}
+
+priv fn Nesting.nested(n: Nesting) -> bool {
+    n.braces > 0 || n.brackets > 0 || n.parens > 0
+}
+
+priv fn Nesting.push(mut n: Nesting, b: u8) {
+    if b == '{' { n.braces += 1 }
+    if b == '[' { n.brackets += 1 }
+    if b == '(' { n.parens += 1 }
+    if b == '}' && n.braces > 0 { n.braces -= 1 }
+    if b == ']' && n.brackets > 0 { n.brackets -= 1 }
+    if b == ')' && n.parens > 0 { n.parens -= 1 }
+}
+
+priv fn wrapper_end(wrapper: u8, b: u8) -> bool {
+    (wrapper == '(' && b == ')') || (wrapper == '[' && b == ']')
+}
+
+@derive(Copy)
+priv struct AuthoritySpan {
+    end: u64,
+    host: u64 = 0,
+    ambiguous: bool = false,
+}
+
+priv fn scan_authority(s: str, url: Url, mut cache: UrlCache) -> AuthoritySpan {
+    let span = AuthoritySpan { end: url.start }
+    if !url.authority { return span }
+    let state = Authority {}
+    let look = Lookahead {}
+    let nesting = Nesting {}
+    let i = url.start
+    while i < s.len() {
+        let b = s.byte(i)
+        if path_start(s, i, url.escaped) || hard_break(b) || adjacent_url(s, i, url.start, mut cache) { break }
+        let domain = !state.colon && state.domain(s, url.start)
+        let user = state.userinfo(s, url.start)
+        state.push(b)
+        let has_at = span.host > 0
+        let wrapper = url.wrapper
+        if space(b) && (has_at || !user || !look.later_at(s, i + 1, url, state)) { break }
+        if url_delimiter(b) && (b == wrapper || domain || !look.later_at(s, i + 1, url, state)) { break }
+        if (b is '{' | '}') && nesting.braces == 0 && !look.later_at(s, i + 1, url, state) { break }
+        if quoted(wrapper) {
+            if b == wrapper {
+                if b != '\'' { break }
+                let later = look.later_at(s, i + 1, url, state)
+                if (comma(at(s, i + 1)) && hard_separator(s, i + 1, domain, false))
+                    || (!later && closes_apostrophe(s, i, false)) { break }
+            }
+        } else {
+            if wrapper_end(wrapper, b) && ((b == ')' && nesting.parens == 0) || (b == ']' && nesting.brackets == 0))
+                && !look.later_at(s, i + 1, url, state) { break }
+            if comma(b) {
+                if hard_separator(s, i, domain, user)
+                    || (space(at(s, i + 1)) && (has_at || !look.later_at(s, i + 1, url, state)))
+                    || (has_at && !look.later_at(s, i + 1, url, state)) { break }
+            }
+            if b == '\'' {
+                let next = at(s, i + 1)
+                if i + 1 >= s.len() || ascii_ws(next)
+                    || (((next is '}' | '>') || has_at) && !look.later_at(s, i + 1, url, state)) { break }
+            }
+        }
+        if comma(b) && field_after(s, i) { span.ambiguous = true }
+        nesting.push(b)
+        if b == '@' { span.host = i + 1 }
+        i += step(s, i)
+    }
+    span.end = i
+    span
+}
+
+priv fn path_end(s: str, url: Url, start: u64, mut cache: UrlCache) -> u64 {
+    if url.authority && !path_start(s, start, url.escaped) { return start }
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if ws(s, i) || url_delimiter(b) || (b is '{' | '}' | '^') || adjacent_url(s, i, url.start, mut cache) { break }
+        if quoted(url.wrapper) {
+            if b == url.wrapper && (b != '\'' || closes_apostrophe(s, i, false)) { break }
+        } else if wrapper_end(url.wrapper, b) || (comma(b) && hard_separator(s, i, true, false)) {
+            break
+        }
+        if query(b) { break }
+        i += step(s, i)
+    }
+    i
+}
+
+priv fn query_string_start(b: u8) -> bool { b is '=' | ',' | '[' | '{' | '(' }
+
+priv fn closes_wrapper_run(s: str, i: u64, close: u8) -> bool {
+    let b = at(s, i)
+    if i >= s.len() || ws(s, i) || quote(b) || (b is '>' | '}')
+        || (b == ']' && close == ')') || (b == ')' && close == ']') { return true }
+    if !comma(b) && b != '.' { return false }
+    let next = at(s, i + 1)
+    i + 1 >= s.len() || ws(s, i + 1) || quote(next) || next is '}' | ']' | ')'
+}
+
+// Queries consume nested URLs and structured values. A closing bracket in a
+// filter may itself be data, so check the punctuation following the whole run.
+priv fn query_end(s: str, start: u64, wrapper: u8) -> u64 {
+    let n = Nesting {}
+    let dq = false
+    let i = start + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if line_end(b) { break }
+        if dq {
+            if b == '\\' {
+                i = past_escape(s, i)
+                continue
+            }
+            if b == '"' { dq = false }
+            i += step(s, i)
+            continue
+        }
+        if b is '<' | '>' | '`' { break }
+        if ascii_ws(b) && !n.nested() && !(quoted(wrapper) && space(b)) { break }
+        if b == '"' {
+            let prev = before(s, i)
+            let value = i > start + 1 && query_string_start(prev)
+            if wrapper == '"' {
+                if !n.nested() || i <= start + 1 || i + 1 == s.len()
+                    || !(value || prev == ':' || ws(s, s.floor_char_boundary(i - 1))) { break }
+                dq = true
+            } else if n.nested() || value {
+                dq = true
+            } else if !quoted(wrapper) { break }
+        } else if b == '}' && wrapper != '\'' && n.braces == 0 {
+            break
+        } else if b == '\'' && wrapper == '\'' && closes_apostrophe(s, i, true) {
+            break
+        } else if wrapper_end(wrapper, b) && ((b == ')' && n.parens == 0) || (b == ']' && n.brackets == 0)) {
+            let end = run_end(s, i, b)
+            if closes_wrapper_run(s, end, b) { break }
+            i = end
+            continue
+        } else if wrapper != '`' || (b is '{' | '}') {
+            n.push(b)
+        }
+        i += step(s, i)
+    }
+    i
+}
+
+priv fn embedded_urls(s: str) -> str {
+    if !s.contains("/") && !s.contains("?") && !s.contains("#") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let cache = UrlCache {}
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < s.len() {
+        let .Some(url) = url_at(s, i, mut cache) else {
+            i += step(s, i)
+            continue
+        }
+        let auth = scan_authority(s, url, mut cache)
+        let end = path_end(s, url, auth.end, mut cache)
+        if auth.host > 0 {
+            out.push_str(s[copied..url.start])
+            out.push_str("[REDACTED]")
+            if !auth.ambiguous {
+                out.push_byte('@')
+                out.push_str(s[auth.host..end])
+            }
+            copied = end
+        }
+        if query(at(s, end)) {
+            out.push_str(s[copied..end])
+            i = query_end(s, end, url.wrapper)
+            copied = i
+        } else if end > i {
+            i = end
+        } else {
+            i += step(s, i)
+        }
+    }
+    if copied == 0 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+priv fn host_port(s: str) -> bool {
+    let state = Authority {}
+    for i in 0..s.len() { state.push(s.byte(i)) }
+    state.colon && !state.userinfo(s, 0)
+}
+
+priv fn hide_authority(s: str, slash_start: u64, tail: str) -> bool {
+    if tail.is_empty() { return false }
+    let first_space = tail.len()
+    let colon = false
+    let terminated = false
+    for i in 0..tail.len() {
+        let b = tail.byte(i)
+        if hard_break(b) || b == '/' || query(b) || tail.matches_at(i, "\\u002f") { return false }
+        if space(b) && i < first_space { first_space = i }
+        if b == ':' { colon = true }
+        if url_delimiter(b) || (b is '{' | '}') { terminated = true }
+    }
+    if first_space < tail.len() {
+        let token: view str = tail[0..first_space]
+        if !token.contains(":") || host_port(token) { return false }
+    }
+    let start = slash_start
+    if before(s, start) == ':' {
+        let k = start - 1
+        while k > 0 && scheme_char(s.byte(k - 1)) { k -= 1 }
+        if k < start - 1 { start = k }
+    }
+    let wrapper = before(s, start)
+    if (wrapper == '"' && tail.contains("\"")) || (wrapper == '`' && tail.contains("`"))
+        || (wrapper == '<' && tail.contains(">")) { return false }
+    if !colon { return !terminated }
+    let end = tail.len()
+    while end > 0 && (quoted(tail.byte(end - 1)) || (tail.byte(end - 1) is '}' | '>')) { end -= 1 }
+    end == tail.len() || !host_port(tail[0..end])
+}
+
+priv fn trailing_authority(move s: str) -> str {
+    // ASCII folding leaves all byte offsets stable, including after non-ASCII text.
+    let lower = std.text.ascii_lower_str(s)
+    let start: u64 = 0
+    let after: u64 = 0
+    for marker in ["//", "\\/\\/", "\\u002f\\u002f"] {
+        let pos = lower.rfind(marker) catch { NotFound { .. } => continue }
+        if pos + marker.len() > after {
+            start = pos
+            after = pos + marker.len()
+        }
+    }
+    if after == 0 { return s }
+    after = run_end(s, after, '/')
+    if hide_authority(s, start, lower[after..lower.len()]) { return "${s[0..after]}[REDACTED]" }
+    s
+}
+
+// Match ASCII patterns without Unicode case folding or regex backtracking.
+priv fn lower_at(s: str, i: u64, pattern: str) -> bool {
+    if i + pattern.len() > s.len() { return false }
+    for j in 0..pattern.len() {
+        if std.text.ascii_lower(s.byte(i + j)) != pattern.byte(j) { return false }
+    }
+    true
+}
+
+priv fn header_name_end(s: str, start: u64) -> u64 {
+    if lower_at(s, start, "authorization") { return start + 13 }
+    if lower_at(s, start, "cookie") { return start + 6 }
+    if lower_at(s, start, "set-cookie") { return start + 10 }
+    start
+}
+
+priv fn quoted_headers(s: str, q: u8) -> str {
+    if q == '"' && !s.contains("\"") { return s.clone() }
+    if q == '\'' && !s.contains("'") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != q {
+            i += 1
+            continue
+        }
+        i += 1
+        let name = header_name_end(s, i)
+        if name == i { continue }
+        let sep = skip_ws(s, name, false)
+        if !separator(at(s, sep)) { continue }
+        let start = skip_ws(s, sep + 1, false)
+        let end = start
+        while end < s.len() && s.byte(end) != q && !line_end(s.byte(end)) {
+            if s.byte(end) == '\\' {
+                if end + 1 == s.len() || s.byte(end + 1) == '\n' { break }
+                end = past_escape(s, end)
+            } else {
+                end += step(s, end)
+            }
+        }
+        // The value must contain at least one character, possibly whitespace.
+        if start == end {
+            while start > sep + 1 {
+                start = s.floor_char_boundary(start - 1)
+                if !line_end(s.byte(start)) { break }
+            }
+            if start == end || line_end(s.byte(start)) { continue }
+            end = start + step(s, start)
+        }
+        out.push_str(s[copied..start])
+        out.push_str("[REDACTED]")
+        copied = end
+        i = end
+    }
+    if copied == 0 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+priv fn auth_name_end(s: str, i: u64) -> u64 {
+    if lower_at(s, i, "bearer") { return i + 6 }
+    if lower_at(s, i, "basic") || lower_at(s, i, "token") { return i + 5 }
+    i
+}
+
+priv fn auth_tokens(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < s.len() {
+        if !word(before(s, i)) {
+            let name = auth_name_end(s, i)
+            if name > i && ws(s, name) {
+                let start = skip_ws(s, name, false)
+                let end = start
+                while end < s.len() && (route_char(s.byte(end)) || (s.byte(end) is '+' | '/')) { end += 1 }
+                if end > start {
+                    out.push_str(s[copied..name])
+                    out.push_str(" [REDACTED]")
+                    i = run_end(s, end, '=')
+                    copied = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if copied == 0 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+// A trailing '-' is part of the allowed alphabet but not an ASCII word byte.
+// Stop at the last word boundary accepted by the greedy token patterns.
+priv fn token_boundary(s: str, start: u64, end: u64, minimum: u64) -> u64 {
+    let i = end
+    while i >= start + minimum {
+        if word(s.byte(i - 1)) != word(at(s, i)) { return i }
+        i -= 1
+    }
+    0
+}
+
+priv fn jwt_end(s: str, i: u64, mut scanned: u64) -> u64 {
+    if i < scanned || !s.matches_at(i, "eyJ") { return 0 }
+    let start = i + 3
+    for part in 0..3u64 {
+        let end = start
+        while ident(at(s, end)) { end += 1 }
+        // Every possible first segment in this run shares the same dot.
+        if part == 0 { scanned = end }
+        if part == 2 { return token_boundary(s, start, end, 10) }
+        if end < start + 10 || at(s, end) != '.' { return 0 }
+        start = end + 1
+    }
+    0
+}
+
+priv fn api_key_end(s: str, i: u64) -> u64 {
+    if s.matches_at(i, "sk-") {
+        let end = i + 3
+        while ident(at(s, end)) { end += 1 }
+        return token_boundary(s, i + 3, end, 12)
+    }
+    if s.matches_at(i, "gh") && (at(s, i + 2) is 'p' | 'o' | 'u' | 's' | 'r') && at(s, i + 3) == '_' {
+        let end = i + 4
+        while alnum(at(s, end)) { end += 1 }
+        return token_boundary(s, i + 4, end, 16)
+    }
+    if s.matches_at(i, "xox") && (at(s, i + 3) is 'b' | 'a' | 'p' | 'r' | 's') && at(s, i + 4) == '-' {
+        let end = i + 5
+        while alnum(at(s, end)) || at(s, end) == '-' { end += 1 }
+        return token_boundary(s, i + 5, end, 10)
+    }
+    0
+}
+
+priv fn known_jwts(s: str) -> str {
+    if !s.contains("eyJ") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let scanned: u64 = 0
+    let copied: u64 = 0
+    while i < s.len() {
+        if !word(before(s, i)) && alpha(s.byte(i)) {
+            let end = jwt_end(s, i, mut scanned)
+            if end > i {
+                out.push_str(s[copied..i])
+                out.push_str("[REDACTED_JWT]")
+                i = end
+                copied = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if copied == 0 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+priv fn known_api_keys(s: str) -> str {
+    if !s.contains("sk-") && !s.contains("gh") && !s.contains("xox") { return own_str(s) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let copied: u64 = 0
+    while i < s.len() {
+        if !word(before(s, i)) && alpha(s.byte(i)) {
+            let end = api_key_end(s, i)
+            if end > i {
+                out.push_str(s[copied..i])
+                out.push_str("[REDACTED_KEY]")
+                i = end
+                copied = end
+                continue
+            }
+        }
+        i += 1
+    }
+    if copied == 0 { return own_str(s) }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+// One grammar for complete spans and skipped sensitive values. Each candidate
+// writes only changes and the intervening source bytes. On a syntax error the
+// entire candidate is discarded, but its work is still charged to the budget.
+@derive(Copy)
+priv struct InvalidJson {}
+
+priv fn strict_string(s: str, start: u64, end: u64) -> str fails { InvalidJson } {
+    let parser = std.json.Pull.with_surrogates(s[start..end], .Reject)
+    let value = parser.read_str() catch { std.json.Bad { .. } => fail InvalidJson {} }
+    if parser.offset() != end - start { fail InvalidJson {} }
+    value
+}
+
+@derive(Copy)
+priv struct Literal {
+    stop: u64,
+    escaped: bool,
+    closed: bool,
+}
+
+// On incomplete input stop just before the first incomplete escape. The plain
+// pass can then decode the valid prefix, including a split UTF-16 pair.
+priv fn literal_span(s: str, start: u64, mut budget: u64) -> Literal {
+    let i = start + 1
+    let escaped = false
+    while i < s.len() && budget > 0 {
+        budget -= 1
+        let b = s.byte(i)
+        if b == '"' { return Literal { stop: i, escaped, closed: true } }
+        if b < 32 { break }
+        if b == '\\' {
+            let next = at(s, i + 1)
+            if next == 'u' && hex_code(s, i + 2, i + 6).is_some() {
+                i += 6
+            } else if next is '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' {
+                i += 2
+            } else { break }
+            escaped = true
+        } else {
+            i += 1
+        }
+    }
+    Literal { stop: i, escaped, closed: false }
+}
+
+priv struct JsonScan {
+    budget: u64,
+    string_depth: u64,
+    copied: u64,
+    out: std.bytes.Bytes,
+}
+
+priv fn JsonScan.charge(mut scan: JsonScan, count: u64) fails { InvalidJson } {
+    if scan.budget < count {
+        scan.budget = 0
+        fail InvalidJson {}
+    }
+    scan.budget -= count
+}
+
+priv fn JsonScan.skip_ws(mut scan: JsonScan, s: str, start: u64) -> u64 fails { InvalidJson } {
+    let i = start
+    while space(at(s, i)) || line_end(at(s, i)) { i += 1 }
+    scan.charge(if i == start { 1 } else { i - start })?
+    i
+}
+
+priv fn JsonScan.string_end(mut scan: JsonScan, s: str, start: u64) -> u64 fails { InvalidJson } {
+    if at(s, start) != '"' { fail InvalidJson {} }
+    let span = literal_span(s, start, mut scan.budget)
+    if !span.closed { fail InvalidJson {} }
+    span.stop + 1
+}
+
+priv fn digits_end(s: str, start: u64) -> u64 fails { InvalidJson } {
+    if !digit(at(s, start)) { fail InvalidJson {} }
+    let i = start + 1
+    while digit(at(s, i)) { i += 1 }
+    i
+}
+
+priv fn JsonScan.number_end(mut scan: JsonScan, s: str, pos: u64) -> u64 fails { InvalidJson } {
+    let i = if s.byte(pos) == '-' { pos + 1 } else { pos }
+    i = if at(s, i) == '0' { i + 1 } else { digits_end(s, i)? }
+    if at(s, i) == '.' { i = digits_end(s, i + 1)? }
+    if at(s, i) is 'e' | 'E' {
+        i += 1
+        if at(s, i) is '+' | '-' { i += 1 }
+        i = digits_end(s, i)?
+    }
+    scan.charge(i - pos)?
+    i
+}
+
+priv fn JsonScan.replace(mut scan: JsonScan, s: str, start: u64, end: u64, value: str) {
+    scan.out.push_str(s[scan.copied..start])
+    sekans.util.json_push_str(mut scan.out, value)
+    scan.copied = end
+}
+
+// Each emitted name is reserved, including literal names ending in " [2]".
+// Remember the next suffix per base name to avoid restarting at two.
+priv fn unique_key(mut keys: Map<str, u64>, move base: str) -> str {
+    let .Some(next) = keys.lookup(base) else {
+        keys.insert(base.clone(), 2)
+        return base
+    }
+    let suffix = next
+    let name = "$base [$suffix]"
+    while keys.contains(name) {
+        suffix += 1
+        name = "$base [$suffix]"
+    }
+    keys.insert(move base, suffix + 1)
+    keys.insert(name.clone(), 2)
+    name
+}
+
+priv fn JsonScan.key(mut scan: JsonScan, s: str, start: u64, end: u64, mut keys: Map<str, u64>) -> bool fails { InvalidJson } {
+    let key = strict_string(s, start, end)?
+    let clean = if scan.string_depth < 6 {
+        redact_inner(key, scan.string_depth + 1)
+    } else {
+        plain_text(key, scan.string_depth)
+    }
+    let name = unique_key(mut keys, move clean)
+    if name != key { scan.replace(s, start, end, name) }
+    is_sensitive_field_key(key)
+}
+
+priv fn nested_text(value: str, depth: u64) -> str {
+    if depth < 6 { return redact_inner(value, depth + 1) }
+    // At the recursion limit leave known placeholders intact but conceal any
+    // other evidence of another encoded object or array.
+    let probe = value.replace("[REDACTED_JWT]", "").replace("[REDACTED_KEY]", "").replace("[REDACTED]", "")
+    if probe.contains("{") || probe.contains("[") || probe.contains("\\\"")
+        || probe.contains("\\/") || probe.contains("\\u") {
+        return "[REDACTED]"
+    }
+    plain_text(value, depth)
+}
+
+priv fn JsonScan.container(mut scan: JsonScan, s: str, start: u64, depth: u64, skip: bool) -> u64 fails { InvalidJson } {
+    let object = s.byte(start) == '{'
+    let close: u8 = if object { '}' } else { ']' }
+    let i = scan.skip_ws(s, start + 1)?
+    if at(s, i) == close { return i + 1 }
+    let keys: Map<str, u64> = Map.new()
+    loop {
+        let sensitive = false
+        if object {
+            let end = scan.string_end(s, i)?
+            if !skip { sensitive = scan.key(s, i, end, mut keys)? }
+            i = scan.skip_ws(s, end)?
+            if at(s, i) != ':' { fail InvalidJson {} }
+            i = scan.skip_ws(s, i + 1)?
+        }
+        let end = scan.value(s, i, depth + 1, skip || sensitive)?
+        if sensitive { scan.replace(s, i, end, "[REDACTED]") }
+        i = scan.skip_ws(s, end)?
+        if at(s, i) == close { return i + 1 }
+        if at(s, i) != ',' { fail InvalidJson {} }
+        i = scan.skip_ws(s, i + 1)?
+    }
+}
+
+priv fn JsonScan.value(mut scan: JsonScan, s: str, pos: u64, depth: u64, skip: bool) -> u64 fails { InvalidJson } {
+    if depth > 32 || pos >= s.len() { fail InvalidJson {} }
+    scan.charge(1)?
+    let b = s.byte(pos)
+    if b is '{' | '[' { return scan.container(s, pos, depth, skip)? }
+    if b == '"' {
+        let end = scan.string_end(s, pos)?
+        if !skip {
+            let value = strict_string(s, pos, end)?
+            let clean = nested_text(value, scan.string_depth)
+            if clean != value { scan.replace(s, pos, end, clean) }
+        }
+        return end
+    }
+    if s.matches_at(pos, "true") || s.matches_at(pos, "null") { return pos + 4 }
+    if s.matches_at(pos, "false") { return pos + 5 }
+    scan.number_end(s, pos)?
+}
+
+priv fn escaped_literals(s: str, depth: u64) -> str {
+    if !s.contains("\\") || !s.contains("\"") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let copied: u64 = 0
+    let budget = s.len()
+    while i < s.len() {
+        if s.byte(i) != '"' || before(s, i) == '\\' {
+            i += 1
+            continue
+        }
+        let span = literal_span(s, i, mut budget)
+        let end = if span.closed { span.stop + 1 } else { span.stop }
+        if span.escaped && preceding_key(s, 0, i) == .Ordinary {
+            let literal = if span.closed { s[i..end].clone() } else { "${s[i..end]}\"" }
+            // Replace orphan surrogates only in this best-effort plain pass.
+            let decoded = try std.json.decode<str>(literal)
+            if decoded is .Ok(value) {
+                let clean = if depth >= 6 {
+                    "[REDACTED]"
+                } else if span.closed {
+                    redact_inner(value, depth + 1)
+                } else {
+                    trailing_authority(redact_inner(value, depth + 1))
+                }
+                if clean != value {
+                    out.push_str(s[copied..i])
+                    sekans.util.json_push_str(mut out, clean)
+                    if !span.closed { out.truncate(out.len() - 1) }
+                    copied = end
+                }
+            }
+        }
+        i = end
+    }
+    if copied == 0 { return s.clone() }
+    out.push_str(s[copied..s.len()])
+    finish(move out)
+}
+
+priv fn plain_text(s: str, depth: u64) -> str {
+    let literals = escaped_literals(s, depth)
+    let urls = embedded_urls(literals)
+    let headers = quoted_headers(quoted_headers(urls, '"'), '\'')
+    let fields = redact_fields(headers)
+    known_api_keys(known_jwts(auth_tokens(fields)))
+}
+
+// Keep JSON-looking data in URL queries and authorities in the plain pass.
+// The URL scanner must see the whole token to decide where credentials end.
+@derive(Copy)
+priv struct TextContext {
+    in_query: bool = false,
+    auth_start: u64 = 0,
+    dq: bool = false,
+    nesting: Nesting = Nesting {},
+}
+
+priv fn TextContext.advance(mut ctx: TextContext, s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    let next = i + step(s, i)
+    if ctx.in_query && ctx.dq && !line_end(b) {
+        if b == '\\' { return past_escape(s, i) }
+        if b == '"' { ctx.dq = false }
+        return next
+    }
+    if line_end(b) || (ascii_ws(b) && !(ctx.in_query && ctx.nesting.nested())) {
+        ctx = TextContext {}
+    } else if ctx.in_query {
+        ctx.nesting.push(b)
+        if b == '"' {
+            if ctx.nesting.nested() || query_string_start(before(s, i)) {
+                ctx.dq = true
+            } else {
+                ctx.in_query = false
+            }
+        } else if b == '\'' && !ctx.nesting.nested() && closes_apostrophe(s, i, true) {
+            ctx.in_query = false
+        }
+    } else if query(b) {
+        ctx = TextContext { in_query: true }
+    } else if scheme_sep(s, i) {
+        ctx.auth_start = after_scheme(s, i)
+    } else if s.matches_at(i, "//") && !route_char(before(s, i)) && before(s, i) != ':' {
+        ctx.auth_start = i + 2
+    } else if ctx.auth_start > 0 && i >= ctx.auth_start
+        && (b == '/' || s.matches_at(i, "\\/") || url_delimiter(b)) {
+        ctx.auth_start = 0
+    }
+    next
+}
+
+priv fn redact_inner(s: str, depth: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let scan = JsonScan { budget: s.len() * 4 + 256, string_depth: depth, copied: 0, out: std.bytes.Bytes.new() }
+    let ctx = TextContext {}
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < s.len() {
+        let next = ctx.advance(s, i)
+        if ctx.in_query || ctx.auth_start > 0 {
+            i = next
+            continue
+        }
+        let prev = before(s, i)
+        if i > plain && !ws(s, i) && (separator(prev) || ascii_ws(prev) || prev >= 128) {
+            let kind = preceding_key(s, plain, i)
+            if kind != .Ordinary {
+                let span = value_span(s, i, Key { sep: i, kind }, true)
+                i = if span.end > i { span.end } else { next }
+                continue
+            }
+        }
+        let b = s.byte(i)
+        let subscript = b == '[' && (ident(prev) || prev == ']')
+        if (b is '[' | '{') && !subscript && scan.budget > 0 {
+            scan.out.clear()
+            scan.copied = i
+            let parsed = try scan.value(s, i, 0, false)
+            if parsed is .Ok(end) {
+                let assigned = b == '[' && (at(s, skip_horizontal(s, end)) is '=' | ':' | '[' | '.')
+                if !assigned {
+                    if i > plain { out.push_str(plain_text(s[plain..i], depth)) }
+                    out.push_bytes(scan.out.view_of())
+                    out.push_str(s[scan.copied..end])
+                    i = end
+                    plain = end
+                    ctx = TextContext {}
+                    continue
+                }
+            }
+        }
+        i = next
+    }
+    if plain == 0 { return plain_text(s, depth) }
+    if plain < s.len() { out.push_str(plain_text(s[plain..s.len()], depth)) }
+    finish(move out)
+}
+
+/// Redact credentials in log text and embedded JSON, preserving untouched spans.
+pub fn redact_text(raw: str) -> str {
+    redact_inner(raw, 0)
+}
+
+/// A capture limit may have cut off the @host suffix of a URL authority.
+pub fn redact_text_truncated(raw: str, was_truncated: bool) -> str {
+    let clean = redact_text(raw)
+    if was_truncated { trailing_authority(move clean) } else { clean }
+}

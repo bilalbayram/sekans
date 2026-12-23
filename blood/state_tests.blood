@@ -1,0 +1,128 @@
+namespace sekans.state
+
+test "state codecs accept legacy aliases and emit canonical nullable fields" {
+    let state = state_from_json(r#"{
+        "reviews":{"home":{"status":"flagged","checks":{"0":true,"23":false}},"other":{}},
+        "pins":[{"id":"p","screen_id":"home","note":"Save","created_at":"2026-01-01T00:00:00Z","t3_thread_id":"task","t3_thread_link":"https://agent.test/run"}],
+        "t3_launches":[{"id":"d","screen_id":"home","thread_id":"task","title":"Title","prompt":"Save","pin_count":1,"created_at":"2026-01-01T00:00:00Z"}]
+    }"#)?
+    let home = state.reviews.get("home")?
+    assert home.status == sekans.types.ScreenStatus.Flagged
+    assert home.checks.get(0)? && !home.checks.get(23)?
+    assert state.reviews.get("other")?.status == sekans.types.ScreenStatus.Pending
+    assert state.pins[0].agent_task_id == Option.Some("task")
+    assert state.pins[0].agent_task_link == Option.Some("https://agent.test/run")
+    assert state.agent_dispatches[0].task_id == "task"
+    let json = state_to_json(state)
+    assert !json.contains("thread_") && !json.contains("t3_launches")
+    assert json.contains(r#""agent_dispatches":["#)
+    assert json.contains(r#""status":"flagged""#)
+    assert json.contains(r#""23":false"#)
+    assert json.contains(r#""x":null"#)
+    assert json.contains(pin_to_json(state.pins[0]))
+    assert json.contains(dispatch_to_json(state.agent_dispatches[0]))
+    assert json.contains(review_to_json(home))
+    assert state_from_json(json)? == state
+    assert state_from_json(state_to_json_pretty(state))? == state
+}
+
+test "state rejects invalid JSON, statuses, checks and required fields" {
+    for bad in ["{", "[]", r#"{"reviews":{"h":{"status":"ok"}}}"#, r#"{"reviews":{"h":{"checks":{"a":true}}}}"#, r#"{"pins":[{}]}"#, r#"{"pins":[{"id":"ok","screen_id":"s","note":"n","created_at":"bad"}]}"#] {
+        let refused = try { let _ = state_from_json(bad)?; false } catch { sekans.util.SekansError { .. } => true }
+        assert refused
+    }
+}
+
+test "pin creation clamps coordinates and limits context by characters" {
+    provide { std.sys.Host } {
+        let long = std.text.repeat("ö", 810)
+        let history: Vec<str> = []
+        for _i in 0..18 { history.push(long.clone()) }
+        let pin = new_pin(sekans.types.NewPinInput {
+            screen_id: "home", note: "  password=example  ", x: .Some(-1.0), y: .Some(2.0),
+            selector: .Some(long.clone()), element_tag: .Some(long.clone()), viewport: .Some(" "),
+            element_text: .Some(long.clone()), component_stack: .Some(long.clone()),
+            component_props: .Some(long.clone()), source_location: .Some(long.clone()),
+            html_snippet: .Some(long.clone()), breadcrumbs: history.clone(), failed_requests: history.clone(),
+            page_url: .Some("https://site.test/home?token=example#frag"),
+        })
+        assert pin.id.len() == 36 && pin.created_at.ends_with("Z")
+        assert pin.x == Option.Some(0.0) && pin.y == Option.Some(1.0)
+        assert pin.note == sekans.redact.redact_text("password=example")
+        assert pin.viewport.is_none()
+        assert pin.page_url == Option.Some("https://site.test/home")
+        assert pin.selector == Option.Some(sekans.util.take_chars(long, 280))
+        assert pin.source_location == pin.selector
+        assert pin.element_tag == Option.Some(sekans.util.take_chars(long, 64))
+        assert pin.element_text == Option.Some(sekans.util.take_chars(long, 240))
+        assert pin.component_stack == Option.Some(sekans.util.take_chars(long, 400))
+        assert pin.component_props == pin.component_stack
+        assert pin.html_snippet == Option.Some(sekans.util.take_chars(long, 800))
+        assert pin.breadcrumbs.len() == 16 && sekans.util.char_count(pin.breadcrumbs[15]) == 200
+        assert pin.failed_requests.len() == 16 && sekans.util.char_count(pin.failed_requests[15]) == 260
+    }
+}
+
+test "state load sanitizes old values and atomic save survives reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-state-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let path = tmp.join("sub/state.json")?
+        assert load_state(path)? == sekans.types.SekansState {}
+        let state = state_from_json(r#"{
+            "pins":[{"id":"invalid!","screen_id":"s","note":"  fix  ","x":3.25,"forgejo_issue_url":"https://f.test/1?q","agent_task_link":"https://a.test/1#x","created_at":"2026-02-02T00:00:00.125Z"}],
+            "agent_dispatches":[{"id":"d","screen_id":"s","task_id":"t","title":" task ","prompt":" password=sample ","pin_count":1,"link":"https://a.test/1?key","created_at":"2026-01-01T00:00:00Z"}]
+        }"#)?
+        save_state(state, path)?
+        let clean = load_state(path)?
+        assert clean.pins[0].id.len() == 36 && sekans.util.is_valid_pin_id(clean.pins[0].id)
+        assert clean.pins[0].note == "fix" && clean.pins[0].x == Option.Some(1.0)
+        assert clean.pins[0].forgejo_issue_url == Option.Some("https://f.test/1")
+        assert clean.pins[0].agent_task_link == Option.Some("https://a.test/1")
+        assert clean.agent_dispatches[0].link == Option.Some("https://a.test/1")
+        assert clean.agent_dispatches[0].title == "task"
+        assert clean.agent_dispatches[0].prompt == sekans.redact.redact_text("password=sample")
+        save_state(clean, path)?
+        assert std.sys.Fs.read_text(path)? == state_to_json_pretty(clean)
+        assert load_state(path)? == clean
+        std.sys.write_text(path, "{")?
+        let refused = try { let _ = load_state(path)?; false } catch { sekans.util.SekansError { .. } => true }
+        assert refused
+    }
+}
+
+test "nonfinite coordinates are discarded and empty pin fields become null" {
+    provide { std.sys.Random.Live } {
+        let pin = sekans.types.Pin {
+            id: "ok_1", screen_id: "s", note: "n", created_at: "2026-01-01T00:00:00Z",
+            x: .Some(std.f64.NAN), y: .Some(std.f64.INFINITY), selector: .Some(" "),
+            page_url: .Some(""), forgejo_issue_url: .Some(""), agent_task_link: .Some(""),
+        }
+        sanitize_pin(mut pin)
+        assert pin.id == "ok_1" && pin.x.is_none() && pin.y.is_none()
+        assert pin.selector.is_none() && pin.page_url.is_none()
+        assert pin.forgejo_issue_url.is_none() && pin.agent_task_link.is_none()
+    }
+}
+
+test "complete state round trips checks, timestamps, Unicode and integration metadata" {
+    let state = sekans.types.SekansState {}
+    let ts = "2026-04-12T10:00:00.123456789Z"
+    let review = sekans.types.ScreenReview { status: .Approved, updated_at: .Some(ts.clone()) }
+    review.checks.insert(120, true)
+    state.reviews.insert("s", move review)
+    state.pins.push(sekans.types.Pin {
+        id: "p", screen_id: "s", note: "Çığ\n\"button\"", created_at: ts.clone(),
+        x: .Some(0.85), y: .Some(0.125), selector: .Some(".button"), viewport: .Some("wide"),
+        element_tag: .Some("button"), element_text: .Some("Click"), html_snippet: .Some("<button>"),
+        component_stack: .Some("A > B"), component_props: .Some("v=1"), source_location: .Some("a:1"),
+        page_url: .Some("https://site.test/"), breadcrumbs: ["open"], failed_requests: ["500"],
+        resolved: true, forgejo_issue_number: .Some(123), forgejo_issue_url: .Some("https://f.test/123"),
+        agent_task_id: .Some("cmd-a"), agent_task_link: .Some("https://a.test/run"),
+    })
+    state.agent_dispatches.push(sekans.types.AgentDispatchRecord {
+        id: "d", screen_id: "s", task_id: "cmd-a", title: "Hi", prompt: "fix", pin_count: 1,
+        link: .Some("https://a.test/run"), adapter: .Some("Agent CLI"), created_at: ts,
+    })
+    assert state_from_json(state_to_json_pretty(state))? == state
+}

@@ -1,0 +1,3224 @@
+namespace sekans.ios
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+pub const MJPEG_BOUNDARY: str = "sekansframe"
+pub const MAX_MJPEG_FRAME_BYTES: u64 = 20u64 * 1024u64 * 1024u64
+pub const SOURCE_MAP_MAX_ENTRIES: u64 = 2000u64
+pub const SOURCE_MAP_MAX_PER_MSG: u64 = 256u64
+pub const SOURCE_MAP_MAX_PROPS: u64 = 16u64
+pub const SEKANS_KIT_MAX_WS_BYTES: u64 = 256u64 * 1024u64
+
+pub const VALID_BUTTONS: [str; 5] = [
+    "home",
+    "lock",
+    "side-button",
+    "siri",
+    "apple-pay",
+]
+
+pub const VALID_APPEARANCES: [str; 2] = [
+    "light",
+    "dark",
+]
+
+pub const VALID_TEXT_SIZES: [str; 12] = [
+    "extra-small",
+    "small",
+    "medium",
+    "large",
+    "extra-large",
+    "extra-extra-large",
+    "extra-extra-extra-large",
+    "accessibility-medium",
+    "accessibility-large",
+    "accessibility-extra-large",
+    "accessibility-extra-extra-large",
+    "accessibility-extra-extra-extra-large",
+]
+
+pub const VALID_STATUS_BAR_PRESETS: [str; 2] = [
+    "screenshot",
+    "clear",
+]
+
+// =========================================================================
+// Internal ASCII / JSON / Process helpers
+// =========================================================================
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+priv fn is_unicode_control(c: u32) -> bool {
+    c <= 0x1fu32 || (c >= 0x7fu32 && c <= 0x9fu32)
+}
+
+priv fn is_unicode_whitespace(c: u32) -> bool {
+    if c == 0x20u32 || (c >= 0x09u32 && c <= 0x0du32) {
+        return true
+    }
+    if c < 0x80u32 {
+        return false
+    }
+    c == 0x85u32
+        || c == 0xa0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202fu32
+        || c == 0x205fu32
+        || c == 0x3000u32
+}
+
+priv fn list_contains_str(list: [str], needle: str) -> bool {
+    for i in 0..list.len {
+        if list[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn json_get_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(v) {
+        v.as_str()
+    } else {
+        Option.None
+    }
+}
+
+priv fn json_get_nonempty_str(obj: std.json.Value, key: str) -> Option<str> {
+    if json_get_str(obj, key) is .Some(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    Option.None
+}
+
+priv fn json_first_nonempty_str(obj: std.json.Value, keys: [str]) -> Option<str> {
+    for i in 0..keys.len {
+        if json_get_nonempty_str(obj, keys[i]) is .Some(s) {
+            return Option.Some(s)
+        }
+    }
+    Option.None
+}
+
+priv fn json_get_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if obj.get_view(key) is .Some(v) {
+        v.as_bool()
+    } else {
+        Option.None
+    }
+}
+
+priv fn json_get_f64(obj: std.json.Value, key: str) -> Option<f64> {
+    if obj.get_view(key) is .Some(v) {
+        v.as_f64()
+    } else {
+        Option.None
+    }
+}
+
+priv fn json_get_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(v) {
+        v.as_u64()
+    } else {
+        Option.None
+    }
+}
+
+priv fn json_get_nested_f64(obj: std.json.Value, k1: str, k2: str) -> Option<f64> {
+    if obj.get_view(k1) is .Some(inner) {
+        if inner.get_view(k2) is .Some(v) {
+            return v.as_f64()
+        }
+    }
+    Option.None
+}
+
+priv fn json_scalar_to_str(val: std.json.Value) -> Option<str> {
+    match val {
+        std.json.Value.Str { value } => {
+            let t = value.trim()
+            if t.is_empty() { Option.None } else { Option.Some(t) }
+        },
+        std.json.Value.Number { value } => Option.Some(value.text.clone()),
+        std.json.Value.Bool { value } => Option.Some(if value { "true" } else { "false" }),
+        _ => Option.None,
+    }
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let i: u64 = 0u64
+    loop (pos: u64 = i) {
+        if pos >= s.len() || s.byte(pos) != 47u8 {
+            break s[pos..s.len()].clone()
+        }
+        continue(pos + 1u64)
+    }
+}
+
+priv fn last_segment(s: str, sep: str) -> str {
+    let pair = std.text.rsplit_once(s, sep) catch { NotFound { .. } => return s.clone() }
+    pair.after
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    if st.kind == std.sys.FileKind.File {
+        return true
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        let resolved = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+        let target_st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => return false }
+        return target_st.kind == std.sys.FileKind.File
+    }
+    false
+}
+
+priv fn find_in_path(bin: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_var) = std.sys.Env.var("PATH") else {
+        return Option.None
+    }
+    let dirs = path_var.split(":")
+    for dir in dirs {
+        if !dir.is_empty() {
+            let cand = std.path.join(dir, bin)
+            if is_regular_file(cand) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn exit_is_success(ex: std.sys.Exit) -> bool {
+    match ex {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv const IOS_COMMAND_TIMEOUT_NS: u64 = 20_000_000_000
+
+priv fn run_cmd(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { sekans.util.SekansError } {
+    let cmd = std.sys.command(program)
+    cmd.timeout_ns = IOS_COMMAND_TIMEOUT_NS
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to run $program: ${std.sys.IoKind.message(kind)}")
+    }
+}
+
+// =========================================================================
+// Validators
+// =========================================================================
+
+/// Validates an iOS simulator/device UDID (1..=64 ASCII alphanumeric or `-`, no leading `-`).
+pub fn validate_udid(udid: str) -> str fails { sekans.util.SekansError } {
+    let trimmed = udid.trim()
+    if trimmed.is_empty() || trimmed.len() > 64u64 {
+        fail sekans.util.err("Invalid iOS UDID length")
+    }
+    if trimmed.starts_with("-") {
+        fail sekans.util.err("UDID cannot start with '-'")
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 {
+            fail sekans.util.err("Invalid character in UDID")
+        }
+    }
+    trimmed
+}
+
+pub fn is_valid_udid(udid: str) -> bool {
+    try {
+        let _ = validate_udid(udid)?
+        true
+    } catch {
+        sekans.util.SekansError { .. } => false
+    }
+}
+
+/// Validates an iOS bundle identifier (1..=255 ASCII alnum/`.`/`-`/`_`, no leading `-`).
+pub fn validate_bundle_id(bundle_id: str) -> str fails { sekans.util.SekansError } {
+    let trimmed = bundle_id.trim()
+    if trimmed.is_empty() || trimmed.len() > 255u64 || trimmed.starts_with("-") {
+        fail sekans.util.err("Invalid Bundle ID")
+    }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_ascii_alnum(b) && b != 46u8 && b != 45u8 && b != 95u8 {
+            fail sekans.util.err("Bundle ID contains invalid characters")
+        }
+    }
+    trimmed
+}
+
+pub fn is_valid_bundle_id(bundle_id: str) -> bool {
+    try {
+        let _ = validate_bundle_id(bundle_id)?
+        true
+    } catch {
+        sekans.util.SekansError { .. } => false
+    }
+}
+
+/// Validates a deep-link URL (1..=2048 bytes, no whitespace/control chars, valid RFC 3986 scheme + `://`).
+pub fn validate_deep_link(url: str) -> str fails { sekans.util.SekansError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || trimmed.len() > 2048u64 {
+        fail sekans.util.err("Invalid deep link URL")
+    }
+    for ch in trimmed.chars() {
+        if is_unicode_whitespace(ch) || is_unicode_control(ch) {
+            fail sekans.util.err("Deep link URL cannot contain whitespace or control characters")
+        }
+    }
+    let pair = std.text.split_once(trimmed, "://") catch {
+        NotFound { .. } => fail sekans.util.err("Deep link URL must contain '://'")
+    }
+    let scheme = pair.before
+    if scheme.is_empty() {
+        fail sekans.util.err("URL scheme cannot be empty")
+    }
+    if !is_ascii_alpha(scheme.byte(0u64)) {
+        fail sekans.util.err("Invalid URL scheme: $scheme")
+    }
+    for i in 1..scheme.len() {
+        let b = scheme.byte(i)
+        if !is_ascii_alnum(b) && b != 43u8 && b != 46u8 && b != 45u8 {
+            fail sekans.util.err("Invalid URL scheme: $scheme")
+        }
+    }
+    trimmed
+}
+
+pub fn is_valid_deep_link(url: str) -> bool {
+    try {
+        let _ = validate_deep_link(url)?
+        true
+    } catch {
+        sekans.util.SekansError { .. } => false
+    }
+}
+
+priv fn validate_coord(val: f64, name: str) -> f64 fails { sekans.util.SekansError } {
+    if !std.f64.is_finite(val) || val < 0.0 || val > 5000.0 {
+        fail sekans.util.err("Invalid $name coordinate")
+    }
+    val
+}
+
+priv fn validate_duration(val: Option<f64>, default_val: f64) -> f64 fails { sekans.util.SekansError } {
+    match val {
+        .None => default_val,
+        .Some(d) => {
+            if !std.f64.is_finite(d) || d <= 0.0 {
+                fail sekans.util.err("Invalid duration")
+            }
+            std.f64.clamp(d, 0.05, 5.0)
+        },
+    }
+}
+
+// =========================================================================
+// Binary discovery
+// =========================================================================
+
+pub fn find_axe_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SEKANS_AXE_BIN") is .Some(env_path) {
+        let trimmed = env_path.trim()
+        if !trimmed.is_empty() && is_regular_file(trimmed) {
+            return Option.Some(trimmed)
+        }
+    }
+    if std.sys.Env.var("SEKANS_LIBEXEC_DIR") is .Some(libexec) {
+        let trimmed = libexec.trim()
+        if !trimmed.is_empty() {
+            let cand = std.path.join(std.path.join(trimmed, "axe"), "axe")
+            if is_regular_file(cand) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let trimmed = xdg.trim()
+        if !trimmed.is_empty() {
+            let cand = std.path.join(std.path.join(std.path.join(trimmed, "sekans"), "axe"), "axe")
+            if is_regular_file(cand) {
+                return Option.Some(cand)
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let trimmed = home.trim()
+        if !trimmed.is_empty() {
+            let xdg_default = std.path.join(
+                std.path.join(std.path.join(std.path.join(trimmed, ".local"), "share"), "sekans"),
+                std.path.join("axe", "axe"),
+            )
+            if is_regular_file(xdg_default) {
+                return Option.Some(xdg_default)
+            }
+            let dot_sekans = std.path.join(std.path.join(std.path.join(trimmed, ".sekans"), "axe"), "axe")
+            if is_regular_file(dot_sekans) {
+                return Option.Some(dot_sekans)
+            }
+        }
+    }
+    if find_in_path("axe") is .Some(in_path) {
+        return Option.Some(in_path)
+    }
+    let candidates: [str; 2] = ["/opt/homebrew/bin/axe", "/usr/local/bin/axe"]
+    for i in 0..2u64 {
+        if is_regular_file(candidates[i]) {
+            return Option.Some(candidates[i].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn find_xcrun_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SEKANS_XCRUN_BIN") is .Some(env_path) {
+        let trimmed = env_path.trim()
+        if !trimmed.is_empty() && is_regular_file(trimmed) { return .Some(trimmed) }
+    }
+    if is_regular_file("/usr/bin/xcrun") {
+        return Option.Some("/usr/bin/xcrun")
+    }
+    find_in_path("xcrun")
+}
+
+pub fn is_axe_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    find_axe_binary().is_some()
+}
+
+pub fn is_xcrun_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    find_xcrun_binary().is_some()
+}
+
+// =========================================================================
+// AXe JSON envelope unwrapper
+// =========================================================================
+
+/// Unwraps raw JSON, `{data: ...}`, or AXe v2 `{data: {result: ...}}` envelopes.
+/// Returns `None` on malformed JSON or when `didError` is `true`.
+pub fn unwrap_axe_envelope(raw: str) -> Option<std.json.Value> {
+    let val = std.json.Value.parse(raw.trim()) catch { std.json.Bad { .. } => return Option.None }
+    if json_get_bool(val, "didError") == Option.Some(true) {
+        return Option.None
+    }
+    let data_res: Result<std.json.Value, NotFound> = try val.get("data")
+    match data_res {
+        .Ok(data) => {
+            let inner_res: Result<std.json.Value, NotFound> = try data.get("result")
+            match inner_res {
+                .Ok(result) => Option.Some(result),
+                .Err(_) => Option.Some(data),
+            }
+        },
+        .Err(_) => Option.Some(val),
+    }
+}
+
+// =========================================================================
+// Device parsing, merging, sorting, and live listing
+// =========================================================================
+
+pub fn is_device_booted(d: sekans.types.IosDevice) -> bool {
+    let lower = sekans.util.to_ascii_lower(d.state)
+    lower == "booted" || lower == "connected" || lower == "available" || lower == "ready"
+}
+
+pub fn device_platform_rank(d: sekans.types.IosDevice) -> u8 {
+    let plat = sekans.util.to_ascii_lower(d.platform)
+    let name = sekans.util.to_ascii_lower(d.name)
+    if plat.contains("ios") || name.contains("iphone") || name.contains("ipad") {
+        0u8
+    } else if plat.contains("vision") {
+        1u8
+    } else if plat.contains("tvos") {
+        2u8
+    } else if plat.contains("watch") || name.contains("watch") {
+        3u8
+    } else {
+        1u8
+    }
+}
+
+priv fn infer_platform(runtime: str, name: str) -> str {
+    let combined = sekans.util.to_ascii_lower("$runtime $name")
+    if combined.contains("watch") {
+        "watchOS"
+    } else if combined.contains("tvos") || combined.contains("apple tv") {
+        "tvOS"
+    } else if combined.contains("xros") || combined.contains("vision") {
+        "visionOS"
+    } else {
+        "iOS"
+    }
+}
+
+priv fn derive_physical_device_state(item: std.json.Value) -> str {
+    if item.get_view("checks") is .Some(checks_val) {
+        match checks_val {
+            std.json.Value.List { items } => {
+                if items.len() > 0u64 {
+                    let all_ready = true
+                    let disconnected = false
+                    for i in 0..items.len() {
+                        let chk = items.get(i)
+                        let id = json_get_str(chk, "id") ?? ""
+                        let status = sekans.util.to_ascii_lower(json_get_str(chk, "status") ?? "")
+                        let is_ok = status == "ready" || status == "ok" || status == "passed"
+                        if !is_ok {
+                            all_ready = false
+                            let id_lower = sekans.util.to_ascii_lower(id)
+                            if id_lower == "devicenotconnected" || id_lower.contains("notconnected") {
+                                disconnected = true
+                            }
+                        }
+                    }
+                    if all_ready {
+                        return "Ready"
+                    } else if disconnected {
+                        return "Disconnected"
+                    } else {
+                        return "Unready"
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if json_first_nonempty_str(item, ["state", "connectionState"]) is .Some(explicit) {
+        return explicit
+    }
+    if json_get_bool(item, "ready") == Option.Some(true) || json_get_bool(item, "isConnected") == Option.Some(true) {
+        return "Ready"
+    }
+    "Unknown"
+}
+
+pub fn parse_axe_simulators_json(raw: str) -> Vec<sekans.types.IosDevice> {
+    let .Some(root) = unwrap_axe_envelope(raw) else {
+        return []
+    }
+    let arr_val: Option<std.json.Value> = if root.is_array() {
+        Option.Some(root)
+    } else {
+        let sims_res: Result<std.json.Value, NotFound> = try root.get("simulators")
+        match sims_res {
+            .Ok(v) => if v.is_array() { Option.Some(v) } else { Option.None },
+            .Err(_) => {
+                let devs_res: Result<std.json.Value, NotFound> = try root.get("devices")
+                match devs_res {
+                    .Ok(v) => if v.is_array() { Option.Some(v) } else { Option.None },
+                    .Err(_) => Option.None,
+                }
+            },
+        }
+    }
+    let .Some(list_val) = arr_val else {
+        return []
+    }
+    let out: Vec<sekans.types.IosDevice> = []
+    match list_val {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if json_get_nonempty_str(item, "udid") is .Some(udid) {
+                    let name = json_get_str(item, "name") ?? "Simulator"
+                    let state = json_get_str(item, "state") ?? "Unknown"
+                    let runtime = json_get_str(item, "runtime")
+                        ?? (json_get_str(item, "osVersion")
+                        ?? (json_get_str(item, "os") ?? ""))
+                    let platform = json_get_str(item, "platform") ?? infer_platform(runtime, name)
+                    out.push(sekans.types.IosDevice {
+                        udid,
+                        name,
+                        state,
+                        runtime,
+                        platform,
+                        is_physical: false,
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_axe_devices_json(raw: str) -> Vec<sekans.types.IosDevice> {
+    let .Some(root) = unwrap_axe_envelope(raw) else {
+        return []
+    }
+    let arr_val: Option<std.json.Value> = if root.is_array() {
+        Option.Some(root)
+    } else {
+        let devs_res: Result<std.json.Value, NotFound> = try root.get("devices")
+        match devs_res {
+            .Ok(v) => if v.is_array() { Option.Some(v) } else { Option.None },
+            .Err(_) => Option.None,
+        }
+    }
+    let .Some(list_val) = arr_val else {
+        return []
+    }
+    let out: Vec<sekans.types.IosDevice> = []
+    match list_val {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if json_first_nonempty_str(item, ["udid", "identifier"]) is .Some(udid) {
+                    let name = json_get_str(item, "name") ?? "iOS Device"
+                    let state = derive_physical_device_state(item)
+                    let runtime = json_get_str(item, "osVersion")
+                        ?? (json_get_str(item, "runtime") ?? "")
+                    let platform = json_get_str(item, "platform") ?? infer_platform(runtime, name)
+                    out.push(sekans.types.IosDevice {
+                        udid,
+                        name,
+                        state,
+                        runtime,
+                        platform,
+                        is_physical: true,
+                    })
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn parse_simctl_devices_json(raw: str) -> Vec<sekans.types.IosDevice> {
+    let val = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return [] }
+    let devs_obj = val.get("devices") catch { NotFound { .. } => return [] }
+    let out: Vec<sekans.types.IosDevice> = []
+    match devs_obj {
+        std.json.Value.Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let runtime_key = keys.get(i)
+                let list_val = values.get(i)
+                let short_runtime = last_segment(runtime_key, ".").replace("-", " ")
+                match list_val {
+                    std.json.Value.List { items } => {
+                        for j in 0..items.len() {
+                            let item = items.get(j)
+                            if json_get_bool(item, "isAvailable") == Option.Some(false) {
+                                // unavailable runtime/device
+                            } else if json_get_str(item, "udid") is .Some(udid) {
+                                let name = json_get_str(item, "name") ?? "Simulator"
+                                let state = json_get_str(item, "state") ?? "Shutdown"
+                                let platform = infer_platform(short_runtime, name)
+                                out.push(sekans.types.IosDevice {
+                                    udid,
+                                    name,
+                                    state,
+                                    runtime: short_runtime.clone(),
+                                    platform,
+                                    is_physical: false,
+                                })
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b {
+        Ordering.Less
+    } else if a > b {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b {
+        Ordering.Equal
+    } else if !a && b {
+        Ordering.Less
+    } else {
+        Ordering.Greater
+    }
+}
+
+/// Deduplicates devices by UDID (simulators first, then physical) and sorts:
+/// booted first, then platform rank (iOS -> visionOS/other -> tvOS -> watchOS), then name.
+pub fn merge_and_sort_devices(
+    simulators: Vec<sekans.types.IosDevice>,
+    physical: Vec<sekans.types.IosDevice>,
+) -> Vec<sekans.types.IosDevice> {
+    let seen: Set<str> = Set.new()
+    let devices: Vec<sekans.types.IosDevice> = []
+    for d in simulators {
+        if seen.insert(d.udid.clone()) {
+            devices.push(d.clone())
+        }
+    }
+    for d in physical {
+        if seen.insert(d.udid.clone()) {
+            devices.push(d.clone())
+        }
+    }
+    devices.sort_by({ a, b =>
+        let boot_cmp = cmp_bool(is_device_booted(b), is_device_booted(a))
+        if boot_cmp != Ordering.Equal {
+            boot_cmp
+        } else {
+            let rank_cmp = cmp_u8(device_platform_rank(a), device_platform_rank(b))
+            if rank_cmp != Ordering.Equal {
+                rank_cmp
+            } else {
+                std.text.cmp(a.name, b.name)
+            }
+        }
+    })
+    devices
+}
+
+/// Picks the preferred booted device UDID: platform rank -> simulator before physical -> name.
+pub fn pick_preferred_device(devices: Vec<sekans.types.IosDevice>) -> Option<str> {
+    let booted: Vec<sekans.types.IosDevice> = []
+    for d in devices {
+        if is_device_booted(d) {
+            booted.push(d.clone())
+        }
+    }
+    if booted.is_empty() {
+        return Option.None
+    }
+    booted.sort_by({ a, b =>
+        let rank_cmp = cmp_u8(device_platform_rank(a), device_platform_rank(b))
+        if rank_cmp != Ordering.Equal {
+            rank_cmp
+        } else {
+            let phys_cmp = cmp_bool(a.is_physical, b.is_physical)
+            if phys_cmp != Ordering.Equal {
+                phys_cmp
+            } else {
+                std.text.cmp(a.name, b.name)
+            }
+        }
+    })
+    Option.Some(booted[0].udid.clone())
+}
+
+priv const MAX_DISCOVERY_STDOUT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+priv fn drain_exited_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    if out.len() > MAX_DISCOVERY_STDOUT_BYTES {
+        return false
+    }
+    loop () {
+        let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 5_000_000u64)
+        match r {
+            .Ok(n) => {
+                if out.len() > MAX_DISCOVERY_STDOUT_BYTES {
+                    return false
+                }
+                if n == 0u64 {
+                    return true
+                }
+                continue()
+            },
+            .Err(io_err) => {
+                // TimedOut after child already exited means an inherited descendant kept stdout open;
+                // keep the bytes already written by the exited child.
+                return io_err.kind == std.sys.IoKind.TimedOut
+            },
+        }
+    }
+}
+
+priv fn drain_live_stdout(mut child: std.sys.IoChild, mut out: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    let r: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut out, 0u64)
+    match r {
+        .Ok(_) => out.len() <= MAX_DISCOVERY_STDOUT_BYTES,
+        .Err(io_err) => io_err.kind == std.sys.IoKind.TimedOut || io_err.kind == std.sys.IoKind.WouldBlock,
+    }
+}
+
+priv fn run_cmd_stdout_opt(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(program, args)
+    match out_res {
+        .Ok(o) => if exit_is_success(o.status) { Option.Some(o.stdout) } else { Option.None },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Runs two independent AXe commands concurrently via `spawn_io` + `wait_within`.
+/// Uses Blood's standard bounded capture & OS command timeout (`IOS_COMMAND_TIMEOUT_NS`),
+/// handles inherited descendant stdout pipes cleanly, and falls back to `run_cmd` if
+/// `spawn_io` is unavailable (e.g., under mock `Process` test layers).
+priv fn run_cmd_pair_stdout(program: str, args_a: Vec<str>, args_b: Vec<str>)
+    -> (Option<str>, Option<str>) needs { std.sys.Clock, std.sys.Process } {
+    run_cmd_pair_stdout_timeout(program, args_a, args_b, IOS_COMMAND_TIMEOUT_NS)
+}
+
+priv fn run_cmd_pair_stdout_timeout(
+    program: str,
+    args_a: Vec<str>,
+    args_b: Vec<str>,
+    timeout_ns: u64,
+) -> (Option<str>, Option<str>) needs { std.sys.Clock, std.sys.Process } {
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }
+    let cmd_a = std.sys.command(program)
+    cmd_a.timeout_ns = timeout_ns
+    cmd_a.args = args_a.clone()
+    let cmd_b = std.sys.command(program)
+    cmd_b.timeout_ns = timeout_ns
+    cmd_b.args = args_b.clone()
+
+    let res_a: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd_a, opts)
+    let child_a = match move res_a {
+        .Ok(c) => move c,
+        .Err(_) => {
+            return (run_cmd_stdout_opt(program, args_a), run_cmd_stdout_opt(program, args_b))
+        },
+    }
+    let res_b: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd_b, opts)
+    let child_b = match move res_b {
+        .Ok(c) => move c,
+        .Err(_) => {
+            let out_a: Result<std.sys.Output, std.sys.IoError> = try std.sys.IoChild.close(move child_a)
+            let sa: Option<str> = match out_a {
+                .Ok(o) => if exit_is_success(o.status) { Option.Some(o.stdout) } else { Option.None },
+                .Err(_) => Option.None,
+            }
+            return (sa, run_cmd_stdout_opt(program, args_b))
+        },
+    }
+
+    // 0 = running, 1 = exited with status 0 & drained cleanly, 2 = failed / timed out / overflowed
+    let state_a: u8 = 0u8
+    let state_b: u8 = 0u8
+    let buf_a = std.bytes.Bytes.new()
+    let buf_b = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while state_a == 0u8 || state_b == 0u8 {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if state_a == 0u8 { state_a = 2u8 }
+            if state_b == 0u8 { state_b = 2u8 }
+            break
+        }
+        let rem = deadline - now
+        if state_a == 0u8 {
+            let base_a = if state_b != 0u8 { 25_000_000u64 } else { 5_000_000u64 }
+            let slice_a = if rem < base_a { rem } else { base_a }
+            let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child_a.wait_within(slice_a)
+            match r {
+                .Ok(.Some(ex)) => {
+                    if exit_is_success(ex) && drain_exited_stdout(mut child_a, mut buf_a) {
+                        state_a = 1u8
+                    } else {
+                        state_a = 2u8
+                    }
+                },
+                .Ok(.None) => {
+                    if !drain_live_stdout(mut child_a, mut buf_a) {
+                        state_a = 2u8
+                    }
+                },
+                .Err(_) => { state_a = 2u8 },
+            }
+        }
+        if state_b == 0u8 {
+            let now2 = std.sys.Clock.now()
+            if now2 >= deadline {
+                if state_a == 0u8 { state_a = 2u8 }
+                state_b = 2u8
+                break
+            }
+            let rem2 = deadline - now2
+            let base_b = if state_a != 0u8 { 25_000_000u64 } else { 5_000_000u64 }
+            let slice_b = if rem2 < base_b { rem2 } else { base_b }
+            let r: Result<Option<std.sys.Exit>, std.sys.IoError> = try child_b.wait_within(slice_b)
+            match r {
+                .Ok(.Some(ex)) => {
+                    if exit_is_success(ex) && drain_exited_stdout(mut child_b, mut buf_b) {
+                        state_b = 1u8
+                    } else {
+                        state_b = 2u8
+                    }
+                },
+                .Ok(.None) => {
+                    if !drain_live_stdout(mut child_b, mut buf_b) {
+                        state_b = 2u8
+                    }
+                },
+                .Err(_) => { state_b = 2u8 },
+            }
+        }
+    }
+    std.sys.IoChild.abort(move child_a)
+    std.sys.IoChild.abort(move child_b)
+    let sa: Option<str> = if state_a == 1u8 { Option.Some(std.text.from_utf8_lossy(buf_a.view_of())) } else { Option.None }
+    let sb: Option<str> = if state_b == 1u8 { Option.Some(std.text.from_utf8_lossy(buf_b.view_of())) } else { Option.None }
+    (sa, sb)
+}
+
+pub fn list_devices() -> Vec<sekans.types.IosDevice> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sims: Vec<sekans.types.IosDevice> = []
+    let phys: Vec<sekans.types.IosDevice> = []
+    if find_axe_binary() is .Some(axe) {
+        let (sims_raw, phys_raw) = run_cmd_pair_stdout(
+            axe,
+            ["--output", "json", "list-simulators"],
+            ["--output", "json", "list-devices"],
+        )
+        if sims_raw is .Some(raw) {
+            sims = parse_axe_simulators_json(raw)
+        }
+        if phys_raw is .Some(raw) {
+            phys = parse_axe_devices_json(raw)
+        }
+    }
+    if sims.is_empty() {
+        if find_xcrun_binary() is .Some(xcrun) {
+            let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(xcrun, ["simctl", "list", "devices", "-j"])
+            if out_res is .Ok(out) {
+                if exit_is_success(out.status) {
+                    sims = parse_simctl_devices_json(out.stdout)
+                }
+            }
+        }
+    }
+    merge_and_sort_devices(sims, phys)
+}
+
+pub fn resolve_udid(
+    configured: Option<str>,
+    override_udid: Option<str>,
+) -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if override_udid is .Some(u) {
+        let t = u.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    if configured is .Some(u) {
+        let t = u.trim()
+        if !t.is_empty() {
+            return Option.Some(t)
+        }
+    }
+    let devices = list_devices()
+    pick_preferred_device(devices)
+}
+
+// =========================================================================
+// Display size
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+pub struct DisplayInfo {
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn DisplayInfo.default_size() -> DisplayInfo {
+    DisplayInfo { width: 393.0, height: 852.0 }
+}
+
+priv fn first_dim_f64(val: std.json.Value, flat_keys: [str], nested_key: str) -> Option<f64> {
+    for i in 0..flat_keys.len {
+        if json_get_f64(val, flat_keys[i]) is .Some(v) {
+            return Option.Some(v)
+        }
+    }
+    if json_get_nested_f64(val, "size", nested_key) is .Some(v) {
+        return Option.Some(v)
+    }
+    json_get_nested_f64(val, "points", nested_key)
+}
+
+priv fn extract_display_dims(val: std.json.Value) -> Option<DisplayInfo> {
+    let w_opt = first_dim_f64(val, ["widthPoints", "width", "pointWidth", "pointsWidth"], "width")
+    let h_opt = first_dim_f64(val, ["heightPoints", "height", "pointHeight", "pointsHeight"], "height")
+    match (w_opt, h_opt) {
+        (.Some(w), .Some(h)) => {
+            if std.f64.is_finite(w) && std.f64.is_finite(h) && w > 0.0 && h > 0.0 {
+                Option.Some(DisplayInfo { width: w, height: h })
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+pub fn parse_axe_displays_json(raw: str) -> Option<DisplayInfo> {
+    let .Some(root) = unwrap_axe_envelope(raw) else {
+        return Option.None
+    }
+    let list_opt: Option<std.json.Value> = if root.is_array() {
+        Option.Some(root.clone())
+    } else {
+        let d_res: Result<std.json.Value, NotFound> = try root.get("displays")
+        match d_res {
+            .Ok(v) => if v.is_array() { Option.Some(v) } else { Option.None },
+            .Err(_) => {
+                let s_res: Result<std.json.Value, NotFound> = try root.get("screens")
+                match s_res {
+                    .Ok(v) => if v.is_array() { Option.Some(v) } else { Option.None },
+                    .Err(_) => Option.None,
+                }
+            },
+        }
+    }
+    if list_opt is .Some(arr_val) {
+        match arr_val {
+            std.json.Value.List { items } => {
+                let n = items.len()
+                if n > 0u64 {
+                    // Prefer active display (`isActive` or `active`)
+                    for i in 0..n {
+                        let d = items.get(i)
+                        if json_get_bool(d, "isActive") == Option.Some(true)
+                            || json_get_bool(d, "active") == Option.Some(true)
+                        {
+                            if extract_display_dims(d) is .Some(info) {
+                                return Option.Some(info)
+                            }
+                        }
+                    }
+                    if extract_display_dims(items.get(0u64)) is .Some(info) {
+                        return Option.Some(info)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    extract_display_dims(root)
+}
+
+pub fn get_display_size(udid: str) -> DisplayInfo needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let clean_udid = validate_udid(udid) catch {
+        sekans.util.SekansError { .. } => return DisplayInfo.default_size()
+    }
+    if find_axe_binary() is .Some(axe) {
+        let out_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(axe, ["--output", "json", "displays", "--udid", clean_udid.clone()])
+        if out_res is .Ok(out) {
+            if exit_is_success(out.status) {
+                if parse_axe_displays_json(out.stdout) is .Some(info) {
+                    return info
+                }
+            }
+        }
+        // Fallback: root frame from describe-ui
+        let ui_res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(axe, ["describe-ui", "--udid", clean_udid.clone()])
+        if ui_res is .Ok(out) {
+            if exit_is_success(out.status) {
+                let empty_map: Map<str, sekans.types.SourceMapEntry> = Map.new()
+                let nodes_res: Result<Vec<sekans.types.AxNode>, sekans.util.SekansError> = try parse_ax_tree(out.stdout, empty_map)
+                if nodes_res is .Ok(nodes) {
+                    for n in nodes {
+                        if n.frame.width > 50.0 && n.frame.height > 50.0 {
+                            return DisplayInfo { width: n.frame.width, height: n.frame.height }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DisplayInfo.default_size()
+}
+
+// =========================================================================
+// Raw MJPEG frame parser (cancel-safe) & stream builder
+// =========================================================================
+
+/// Recycle long-lived `axe stream-video` children periodically to bound upstream
+/// CoreGraphics/CGImage memory accumulation inside older AXe (< 2.3.0, ~6 MB/frame).
+/// AXe >= 2.3.0 (e.g., `bilalbayram/AXe` direct-CGImage build) uses flat memory and
+/// relaxes recycling to avoid periodic frame-pacing hitches.
+pub const AXE_STREAM_RECYCLE_FRAMES: u64 = 60u64
+pub const AXE_STREAM_RECYCLE_NS: u64 = 15000000000u64
+pub const AXE_STREAM_RECYCLE_FRAMES_MODERN: u64 = 36000u64
+pub const AXE_STREAM_RECYCLE_NS_MODERN: u64 = 1800000000000u64
+priv const AXE_VERSION_TIMEOUT_NS: u64 = 2000000000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamRecyclePolicy {
+    pub max_frames: u64,
+    pub max_ns: u64,
+}
+
+pub fn parse_axe_semver(raw: str) -> Option<(u64, u64, u64)> {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if is_ascii_digit(raw.byte(i)) {
+            let p1 = i
+            while p1 < n && is_ascii_digit(raw.byte(p1)) { p1 += 1u64 }
+            if p1 < n && raw.byte(p1) == 46u8 {
+                let s2 = p1 + 1u64
+                let p2 = s2
+                while p2 < n && is_ascii_digit(raw.byte(p2)) { p2 += 1u64 }
+                if p2 > s2 && p2 < n && raw.byte(p2) == 46u8 {
+                    let s3 = p2 + 1u64
+                    let p3 = s3
+                    while p3 < n && is_ascii_digit(raw.byte(p3)) { p3 += 1u64 }
+                    if p3 > s3 {
+                        let parsed: Option<(u64, u64, u64)> = try {
+                            let maj = std.num.parse_u64(raw[i..p1])?
+                            let min = std.num.parse_u64(raw[s2..p2])?
+                            let pat = std.num.parse_u64(raw[s3..p3])?
+                            Option.Some((maj, min, pat))
+                        } catch {
+                            _ => Option.None,
+                        }
+                        if parsed is .Some(v) {
+                            return Option.Some(v)
+                        }
+                    }
+                }
+            }
+            i = p1
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+pub fn is_leak_free_axe_version(raw: str) -> bool {
+    match parse_axe_semver(raw) {
+        .Some((major, minor, _)) => major > 2u64 || (major == 2u64 && minor >= 3u64),
+        .None => false,
+    }
+}
+
+pub fn detect_axe_version() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(axe) = find_axe_binary() else { return Option.None }
+    let cmd = std.sys.command(axe.clone())
+    cmd.timeout_ns = AXE_VERSION_TIMEOUT_NS
+    std.sys.arg(mut cmd, "--version")
+    let run_res: Result<std.sys.Output, std.sys.IoError> = try std.sys.Process.run_status(cmd)
+    let cli_ver: Option<str> = match run_res {
+        .Ok(out) => {
+            if exit_is_success(out.status) {
+                let trimmed = out.stdout.trim()
+                if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+            } else {
+                Option.None
+            }
+        },
+        .Err(_) => Option.None,
+    }
+    if cli_ver is .Some(v) {
+        if parse_axe_semver(v).is_some() {
+            return Option.Some(v.clone())
+        }
+    }
+    // Fallback for tagless fork builds installed by scripts/build-axe.sh: read sibling VERSION stamp.
+    let dir = std.path.parent(axe) catch { std.NotFound { .. } => "" }
+    if !dir.is_empty() {
+        let stamp_path = std.path.join(dir, "VERSION")
+        let stamp_res: Option<str> = try std.sys.Fs.read_text(stamp_path)
+        if stamp_res is .Some(raw) {
+            let trimmed = raw.trim()
+            if !trimmed.is_empty() {
+                return Option.Some(trimmed)
+            }
+        }
+    }
+    cli_ver
+}
+
+pub fn stream_recycle_frame_limit() -> u64 needs { std.sys.Env } {
+    if std.sys.Env.var("SEKANS_AXE_RECYCLE_FRAMES") is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+        if parsed > 0u64 { return parsed }
+    }
+    AXE_STREAM_RECYCLE_FRAMES
+}
+
+pub fn stream_recycle_policy() -> StreamRecyclePolicy needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.sys.Env.var("SEKANS_AXE_RECYCLE_FRAMES") is .Some(raw) {
+        let parsed = std.num.parse_u64(raw.trim()) catch { _ => 0u64 }
+        if parsed > 0u64 {
+            return StreamRecyclePolicy { max_frames: parsed, max_ns: AXE_STREAM_RECYCLE_NS }
+        }
+    }
+    if detect_axe_version() is .Some(ver) {
+        if is_leak_free_axe_version(ver) {
+            return StreamRecyclePolicy {
+                max_frames: AXE_STREAM_RECYCLE_FRAMES_MODERN,
+                max_ns: AXE_STREAM_RECYCLE_NS_MODERN,
+            }
+        }
+    }
+    StreamRecyclePolicy { max_frames: AXE_STREAM_RECYCLE_FRAMES, max_ns: AXE_STREAM_RECYCLE_NS }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct StreamParams {
+    pub fps: u8,
+    pub quality: u8,
+    pub scale: f64,
+}
+
+pub fn clamp_stream_params(fps: Option<u8>, quality: Option<u8>, scale: Option<f64>) -> StreamParams {
+    let f_raw = fps ?? 20u8
+    let f = if f_raw < 1u8 { 1u8 } else if f_raw > 30u8 { 30u8 } else { f_raw }
+    let q_raw = quality ?? 75u8
+    let q = if q_raw < 1u8 { 1u8 } else if q_raw > 100u8 { 100u8 } else { q_raw }
+    let s_raw = scale ?? 0.50
+    let s = if std.f64.is_finite(s_raw) { std.f64.clamp(s_raw, 0.1, 1.0) } else { 0.50 }
+    StreamParams { fps: f, quality: q, scale: s }
+}
+
+pub fn build_stream_axe_args(udid: str, params: StreamParams) -> Vec<str> fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let p = clamp_stream_params(Option.Some(params.fps), Option.Some(params.quality), Option.Some(params.scale))
+    [
+        "stream-video",
+        "--udid",
+        clean_udid,
+        "--format",
+        "raw",
+        "--fps",
+        "${p.fps}",
+        "--quality",
+        "${p.quality}",
+        "--scale",
+        std.text.fmt_f64_fixed(p.scale, 2u64),
+    ]
+}
+
+pub fn build_mjpeg_chunk(jpeg: [u8]) -> Vec<u8> {
+    let header = "--$MJPEG_BOUNDARY\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.len}\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + jpeg.len + 2u64)
+    out.push_str(header)
+    out.push_bytes(jpeg)
+    out.push_str("\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@derive(std.Eq, std.Show)
+pub enum RawFrameEvent {
+    Frame { data: Vec<u8> },
+    TimedOut,
+    Eof,
+}
+
+/// Incremental, cancel-safe parser for AXe `--format raw` (4-byte big-endian length + JPEG bytes).
+/// Retains partial header and payload bytes across read/timeout boundaries and validates the
+/// 4-byte length (`1..=MAX_MJPEG_FRAME_BYTES`) BEFORE allocating the payload buffer.
+pub struct RawFrameReader {
+    priv header_buf: [u8; 4],
+    priv header_filled: u64,
+    priv expected_len: u64,
+    priv payload_buf: Vec<u8>,
+    priv ready_frames: Vec<Vec<u8>>,
+    priv ready_head: u64,
+}
+
+pub fn RawFrameReader.new() -> RawFrameReader {
+    RawFrameReader {
+        header_buf: [0u8; 4],
+        header_filled: 0u64,
+        expected_len: 0u64,
+        payload_buf: [],
+        ready_frames: [],
+        ready_head: 0u64,
+    }
+}
+
+pub fn RawFrameReader.is_idle(r: RawFrameReader) -> bool {
+    r.header_filled == 0u64 && r.expected_len == 0u64 && r.ready_head >= r.ready_frames.len()
+}
+
+pub fn RawFrameReader.header_bytes_buffered(r: RawFrameReader) -> u64 {
+    r.header_filled
+}
+
+pub fn RawFrameReader.payload_bytes_buffered(r: RawFrameReader) -> u64 {
+    r.payload_buf.len()
+}
+
+pub fn RawFrameReader.feed(
+    mut r: RawFrameReader,
+    chunk: [u8],
+) -> Vec<Vec<u8>> fails { sekans.util.SekansError } {
+    let out: Vec<Vec<u8>> = []
+    let n = chunk.len
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break
+        }
+        if r.expected_len == 0u64 {
+            let need = 4u64 - r.header_filled
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for i in 0..take {
+                r.header_buf[r.header_filled + i] = chunk[pos + i]
+            }
+            r.header_filled += take
+            let next_pos = pos + take
+            if r.header_filled == 4u64 {
+                let len: u64 = (r.header_buf[0].to_u64() << 24u64)
+                    | (r.header_buf[1].to_u64() << 16u64)
+                    | (r.header_buf[2].to_u64() << 8u64)
+                    | r.header_buf[3].to_u64()
+                r.header_filled = 0u64
+                if len == 0u64 || len > MAX_MJPEG_FRAME_BYTES {
+                    fail sekans.util.err("Invalid MJPEG frame size: $len bytes (limit $MAX_MJPEG_FRAME_BYTES)")
+                }
+                r.expected_len = len
+                r.payload_buf = Vec.with_capacity(len)
+            }
+            continue(next_pos)
+        } else {
+            let need = r.expected_len - r.payload_buf.len()
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            r.payload_buf.push_bytes(chunk[pos..(pos + take)])
+            let next_pos = pos + take
+            if r.payload_buf.len() == r.expected_len {
+                let frame = std.mem.replace(mut r.payload_buf, [])
+                r.expected_len = 0u64
+                out.push(move frame)
+            }
+            continue(next_pos)
+        }
+    }
+    out
+}
+
+/// Validates clean EOF (no half-read header or payload remaining).
+pub fn RawFrameReader.finish_eof(r: RawFrameReader) fails { sekans.util.SekansError } {
+    if r.expected_len > 0u64 {
+        fail sekans.util.err("Truncated MJPEG frame body (EOF)")
+    }
+    if r.header_filled > 0u64 {
+        fail sekans.util.err("Truncated MJPEG frame length header (EOF)")
+    }
+}
+
+/// Incremental, single-allocation MJPEG chunk builder for AXe `--format raw`
+/// (4-byte big-endian length + JPEG bytes). Writes the multipart boundary header
+/// immediately upon parsing the 4-byte length, streams payload bytes directly into
+/// the final chunk buffer, and appends `\r\n` on completion — eliminating the
+/// intermediate JPEG Vec allocation and full-frame copy.
+pub struct MjpegFrameReader {
+    priv header_buf: [u8; 4],
+    priv header_filled: u64,
+    priv expected_len: u64,
+    priv payload_read: u64,
+    priv chunk_buf: Vec<u8>,
+}
+
+pub fn MjpegFrameReader.new() -> MjpegFrameReader {
+    MjpegFrameReader {
+        header_buf: [0u8; 4],
+        header_filled: 0u64,
+        expected_len: 0u64,
+        payload_read: 0u64,
+        chunk_buf: [],
+    }
+}
+
+pub fn MjpegFrameReader.feed_into(
+    mut r: MjpegFrameReader,
+    chunk: [u8],
+    mut out: Vec<Vec<u8>>,
+) fails { sekans.util.SekansError } {
+    let n = chunk.len
+    loop (pos: u64 = 0u64) {
+        if pos >= n {
+            break
+        }
+        if r.expected_len == 0u64 {
+            let need = 4u64 - r.header_filled
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            for i in 0..take {
+                r.header_buf[r.header_filled + i] = chunk[pos + i]
+            }
+            r.header_filled += take
+            let next_pos = pos + take
+            if r.header_filled == 4u64 {
+                let len: u64 = (r.header_buf[0].to_u64() << 24u64)
+                    | (r.header_buf[1].to_u64() << 16u64)
+                    | (r.header_buf[2].to_u64() << 8u64)
+                    | r.header_buf[3].to_u64()
+                r.header_filled = 0u64
+                if len == 0u64 || len > MAX_MJPEG_FRAME_BYTES {
+                    fail sekans.util.err("Invalid MJPEG frame size: $len bytes (limit $MAX_MJPEG_FRAME_BYTES)")
+                }
+                let header = "--$MJPEG_BOUNDARY\r\nContent-Type: image/jpeg\r\nContent-Length: $len\r\n\r\n"
+                let buf: Vec<u8> = Vec.with_capacity(header.len() + len + 2u64)
+                buf.push_bytes(header)
+                r.chunk_buf = move buf
+                r.expected_len = len
+                r.payload_read = 0u64
+            }
+            continue(next_pos)
+        } else {
+            let need = r.expected_len - r.payload_read
+            let avail = n - pos
+            let take = if avail < need { avail } else { need }
+            r.chunk_buf.push_bytes(chunk[pos..(pos + take)])
+            r.payload_read += take
+            let next_pos = pos + take
+            if r.payload_read == r.expected_len {
+                r.chunk_buf.push_bytes("\r\n")
+                let framed = std.mem.replace(mut r.chunk_buf, [])
+                r.expected_len = 0u64
+                r.payload_read = 0u64
+                out.push(move framed)
+            }
+            continue(next_pos)
+        }
+    }
+}
+
+pub fn MjpegFrameReader.feed(
+    mut r: MjpegFrameReader,
+    chunk: [u8],
+) -> Vec<Vec<u8>> fails { sekans.util.SekansError } {
+    let out: Vec<Vec<u8>> = []
+    r.feed_into(chunk, mut out)?
+    out
+}
+
+priv fn pop_ready_frame(mut r: RawFrameReader) -> Option<Vec<u8>> {
+    if r.ready_head >= r.ready_frames.len() {
+        return Option.None
+    }
+    let idx = r.ready_head
+    r.ready_head += 1u64
+    let frame_opt: Option<Vec<u8>> = try {
+        Option.Some(std.Vec.take(mut r.ready_frames, idx)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    if r.ready_head >= r.ready_frames.len() {
+        r.ready_frames.clear()
+        r.ready_head = 0u64
+    }
+    frame_opt
+}
+
+/// Cancel-safe single-frame reader over a live `std.sys.IoChild` stdout pipe.
+/// Returns `TimedOut` if the deadline elapses mid-header or mid-payload while keeping all
+/// partial bytes intact inside `r` for the next call.
+pub fn RawFrameReader.read_next_within(
+    mut r: RawFrameReader,
+    mut child: std.sys.IoChild,
+    timeout_ns: u64,
+) -> RawFrameEvent fails { sekans.util.SekansError } {
+    if pop_ready_frame(mut r) is .Some(f) {
+        return RawFrameEvent.Frame { data: f }
+    }
+    let scratch = std.bytes.Bytes.new()
+    loop () {
+        scratch.clear()
+        let read_res: Result<u64, std.sys.IoError> = try child.read_stdout_within(mut scratch, timeout_ns)
+        match read_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    r.finish_eof()?
+                    return RawFrameEvent.Eof
+                }
+                let frames = r.feed(scratch.view_of())?
+                if !frames.is_empty() {
+                    for f in move frames {
+                        r.ready_frames.push(move f)
+                    }
+                    if pop_ready_frame(mut r) is .Some(first) {
+                        return RawFrameEvent.Frame { data: first }
+                    }
+                }
+                continue()
+            },
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.TimedOut {
+                    return RawFrameEvent.TimedOut
+                }
+                fail sekans.util.err("Failed reading AXe stream: ${std.sys.IoKind.message(io_err.kind)}")
+            },
+        }
+    }
+}
+
+pub fn spawn_mjpeg_child(
+    udid: str,
+    params: StreamParams,
+) -> std.sys.IoChild needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let args = build_stream_axe_args(udid, params)?
+    let .Some(axe_bin) = find_axe_binary() else {
+        fail sekans.util.err("`axe` binary not found. Install with: brew install cameroncooke/axe/axe")
+    }
+    let cmd = std.sys.command(axe_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to start axe stream-video: ${std.sys.IoKind.message(kind)}")
+    }
+}
+
+// =========================================================================
+// Input actions
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub enum IosInputAction {
+    Tap { x: f64, y: f64 },
+    Swipe { start_x: f64, start_y: f64, end_x: f64, end_y: f64, duration: Option<f64> },
+    Drag { start_x: f64, start_y: f64, end_x: f64, end_y: f64, duration: Option<f64> },
+    Type { text: str },
+    Button { name: str },
+    Key { keycode: u8 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ValidatedInputCommand {
+    pub args: Vec<str>,
+    pub stdin_payload: Option<str>,
+    pub breadcrumb: str,
+}
+
+pub fn validate_input_action(action: IosInputAction) -> IosInputAction fails { sekans.util.SekansError } {
+    match action {
+        IosInputAction.Tap { x, y } => {
+            let vx = validate_coord(x, "x")?
+            let vy = validate_coord(y, "y")?
+            IosInputAction.Tap { x: vx, y: vy }
+        },
+        IosInputAction.Swipe { start_x, start_y, end_x, end_y, duration } => {
+            let sx = validate_coord(start_x, "start_x")?
+            let sy = validate_coord(start_y, "start_y")?
+            let ex = validate_coord(end_x, "end_x")?
+            let ey = validate_coord(end_y, "end_y")?
+            let dur = validate_duration(duration, 0.35)?
+            IosInputAction.Swipe { start_x: sx, start_y: sy, end_x: ex, end_y: ey, duration: Option.Some(dur) }
+        },
+        IosInputAction.Drag { start_x, start_y, end_x, end_y, duration } => {
+            let sx = validate_coord(start_x, "start_x")?
+            let sy = validate_coord(start_y, "start_y")?
+            let ex = validate_coord(end_x, "end_x")?
+            let ey = validate_coord(end_y, "end_y")?
+            let dur = validate_duration(duration, 0.60)?
+            IosInputAction.Drag { start_x: sx, start_y: sy, end_x: ex, end_y: ey, duration: Option.Some(dur) }
+        },
+        IosInputAction.Type { text } => {
+            if text.is_empty() || text.len() > 1024u64 {
+                fail sekans.util.err("Text must be between 1 and 1024 bytes")
+            }
+            IosInputAction.Type { text: text.clone() }
+        },
+        IosInputAction.Button { name } => {
+            let clean = sekans.util.to_ascii_lower(name.trim())
+            if !list_contains_str(VALID_BUTTONS[0..5], clean) {
+                fail sekans.util.err("Unsupported hardware button: $name (allowed: home, lock, side-button, siri, apple-pay)")
+            }
+            IosInputAction.Button { name: clean }
+        },
+        IosInputAction.Key { keycode } => IosInputAction.Key { keycode },
+    }
+}
+
+priv fn require_json_f64(val: std.json.Value, key: str) -> f64 fails { sekans.util.SekansError } {
+    let .Some(n) = json_get_f64(val, key) else {
+        fail sekans.util.err("Missing or invalid numeric field: $key")
+    }
+    n
+}
+
+pub fn parse_and_validate_input_action(json_str: str) -> IosInputAction fails { sekans.util.SekansError } {
+    let val = std.json.Value.parse(json_str.trim()) catch {
+        std.json.Bad { .. } => fail sekans.util.err("Invalid input action JSON")
+    }
+    validate_input_action(parse_input_action(val)?)?
+}
+
+pub fn parse_input_action(val: std.json.Value) -> IosInputAction fails { sekans.util.SekansError } {
+    let .Some(kind) = json_get_str(val, "action") else {
+        fail sekans.util.err("Missing 'action' field")
+    }
+    let parsed: IosInputAction = if kind == "tap" {
+        let x = require_json_f64(val, "x")?
+        let y = require_json_f64(val, "y")?
+        IosInputAction.Tap { x, y }
+    } else if kind == "swipe" {
+        let sx = require_json_f64(val, "start_x")?
+        let sy = require_json_f64(val, "start_y")?
+        let ex = require_json_f64(val, "end_x")?
+        let ey = require_json_f64(val, "end_y")?
+        let dur: Option<f64> = if val.get_view("duration") is .Some(dv) {
+            if dv.is_null() {
+                Option.None
+            } else {
+                let .Some(d) = dv.as_f64() else {
+                    fail sekans.util.err("Invalid duration field")
+                }
+                Option.Some(d)
+            }
+        } else {
+            Option.None
+        }
+        IosInputAction.Swipe { start_x: sx, start_y: sy, end_x: ex, end_y: ey, duration: dur }
+    } else if kind == "drag" {
+        let sx = require_json_f64(val, "start_x")?
+        let sy = require_json_f64(val, "start_y")?
+        let ex = require_json_f64(val, "end_x")?
+        let ey = require_json_f64(val, "end_y")?
+        let dur: Option<f64> = if val.get_view("duration") is .Some(dv) {
+            if dv.is_null() {
+                Option.None
+            } else {
+                let .Some(d) = dv.as_f64() else {
+                    fail sekans.util.err("Invalid duration field")
+                }
+                Option.Some(d)
+            }
+        } else {
+            Option.None
+        }
+        IosInputAction.Drag { start_x: sx, start_y: sy, end_x: ex, end_y: ey, duration: dur }
+    } else if kind == "type" {
+        let .Some(text) = json_get_str(val, "text") else {
+            fail sekans.util.err("Missing 'text' field")
+        }
+        IosInputAction.Type { text }
+    } else if kind == "button" {
+        let .Some(name) = json_get_str(val, "name") else {
+            fail sekans.util.err("Missing 'name' field")
+        }
+        IosInputAction.Button { name }
+    } else if kind == "key" {
+        let .Some(kc) = json_get_u64(val, "keycode") else {
+            fail sekans.util.err("Missing or invalid 'keycode' field")
+        }
+        if kc > 255u64 {
+            fail sekans.util.err("keycode must be between 0 and 255")
+        }
+        IosInputAction.Key { keycode: kc.to_u8() }
+    } else {
+        fail sekans.util.err("Unsupported input action: $kind")
+    }
+    parsed
+}
+
+pub fn input_action_breadcrumb(action: IosInputAction) -> str fails { sekans.util.SekansError } {
+    let valid = validate_input_action(action)?
+    match valid {
+        IosInputAction.Tap { x, y } => {
+            "tap (${std.text.fmt_f64_fixed(x, 0u64)}, ${std.text.fmt_f64_fixed(y, 0u64)})"
+        },
+        IosInputAction.Swipe { start_x, start_y, end_x, end_y, .. } => {
+            "swipe (${std.text.fmt_f64_fixed(start_x, 0u64)},${std.text.fmt_f64_fixed(start_y, 0u64)})→(${std.text.fmt_f64_fixed(end_x, 0u64)},${std.text.fmt_f64_fixed(end_y, 0u64)})"
+        },
+        IosInputAction.Drag { start_x, start_y, end_x, end_y, .. } => {
+            "drag (${std.text.fmt_f64_fixed(start_x, 0u64)},${std.text.fmt_f64_fixed(start_y, 0u64)})→(${std.text.fmt_f64_fixed(end_x, 0u64)},${std.text.fmt_f64_fixed(end_y, 0u64)})"
+        },
+        IosInputAction.Type { text } => {
+            let count = sekans.util.char_count(text)
+            "type ($count chars, redacted)"
+        },
+        IosInputAction.Button { name } => "button $name",
+        IosInputAction.Key { keycode } => "key $keycode",
+    }
+}
+
+pub fn input_action_to_axe_args(
+    udid: str,
+    action: IosInputAction,
+) -> ValidatedInputCommand fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let valid = validate_input_action(action)?
+    let breadcrumb = input_action_breadcrumb(valid)?
+    match valid {
+        IosInputAction.Tap { x, y } => ValidatedInputCommand {
+            args: [
+                "tap",
+                "-x",
+                std.text.fmt_f64_fixed(x, 1u64),
+                "-y",
+                std.text.fmt_f64_fixed(y, 1u64),
+                "--udid",
+                clean_udid,
+            ],
+            stdin_payload: Option.None,
+            breadcrumb,
+        },
+        IosInputAction.Swipe { start_x, start_y, end_x, end_y, duration } => {
+            let dur = duration ?? 0.35
+            ValidatedInputCommand {
+                args: [
+                    "swipe",
+                    "--start-x",
+                    std.text.fmt_f64_fixed(start_x, 1u64),
+                    "--start-y",
+                    std.text.fmt_f64_fixed(start_y, 1u64),
+                    "--end-x",
+                    std.text.fmt_f64_fixed(end_x, 1u64),
+                    "--end-y",
+                    std.text.fmt_f64_fixed(end_y, 1u64),
+                    "--duration",
+                    std.text.fmt_f64_fixed(dur, 2u64),
+                    "--udid",
+                    clean_udid,
+                ],
+                stdin_payload: Option.None,
+                breadcrumb,
+            }
+        },
+        IosInputAction.Drag { start_x, start_y, end_x, end_y, duration } => {
+            let dur = duration ?? 0.60
+            ValidatedInputCommand {
+                args: [
+                    "drag",
+                    "--start-x",
+                    std.text.fmt_f64_fixed(start_x, 1u64),
+                    "--start-y",
+                    std.text.fmt_f64_fixed(start_y, 1u64),
+                    "--end-x",
+                    std.text.fmt_f64_fixed(end_x, 1u64),
+                    "--end-y",
+                    std.text.fmt_f64_fixed(end_y, 1u64),
+                    "--duration",
+                    std.text.fmt_f64_fixed(dur, 2u64),
+                    "--udid",
+                    clean_udid,
+                ],
+                stdin_payload: Option.None,
+                breadcrumb,
+            }
+        },
+        IosInputAction.Type { text } => ValidatedInputCommand {
+            args: ["type", "--stdin", "--udid", clean_udid],
+            stdin_payload: Option.Some(text),
+            breadcrumb,
+        },
+        IosInputAction.Button { name } => ValidatedInputCommand {
+            args: ["button", name, "--udid", clean_udid],
+            stdin_payload: Option.None,
+            breadcrumb,
+        },
+        IosInputAction.Key { keycode } => ValidatedInputCommand {
+            args: ["key", "$keycode", "--udid", clean_udid],
+            stdin_payload: Option.None,
+            breadcrumb,
+        },
+    }
+}
+
+pub fn execute_input_action(
+    udid: str,
+    action: IosInputAction,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let spec = input_action_to_axe_args(udid, action)?
+    let .Some(axe_bin) = find_axe_binary() else {
+        fail sekans.util.err("`axe` not found")
+    }
+    let out: std.sys.Output = match spec.stdin_payload {
+        .Some(payload) => {
+            let cmd = std.sys.command(axe_bin)
+            cmd.timeout_ns = IOS_COMMAND_TIMEOUT_NS
+            for a in spec.args {
+                std.sys.arg(mut cmd, a)
+            }
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+                std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to start axe input command: ${std.sys.IoKind.message(kind)}")
+            }
+            let payload_bytes = std.bytes.of_str(payload)
+            let write_err: Option<std.sys.IoKind> = try {
+                child.write_all(payload_bytes.view_of())?
+                child.close_stdin()
+                Option.None
+            } catch {
+                std.sys.IoError { kind, .. } => Option.Some(kind)
+            }
+            if write_err is .Some(kind) {
+                child.abort()
+                fail sekans.util.err("Failed writing stdin to axe: ${std.sys.IoKind.message(kind)}")
+            }
+            child.close() catch {
+                std.sys.IoError { kind, .. } => fail sekans.util.err("Failed waiting for axe input command: ${std.sys.IoKind.message(kind)}")
+            }
+        },
+        .None => run_cmd(axe_bin, spec.args)?,
+    }
+
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        let stdout = out.stdout.trim()
+        let msg = if !stderr.is_empty() { stderr } else { stdout }
+        fail sekans.util.err("axe input error: $msg")
+    }
+    spec.breadcrumb
+}
+
+// =========================================================================
+// Source-map sanitization
+// =========================================================================
+
+/// Sanitizes a SekansKit source-map entry: redacts & caps `view_name` (128), `file` (256),
+/// sorts props lexicographically, caps to 16 entries, redacts sensitive values, and
+/// deterministically disambiguates colliding sanitized keys with ` [2]`, ` [3]`, ...
+pub fn sanitize_source_map_entry(entry: sekans.types.SourceMapEntry) -> sekans.types.SourceMapEntry {
+    let view_name = sekans.util.take_chars(sekans.redact.redact_text(entry.view_name), 128u64)
+    let file = sekans.util.take_chars(sekans.redact.redact_text(entry.file), 256u64)
+
+    let pairs: Vec<(str, str)> = []
+    for p in entry.props {
+        pairs.push((p.0.clone(), p.1.clone()))
+    }
+    pairs.sort_by({ a, b =>
+        let kc = std.text.cmp(a.0, b.0)
+        if kc != Ordering.Equal { kc } else { std.text.cmp(a.1, b.1) }
+    })
+
+    let limit = std.num.min<u64>(pairs.len(), SOURCE_MAP_MAX_PROPS)
+    let out_props: Vec<(str, str)> = Vec.with_capacity(limit)
+    let used_keys: Set<str> = Set.new()
+    let next_suffix: Map<str, u64> = Map.new()
+
+    for i in 0..limit {
+        let raw_k = pairs[i].0
+        let raw_v = pairs[i].1
+        let base_key = sekans.util.take_chars(sekans.redact.redact_text(raw_k), 64u64)
+        let safe_key: str = if used_keys.contains(base_key) {
+            let start_counter = next_suffix.lookup(base_key) ?? 2u64
+            loop (counter: u64 = start_counter) {
+                let suffix = " [$counter]"
+                let suffix_chars = sekans.util.char_count(suffix)
+                let max_base = if 64u64 > suffix_chars { 64u64 - suffix_chars } else { 0u64 }
+                let cand = "${sekans.util.take_chars(base_key, max_base)}$suffix"
+                if !used_keys.contains(cand) {
+                    next_suffix.insert(base_key.clone(), counter + 1u64)
+                    break cand
+                }
+                continue(counter + 1u64)
+            }
+        } else {
+            base_key
+        }
+        let _ = used_keys.insert(safe_key.clone())
+        let safe_val: str = if sekans.redact.is_sensitive_field_key(raw_k) {
+            "[REDACTED]"
+        } else {
+            sekans.util.take_chars(sekans.redact.redact_text(raw_v), 128u64)
+        }
+        out_props.push((safe_key, safe_val))
+    }
+
+    out_props.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+
+    sekans.types.SourceMapEntry {
+        view_name,
+        file,
+        line: entry.line,
+        props: out_props,
+    }
+}
+
+// =========================================================================
+// AX tree parsing & hit testing
+// =========================================================================
+
+priv fn is_text_entry_role(role: str) -> bool {
+    let lower = sekans.util.to_ascii_lower(role)
+    lower.contains("textfield")
+        || lower.contains("textview")
+        || lower.contains("searchfield")
+        || lower.contains("textarea")
+        || lower.contains("secure")
+        || lower.contains("password")
+        || lower.contains("combobox")
+        || lower.contains("edittext")
+}
+
+priv fn extract_frame_num(obj: std.json.Value, keys: [str], nest_a: str, nest_b: str) -> f64 {
+    for i in 0..keys.len {
+        if json_get_f64(obj, keys[i]) is .Some(v) {
+            if std.f64.is_finite(v) {
+                return v
+            }
+        }
+    }
+    if json_get_nested_f64(obj, nest_a, nest_b) is .Some(v) {
+        if std.f64.is_finite(v) {
+            return v
+        }
+    }
+    0.0
+}
+
+priv fn extract_ax_frame(val: Option<view std.json.Value>) -> sekans.types.AxFrame {
+    let .Some(frame_val) = val else {
+        return sekans.types.AxFrame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    }
+    if !frame_val.is_object() {
+        return sekans.types.AxFrame { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    }
+    sekans.types.AxFrame {
+        x: extract_frame_num(frame_val, ["x", "X"], "origin", "x"),
+        y: extract_frame_num(frame_val, ["y", "Y"], "origin", "y"),
+        width: extract_frame_num(frame_val, ["width", "Width", "w"], "size", "width"),
+        height: extract_frame_num(frame_val, ["height", "Height", "h"], "size", "height"),
+    }
+}
+
+priv fn format_component_props(props: Vec<(str, str)>) -> Option<str> {
+    if props.is_empty() {
+        return Option.None
+    }
+    let sorted: Vec<(str, str)> = []
+    for p in props {
+        sorted.push((p.0.clone(), p.1.clone()))
+    }
+    sorted.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let parts: Vec<str> = Vec.with_capacity(sorted.len())
+    for p in sorted {
+        let safe_k = sekans.redact.redact_text(p.0)
+        let safe_v = if sekans.redact.is_sensitive_field_key(p.0) {
+            "[REDACTED]"
+        } else {
+            sekans.redact.redact_text(p.1)
+        }
+        parts.push("$safe_k=\"$safe_v\"")
+    }
+    Option.Some(std.text.join(parts, " "))
+}
+
+priv fn walk_ax_node(
+    val: std.json.Value,
+    depth: u64,
+    mut ancestors: Vec<str>,
+    source_map: Map<str, sekans.types.SourceMapEntry>,
+    mut out: Vec<sekans.types.AxNode>,
+) {
+    if !val.is_object() {
+        return
+    }
+    let raw_id = json_first_nonempty_str(val, ["AXUniqueId", "identifier", "unique_id", "id"])
+    let id: Option<str> = match raw_id {
+        .Some(rid) => Option.Some(sekans.redact.redact_text(rid)),
+        .None => Option.None,
+    }
+    let role = json_first_nonempty_str(val, ["AXRole", "type", "role", "AXRoleDescription"]) ?? "Element"
+    let label: Option<str> = match json_first_nonempty_str(val, ["AXLabel", "title", "label", "AXTitle", "AXDescription"]) {
+        .Some(l) => Option.Some(sekans.redact.redact_text(l)),
+        .None => Option.None,
+    }
+    let value: Option<str> = if is_text_entry_role(role) {
+        Option.None
+    } else {
+        let raw_val_opt: Option<str> = match val.get_view("AXValue") {
+            .Some(v) => json_scalar_to_str(v),
+            .None => match val.get_view("value") {
+                .Some(v2) => json_scalar_to_str(v2),
+                .None => Option.None,
+            },
+        }
+        match raw_val_opt {
+            .Some(vs) => Option.Some(sekans.redact.redact_text(vs)),
+            .None => Option.None,
+        }
+    }
+    let frame = match val.get_view("frame") {
+        .Some(f) => extract_ax_frame(Option.Some(f)),
+        .None => extract_ax_frame(val.get_view("AXFrame")),
+    }
+
+    let seg: str = match id {
+        .Some(uid) => "$role#$uid",
+        .None => match label {
+            .Some(lbl) => {
+                let short = sekans.util.take_chars(lbl, 24u64)
+                "$role(\"$short\")"
+            },
+            .None => role.clone(),
+        },
+    }
+
+    ancestors.push(seg)
+    let path = std.text.join(ancestors, " › ")
+
+    let source_location: Option<str> = Option.None
+    let component_stack: Option<str> = Option.None
+    let component_props: Option<str> = Option.None
+    if raw_id is .Some(rid) {
+        if source_map.get_view(rid) is .Some(entry) {
+            source_location = Option.Some("${sekans.redact.redact_text(entry.file)}:${entry.line}")
+            component_stack = Option.Some("<${sekans.redact.redact_text(entry.view_name)}>")
+            component_props = format_component_props(entry.props)
+        }
+    }
+
+    out.push(sekans.types.AxNode {
+        id,
+        role,
+        label,
+        value,
+        frame,
+        depth,
+        path,
+        source_location,
+        component_stack,
+        component_props,
+    })
+
+    let children_opt = match val.get_view("children") {
+        .Some(c) => Option.Some(c),
+        .None => val.get_view("AXChildren"),
+    }
+    if children_opt is .Some(cval) {
+        match cval {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    walk_ax_node(items.get(i), depth + 1u64, mut ancestors, source_map, mut out)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if !ancestors.is_empty() {
+        ancestors.truncate(ancestors.len() - 1u64)
+    }
+}
+
+priv fn json_opt_owned(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    let res: Result<std.json.Value, NotFound> = try val.get(key)
+    match res {
+        .Ok(v) => Option.Some(v),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn parse_ax_tree(
+    json_str: str,
+    source_map: Map<str, sekans.types.SourceMapEntry>,
+) -> Vec<sekans.types.AxNode> fails { sekans.util.SekansError } {
+    let val = std.json.Value.parse(json_str.trim()) catch {
+        std.json.Bad { .. } => fail sekans.util.err("Failed to parse AXe describe-ui JSON")
+    }
+    let root: std.json.Value = match json_opt_owned(val, "data") {
+        .Some(data) => {
+            if json_opt_owned(data, "tree") is .Some(t) {
+                t
+            } else if json_opt_owned(data, "elements") is .Some(e) {
+                e
+            } else if json_opt_owned(data, "result") is .Some(res) {
+                if json_opt_owned(res, "tree") is .Some(rt) {
+                    rt
+                } else if json_opt_owned(res, "elements") is .Some(re) {
+                    re
+                } else {
+                    res
+                }
+            } else {
+                data
+            }
+        },
+        .None => val,
+    }
+
+    let out: Vec<sekans.types.AxNode> = []
+    let ancestors: Vec<str> = []
+    match root {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                walk_ax_node(items.get(i), 0u64, mut ancestors, source_map, mut out)
+            }
+        },
+        std.json.Value.Object { .. } => {
+            walk_ax_node(root, 0u64, mut ancestors, source_map, mut out)
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Finds the smallest positive-area containing node at `(x, y)`, breaking ties by greater depth.
+pub fn hit_test_nodes(nodes: Vec<sekans.types.AxNode>, x: f64, y: f64) -> Option<sekans.types.AxNode> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return Option.None
+    }
+    let best_idx: Option<u64> = Option.None
+    let best_area: f64 = 0.0
+    let best_depth: u64 = 0u64
+    for i in 0..nodes.len() {
+        let f = nodes[i].frame
+        if f.width > 0.0 && f.height > 0.0 {
+            if x >= f.x && x <= f.x + f.width && y >= f.y && y <= f.y + f.height {
+                let area = f.width * f.height
+                match best_idx {
+                    .None => {
+                        best_idx = Option.Some(i)
+                        best_area = area
+                        best_depth = nodes[i].depth
+                    },
+                    .Some(_) => {
+                        if area + 1.0e-6 < best_area
+                            || (std.f64.abs(area - best_area) <= 1.0e-6 && nodes[i].depth > best_depth)
+                        {
+                            best_idx = Option.Some(i)
+                            best_area = area
+                            best_depth = nodes[i].depth
+                        }
+                    },
+                }
+            }
+        }
+    }
+    match best_idx {
+        .Some(idx) => Option.Some(nodes[idx].clone()),
+        .None => Option.None,
+    }
+}
+
+/// Point-inspection helper: geometric `hit_test_nodes`, falling back to the last node when no
+/// geometric hit exists (matches HTTP `/api/ios/{target}/tree` and MCP `sekans_ios_inspect`).
+pub fn hit_test_nodes_with_fallback(
+    nodes: Vec<sekans.types.AxNode>,
+    x: f64,
+    y: f64,
+) -> Option<sekans.types.AxNode> {
+    if hit_test_nodes(nodes, x, y) is .Some(hit) {
+        return Option.Some(hit)
+    }
+    if nodes.is_empty() {
+        Option.None
+    } else {
+        Option.Some(nodes[nodes.len() - 1u64].clone())
+    }
+}
+
+pub fn describe_ui(
+    udid: str,
+    point: Option<(f64, f64)>,
+    source_map: Map<str, sekans.types.SourceMapEntry>,
+) -> Vec<sekans.types.AxNode> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let .Some(axe_bin) = find_axe_binary() else {
+        fail sekans.util.err("`axe` not found")
+    }
+    let args: Vec<str> = ["describe-ui", "--udid", clean_udid]
+    if point is .Some(pt) {
+        let vx = validate_coord(pt.0, "x")?
+        let vy = validate_coord(pt.1, "y")?
+        args.push("--point")
+        args.push("${std.text.fmt_f64_fixed(vx, 1u64)},${std.text.fmt_f64_fixed(vy, 1u64)}")
+    }
+    let out = run_cmd(axe_bin, args)?
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        let stdout = out.stdout.trim()
+        let msg = if !stderr.is_empty() { stderr } else { stdout }
+        fail sekans.util.err("axe describe-ui error: $msg")
+    }
+    parse_ax_tree(out.stdout, source_map)?
+}
+
+// =========================================================================
+// simctl NDJSON log parser & predicate builder
+// =========================================================================
+
+pub fn build_log_predicate(bundle_id: str) -> str fails { sekans.util.SekansError } {
+    let clean_bid = validate_bundle_id(bundle_id)?
+    let proc_name = last_segment(clean_bid, ".")
+    "subsystem == \"$clean_bid\" OR process ==[c] \"$proc_name\""
+}
+
+pub fn build_log_stream_args(udid: str, bundle_id: str) -> Vec<str> fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let predicate = build_log_predicate(bundle_id)?
+    [
+        "simctl",
+        "spawn",
+        clean_udid,
+        "log",
+        "stream",
+        "--style",
+        "ndjson",
+        "--level",
+        "error",
+        "--predicate",
+        predicate,
+    ]
+}
+
+pub fn normalize_runtime_error(
+    entry: sekans.types.RuntimeErrorEntry,
+    fallback_timestamp: str,
+) -> sekans.types.RuntimeErrorEntry {
+    let kind = sekans.util.take_chars(entry.kind, 32u64)
+    let message = sekans.util.take_chars(sekans.redact.redact_text(entry.message), 600u64)
+    let source: Option<str> = match entry.source {
+        .Some(s) => Option.Some(sekans.util.take_chars(sekans.redact.sanitize_url(s), 260u64)),
+        .None => Option.None,
+    }
+    let screen_id: Option<str> = match entry.screen_id {
+        .Some(s) => Option.Some(sekans.util.take_chars(s, 128u64)),
+        .None => Option.None,
+    }
+    let timestamp = if entry.timestamp.is_empty() {
+        fallback_timestamp.clone()
+    } else {
+        entry.timestamp.clone()
+    }
+    sekans.types.RuntimeErrorEntry {
+        screen_id,
+        kind,
+        message,
+        source,
+        timestamp,
+    }
+}
+
+pub fn parse_simctl_log_line_with_now(
+    line: str,
+    bundle_id: Option<str>,
+    now_rfc3339: str,
+) -> Option<sekans.types.RuntimeErrorEntry> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return Option.None
+    }
+    let val = std.json.Value.parse(trimmed) catch { std.json.Bad { .. } => return Option.None }
+    let msg_type = sekans.util.to_ascii_lower(json_get_str(val, "messageType") ?? "")
+    let kind: str = if msg_type == "fault" {
+        "ios_fault"
+    } else if msg_type == "error" {
+        "ios_error"
+    } else {
+        return Option.None
+    }
+    let .Some(message) = json_get_nonempty_str(val, "eventMessage") else {
+        return Option.None
+    }
+
+    let subsystem = json_get_nonempty_str(val, "subsystem")
+    let category = json_get_nonempty_str(val, "category")
+    let proc_name: Option<str> = match json_get_nonempty_str(val, "processImagePath") {
+        .Some(p) => {
+            let tail = last_segment(p, "/")
+            if tail.is_empty() { Option.None } else { Option.Some(tail) }
+        },
+        .None => json_get_nonempty_str(val, "process"),
+    }
+
+    if bundle_id is .Some(raw_bid) {
+        let bid = raw_bid.trim()
+        if !bid.is_empty() {
+            let target_proc = sekans.util.to_ascii_lower(last_segment(bid, "."))
+            let sub_match = match subsystem {
+                .Some(s) => s == bid,
+                .None => false,
+            }
+            let proc_match = match proc_name {
+                .Some(p) => sekans.util.to_ascii_lower(p) == target_proc,
+                .None => false,
+            }
+            if !sub_match && !proc_match {
+                return Option.None
+            }
+        }
+    }
+
+    let source: Option<str> = match (subsystem, category, proc_name) {
+        (.Some(sub), .Some(cat), _) => Option.Some("$sub · $cat"),
+        (.Some(sub), .None, _) => Option.Some(sub),
+        (.None, _, .Some(proc)) => Option.Some(proc),
+        _ => Option.None,
+    }
+    let timestamp = json_get_nonempty_str(val, "timestamp") ?? now_rfc3339.clone()
+
+    Option.Some(normalize_runtime_error(
+        sekans.types.RuntimeErrorEntry {
+            screen_id: Option.None,
+            kind,
+            message,
+            source,
+            timestamp,
+        },
+        now_rfc3339,
+    ))
+}
+
+pub fn parse_simctl_log_line(
+    line: str,
+    bundle_id: Option<str>,
+) -> Option<sekans.types.RuntimeErrorEntry> {
+    parse_simctl_log_line_with_now(line, bundle_id, "")
+}
+
+priv fn publish_log_line(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, line: std.bytes.Bytes, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+) -> bool needs { std.sys.Clock } {
+    let text = line.to_str() catch { _ => return false }
+    let .Some(entry) = parse_simctl_log_line(text, .Some(bundle_id.clone())) else { return false }
+    Shared.with_mutex(shared) { mut core =>
+        // Device selection sets cancel while holding this same mutex. Never
+        // append a delayed line from a previous selection.
+        if !cancel.load(.Acquire) && !stop.load(.Acquire) {
+            sekans.runtime.push_runtime_error(mut core, entry.kind, entry.message, entry.source, entry.screen_id, .Some(entry.timestamp))
+            sekans.runtime.publish_event(mut core, .TelemetryUpdated)
+            true
+        } else {
+            false
+        }
+    }
+}
+
+// A scoped Studio task owns the child, including both ends of its lifetime.
+// Drain stderr in bounded chunks and poll stdout so a quiet process is cancellable.
+pub fn spawn_log_watcher_task(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wakers = Shared.new_mutex(sekans.runtime.wake_list_new())
+    defer sekans.runtime.wake_registry_release(move wakers)
+    spawn_log_watcher_task_notifying(shared, udid, bundle_id, cancel, stop, wakers)
+}
+
+pub fn spawn_log_watcher_task_notifying(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>, udid: str, bundle_id: str,
+    cancel: std.sync.Atomic<bool>, stop: std.sync.Atomic<bool>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args = build_log_stream_args(udid, bundle_id) catch { _ => return }
+    let .Some(xcrun) = find_xcrun_binary() else { return }
+    if cancel.load(.Acquire) || stop.load(.Acquire) { return }
+    let cmd = std.sys.command(xcrun)
+    cmd.args = move args
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+    }) catch { _ => return }
+    defer std.sys.IoChild.abort(move child)
+
+    let buf = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let oversized = false
+    let stderr_open = true
+    while !cancel.load(.Acquire) && !stop.load(.Acquire) {
+        let timeout: u64 = 25_000_000
+        if stderr_open {
+            buf.clear()
+            stderr_open = try { child.read_stderr_within(mut buf, 0)? > 0 } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => true,
+                _ => false,
+            }
+            if !buf.is_empty() { timeout = 0 }
+        }
+        buf.clear()
+        let n = child.read_stdout_within(mut buf, timeout) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue,
+            _ => return,
+        }
+        if n == 0 {
+            if !oversized && !line.is_empty() {
+                if publish_log_line(shared, line, bundle_id, cancel, stop) {
+                    sekans.runtime.wake_registry_wake_all(sse_wakers)
+                }
+            }
+            return
+        }
+        let published = false
+        for byte in buf.view_of() {
+            if byte == 10 {
+                if cancel.load(.Acquire) || stop.load(.Acquire) { return }
+                if !oversized {
+                    if publish_log_line(shared, line, bundle_id, cancel, stop) {
+                        published = true
+                    }
+                }
+                line.clear()
+                oversized = false
+            } else if line.len() < 65536 {
+                line.push_byte(byte)
+            } else {
+                oversized = true
+            }
+        }
+        if published {
+            sekans.runtime.wake_registry_wake_all(sse_wakers)
+        }
+    }
+}
+
+// =========================================================================
+// Navigation priority planner & live executors (simctl / axe)
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub enum IosNavPlan {
+    SekansKit { payload_json: str },
+    OpenUrl { udid: str, url: str, via: str },
+    Relaunch { udid: str, bundle_id: str, launch_args: Vec<str> },
+    Launch { udid: str, bundle_id: str },
+    Noop,
+}
+
+pub fn IosNavPlan.via_str(plan: IosNavPlan) -> str {
+    match plan {
+        IosNavPlan.SekansKit { .. } => "sekans_kit",
+        IosNavPlan.OpenUrl { via, .. } => via.clone(),
+        IosNavPlan.Relaunch { .. } => "launch_args",
+        IosNavPlan.Launch { .. } => "launch",
+        IosNavPlan.Noop => "noop",
+    }
+}
+
+/// Pure navigation priority planner:
+/// 1. SekansKit bridge `navigate`
+/// 2. Explicit deep link (`://`) via `simctl openurl`
+/// 3. Target URL scheme + slash-prefixed path via `simctl openurl`
+/// 4. Relaunch with `launch_args` or dash-prefixed whitespace-split path
+/// 5. Launch configured `bundle_id`
+/// 6. `Noop`
+pub fn plan_ios_navigation(
+    target: sekans.types.TargetConfig,
+    resolved_udid: Option<str>,
+    screen: sekans.types.ScreenConfig,
+    kit_connected: bool,
+) -> IosNavPlan fails { sekans.util.SekansError } {
+    if kit_connected {
+        return IosNavPlan.SekansKit {
+            payload_json: build_navigate_message(screen.id, screen.path),
+        }
+    }
+    let .Some(raw_udid) = resolved_udid else {
+        fail sekans.util.err("No active iOS Simulator or device found (no booted simulator)")
+    }
+    let udid = validate_udid(raw_udid)?
+
+    // 2. Direct deep link URL
+    if screen.path.contains("://") {
+        let url = validate_deep_link(screen.path)?
+        return IosNavPlan.OpenUrl { udid, url, via: "openurl" }
+    }
+
+    // 3. Target URL scheme + slash-prefixed path
+    if target.scheme is .Some(scheme) {
+        let clean_scheme = scheme.trim()
+        if !clean_scheme.is_empty() && screen.path.starts_with("/") {
+            let trimmed_path = trim_leading_slashes(screen.path)
+            let constructed = "$clean_scheme://$trimmed_path"
+            let url = validate_deep_link(constructed)?
+            return IosNavPlan.OpenUrl { udid, url, via: "scheme_openurl" }
+        }
+    }
+
+    // 4. Launch arguments
+    if !screen.launch_args.is_empty() || screen.path.starts_with("-") {
+        let .Some(raw_bid) = target.bundle_id else {
+            fail sekans.util.err("target.bundle_id is required for launch arguments")
+        }
+        let bid = validate_bundle_id(raw_bid)?
+        let args: Vec<str> = if !screen.launch_args.is_empty() {
+            screen.launch_args.clone()
+        } else {
+            std.text.split_whitespace(screen.path)
+        }
+        return IosNavPlan.Relaunch { udid, bundle_id: bid, launch_args: args }
+    }
+
+    // 5. Fallback: ensure app is launched
+    if target.bundle_id is .Some(raw_bid) {
+        let bid = validate_bundle_id(raw_bid)?
+        return IosNavPlan.Launch { udid, bundle_id: bid }
+    }
+
+    IosNavPlan.Noop
+}
+
+priv fn run_simctl(args: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let .Some(xcrun) = find_xcrun_binary() else {
+        fail sekans.util.err("`xcrun` not found")
+    }
+    let full_args: Vec<str> = ["simctl"]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let out = run_cmd(xcrun, full_args)?
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        let stdout = out.stdout.trim()
+        let msg = if !stderr.is_empty() { stderr } else { stdout }
+        fail sekans.util.err("simctl error: $msg")
+    }
+    out.stdout
+}
+
+pub fn relaunch_app(
+    udid: str,
+    bundle_id: str,
+    launch_args: Vec<str>,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let clean_bid = validate_bundle_id(bundle_id)?
+    let .Some(xcrun) = find_xcrun_binary() else {
+        fail sekans.util.err("`xcrun` not found")
+    }
+    let args: Vec<str> = ["simctl", "launch", "--terminate-running-process", clean_udid, clean_bid]
+    for a in launch_args {
+        args.push(a.clone())
+    }
+    let out = run_cmd(xcrun, args)?
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        fail sekans.util.err("Failed to relaunch app: $stderr")
+    }
+}
+
+pub fn open_deep_link(
+    udid: str,
+    url: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let clean_url = validate_deep_link(url)?
+    let _ = run_simctl(["openurl", clean_udid, clean_url])?
+}
+
+pub fn navigate_ios(
+    target: sekans.types.TargetConfig,
+    resolved_udid: Option<str>,
+    screen: sekans.types.ScreenConfig,
+    mut hub: IosBridgeHub,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let nav_payload = build_navigate_message(screen.id, screen.path)
+    if hub.queue_to_client(target.bundle_id, nav_payload) {
+        return "sekans_kit"
+    }
+    let plan = plan_ios_navigation(target, resolved_udid, screen, false)?
+    match plan {
+        IosNavPlan.SekansKit { .. } => "sekans_kit",
+        IosNavPlan.OpenUrl { udid, url, via } => {
+            let _ = run_simctl(["openurl", udid, url])?
+            via
+        },
+        IosNavPlan.Relaunch { udid, bundle_id, launch_args } => {
+            relaunch_app(udid, bundle_id, launch_args)?
+            "launch_args"
+        },
+        IosNavPlan.Launch { udid, bundle_id } => {
+            let _ = run_simctl(["launch", udid, bundle_id])?
+            "launch"
+        },
+        IosNavPlan.Noop => "noop",
+    }
+}
+
+pub fn validate_ios_settings(
+    appearance: Option<str>,
+    text_size: Option<str>,
+    status_bar_preset: Option<str>,
+) fails { sekans.util.SekansError } {
+    if appearance is .Some(app) {
+        if !list_contains_str(VALID_APPEARANCES[0..2], app) {
+            fail sekans.util.err("Invalid appearance value: $app (expected light or dark)")
+        }
+    }
+    if text_size is .Some(ts) {
+        if !list_contains_str(VALID_TEXT_SIZES[0..12], ts) {
+            fail sekans.util.err("Invalid text_size value: $ts")
+        }
+    }
+    if status_bar_preset is .Some(sb) {
+        if !list_contains_str(VALID_STATUS_BAR_PRESETS[0..2], sb) {
+            fail sekans.util.err("Invalid status_bar_preset value: $sb (expected screenshot or clear)")
+        }
+    }
+}
+
+pub fn get_ios_settings(
+    udid: str,
+) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let .Some(axe_bin) = find_axe_binary() else {
+        fail sekans.util.err("`axe` not found")
+    }
+    let out = run_cmd(axe_bin, ["--output", "json", "settings", "show", "--udid", clean_udid])?
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        fail sekans.util.err("axe settings show error: $stderr")
+    }
+    match unwrap_axe_envelope(out.stdout) {
+        .Some(v) => v,
+        .None => {
+            let raw_buf = std.bytes.Bytes.new()
+            raw_buf.push_str("{\"raw\":")
+            sekans.util.json_push_str(mut raw_buf, out.stdout.trim())
+            raw_buf.push_byte(125u8)
+            let raw_str = raw_buf.to_str() catch { std.Malformed { .. } => "{\"raw\":\"\"}" }
+            std.json.Value.parse(raw_str) catch { std.json.Bad { .. } => std.json.Value.Null }
+        },
+    }
+}
+
+pub fn apply_ios_settings(
+    udid: str,
+    appearance: Option<str>,
+    text_size: Option<str>,
+    status_bar_preset: Option<str>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let .Some(axe_bin) = find_axe_binary() else {
+        fail sekans.util.err("`axe` not found")
+    }
+    validate_ios_settings(appearance, text_size, status_bar_preset)?
+
+    let settings_json: Option<str> = Option.None
+    if appearance.is_some() || text_size.is_some() {
+        let args: Vec<str> = ["--output", "json", "settings", "set", "--udid", clean_udid.clone()]
+        if appearance is .Some(app) {
+            args.push("--appearance")
+            args.push(app.clone())
+        }
+        if text_size is .Some(ts) {
+            args.push("--text-size")
+            args.push(ts.clone())
+        }
+        let out = run_cmd(axe_bin, args)?
+        if !exit_is_success(out.status) {
+            let stderr = out.stderr.trim()
+            fail sekans.util.err("axe settings set error: $stderr")
+        }
+        if unwrap_axe_envelope(out.stdout) is .Some(parsed) {
+            settings_json = Option.Some(parsed.encode())
+        }
+    }
+
+    let applied_sb: Option<str> = Option.None
+    if status_bar_preset is .Some(sb) {
+        let args: Vec<str> = if sb == "screenshot" {
+            ["settings", "status-bar", "preset", "screenshot", "--udid", clean_udid.clone()]
+        } else {
+            ["settings", "status-bar", "clear", "--udid", clean_udid.clone()]
+        }
+        let out = run_cmd(axe_bin, args)?
+        if !exit_is_success(out.status) {
+            let stderr = out.stderr.trim()
+            fail sekans.util.err("axe settings status-bar error: $stderr")
+        }
+        applied_sb = Option.Some(sb.clone())
+    }
+
+    let resp = std.bytes.Bytes.new()
+    resp.push_str("{\"ok\":true")
+    if settings_json is .Some(sj) {
+        resp.push_str(",\"settings\":")
+        resp.push_str(sj)
+    }
+    if applied_sb is .Some(sb) {
+        resp.push_str(",\"status_bar_preset\":")
+        sekans.util.json_push_str(mut resp, sb)
+    }
+    resp.push_byte(125u8)
+    resp.to_str() catch { std.Malformed { .. } => "{\"ok\":true}" }
+}
+
+pub fn screenshot_stem(screen_id: Option<str>, prefix: str) -> str needs { std.sys.Clock } {
+    if screen_id is .Some(id) {
+        // A sentinel avoids the shared slugifier's fallback for punctuation-only ids.
+        let slug = sekans.util.slugify("x-$id")
+        if slug.len() > 2 { return slug[2..slug.len()].clone() }
+    }
+    "$prefix-${std.time.wall_ns() / 1_000_000_000}"
+}
+
+pub fn capture_screenshot(
+    udid: str,
+    output_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { sekans.util.SekansError } {
+    let clean_udid = validate_udid(udid)?
+    let parent_opt: Option<str> = try {
+        Option.Some(std.path.parent(output_path)?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    if parent_opt is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to create screenshot directory: ${std.sys.IoKind.message(kind)}")
+            }
+        }
+    }
+
+    if find_axe_binary() is .Some(axe_bin) {
+        let res: Result<std.sys.Output, sekans.util.SekansError> = try run_cmd(axe_bin, ["screenshot", "--udid", clean_udid.clone(), "--output", output_path.clone()])
+        if res is .Ok(out) {
+            if exit_is_success(out.status) && is_regular_file(output_path) {
+                return
+            }
+        }
+    }
+
+    let .Some(xcrun) = find_xcrun_binary() else {
+        fail sekans.util.err("Either axe or xcrun is required for screenshots")
+    }
+    let out = run_cmd(xcrun, ["simctl", "io", clean_udid.clone(), "screenshot", output_path.clone()])?
+    if !exit_is_success(out.status) {
+        let stderr = out.stderr.trim()
+        fail sekans.util.err("Failed to capture screenshot: $stderr")
+    }
+}
+
+// =========================================================================
+// SekansKit Bridge Hub (pure state manager + message protocol)
+// =========================================================================
+
+@derive(std.Eq, std.Show)
+pub struct ConnectedClientInfo {
+    pub client_id: str,
+    pub bundle_id: Option<str> = Option.None,
+    pub device_name: Option<str> = Option.None,
+    pub routes: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct BridgeClient {
+    pub info: ConnectedClientInfo,
+    pub outbox: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show)
+pub struct IosBridgeHub {
+    pub clients: Map<str, BridgeClient>,
+    pub source_map: Map<str, sekans.types.SourceMapEntry>,
+    pub active_udids: Map<str, str>,
+}
+
+pub fn IosBridgeHub.new() -> IosBridgeHub {
+    IosBridgeHub {
+        clients: Map.new(),
+        source_map: Map.new(),
+        active_udids: Map.new(),
+    }
+}
+
+pub fn IosBridgeHub.register_client(mut hub: IosBridgeHub, client_id: str) {
+    let info = ConnectedClientInfo {
+        client_id: client_id.clone(),
+        bundle_id: Option.None,
+        device_name: Option.None,
+        routes: [],
+    }
+    hub.clients.insert(client_id.clone(), BridgeClient { info, outbox: [] })
+}
+
+pub fn IosBridgeHub.unregister_client(mut hub: IosBridgeHub, client_id: str) {
+    let _ = hub.clients.remove(client_id)
+}
+
+pub fn IosBridgeHub.update_hello(
+    mut hub: IosBridgeHub,
+    client_id: str,
+    bundle_id: Option<str>,
+    device_name: Option<str>,
+    routes: Vec<str>,
+) {
+    let _ = hub.clients.modify(client_id, { mut c =>
+        c.info.bundle_id = bundle_id.clone()
+        c.info.device_name = device_name.clone()
+        c.info.routes = routes.clone()
+    })
+}
+
+/// Inserts or updates source-map entries, respecting the 256-per-message cap and 2,000-entry total cap.
+pub fn IosBridgeHub.upsert_source_entries(
+    mut hub: IosBridgeHub,
+    entries: Vec<(str, sekans.types.SourceMapEntry)>,
+) -> u64 {
+    let limit = std.num.min<u64>(entries.len(), SOURCE_MAP_MAX_PER_MSG)
+    let applied: u64 = 0u64
+    for i in 0..limit {
+        let id = entries[i].0
+        if hub.source_map.len() >= SOURCE_MAP_MAX_ENTRIES && !hub.source_map.contains(id) {
+            break
+        }
+        hub.source_map.insert(id.clone(), entries[i].1.clone())
+        applied += 1u64
+    }
+    applied
+}
+
+pub fn IosBridgeHub.source_map_snapshot(hub: IosBridgeHub) -> Map<str, sekans.types.SourceMapEntry> {
+    let out: Map<str, sekans.types.SourceMapEntry> = Map.with_capacity(hub.source_map.len())
+    hub.source_map.for_each({ k, v =>
+        out.insert(k.clone(), v.clone())
+    })
+    out
+}
+
+/// Matches a connected client by `bundle_id` (or any client when `None`),
+/// falling back to the sole connected client when `clients.len() == 1`.
+pub fn IosBridgeHub.find_client_id(hub: IosBridgeHub, bundle_id: Option<str>) -> Option<str> {
+    let matched: Option<str> = Option.None
+    hub.clients.for_each({ cid, client =>
+        if matched.is_none() {
+            let is_match = match bundle_id {
+                .Some(bid) => client.info.bundle_id == Option.Some(bid.clone()),
+                .None => true,
+            }
+            if is_match {
+                matched = Option.Some(cid.clone())
+            }
+        }
+    })
+    if matched.is_some() {
+        return matched
+    }
+    if hub.clients.len() == 1u64 {
+        let keys = hub.clients.keys_view()
+        if keys.len == 1u64 {
+            return Option.Some(keys[0].clone())
+        }
+    }
+    Option.None
+}
+
+pub fn IosBridgeHub.is_connected_for(hub: IosBridgeHub, bundle_id: Option<str>) -> bool {
+    hub.find_client_id(bundle_id).is_some()
+}
+
+pub fn IosBridgeHub.connected_clients(hub: IosBridgeHub) -> Vec<ConnectedClientInfo> {
+    let out: Vec<ConnectedClientInfo> = Vec.with_capacity(hub.clients.len())
+    hub.clients.for_each({ _cid, client =>
+        out.push(client.info.clone())
+    })
+    out.sort_by({ a, b => std.text.cmp(a.client_id, b.client_id) })
+    out
+}
+
+pub fn IosBridgeHub.queue_to_client_id(mut hub: IosBridgeHub, client_id: str, payload_json: str) -> bool {
+    hub.clients.modify(client_id, { mut c =>
+        c.outbox.push(payload_json.clone())
+    })
+}
+
+pub fn IosBridgeHub.queue_to_client(mut hub: IosBridgeHub, bundle_id: Option<str>, payload_json: str) -> bool {
+    let .Some(cid) = hub.find_client_id(bundle_id) else {
+        return false
+    }
+    hub.queue_to_client_id(cid, payload_json)
+}
+
+pub fn IosBridgeHub.drain_outbox(mut hub: IosBridgeHub, client_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = hub.clients.modify(client_id, { mut c =>
+        for msg in c.outbox {
+            out.push(msg.clone())
+        }
+        c.outbox.clear()
+    })
+    out
+}
+
+pub fn IosBridgeHub.set_active_udid(mut hub: IosBridgeHub, target: str, udid: str) {
+    hub.active_udids.insert(target.clone(), udid.clone())
+}
+
+pub fn IosBridgeHub.get_active_udid(hub: IosBridgeHub, target: str) -> Option<str> {
+    hub.active_udids.lookup(target)
+}
+
+// --- Outgoing SekansKit JSON builders ---
+
+pub fn build_navigate_message(screen_id: str, path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + screen_id.len() + path.len())
+    out.push_str("{\"type\":\"navigate\",\"screen_id\":")
+    sekans.util.json_push_str(mut out, screen_id)
+    out.push_str(",\"path\":")
+    sekans.util.json_push_str(mut out, path)
+    out.push_byte(125u8)
+    out.to_str() catch { std.Malformed { .. } => "{\"type\":\"navigate\",\"screen_id\":\"\",\"path\":\"/\"}" }
+}
+
+pub fn build_reload_message() -> str {
+    "{\"type\":\"reload\"}"
+}
+
+pub fn build_pong_message() -> str {
+    "{\"type\":\"pong\"}"
+}
+
+// --- Incoming SekansKit JSON protocol ---
+
+@derive(std.Eq, std.Show)
+pub enum BridgeEvent {
+    Ignored,
+    SyncState,
+    RouteChanged { target: str, path: str, screen_id: Option<str> },
+    SourceMapUpdated { count: u64 },
+    Network { entry: sekans.types.NetworkEntry },
+    Error { entry: sekans.types.RuntimeErrorEntry },
+    Breadcrumb { entry: sekans.types.BreadcrumbEntry },
+    Reply { json: str },
+}
+
+priv fn parse_source_map_entry_json(val: std.json.Value) -> Option<sekans.types.SourceMapEntry> {
+    if !val.is_object() {
+        return Option.None
+    }
+    let .Some(view_name) = json_get_str(val, "view_name") else {
+        return Option.None
+    }
+    let .Some(file) = json_get_str(val, "file") else {
+        return Option.None
+    }
+    let .Some(line) = json_get_u64(val, "line") else {
+        return Option.None
+    }
+    let props: Vec<(str, str)> = []
+    if val.get_view("props") is .Some(pv) {
+        match pv {
+            std.json.Value.Object { keys, values } => {
+                let n = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    if values.get(i).as_str() is .Some(sv) {
+                        props.push((keys.get(i).clone(), sv))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    Option.Some(sekans.types.SourceMapEntry { view_name, file, line, props })
+}
+
+priv fn find_ios_target_for_bundle(
+    targets: Map<str, sekans.types.TargetConfig>,
+    client_bundle_id: Option<str>,
+) -> str {
+    let names: Vec<str> = []
+    targets.for_each({ k, _v => names.push(k.clone()) })
+    names.sort()
+
+    if client_bundle_id is .Some(bid) {
+        for name in names {
+            if targets.get_view(name) is .Some(t) {
+                if t.kind == sekans.types.TargetKind.Ios && t.bundle_id == Option.Some(bid.clone()) {
+                    return name.clone()
+                }
+            }
+        }
+    }
+    for name in names {
+        if targets.get_view(name) is .Some(t) {
+            if t.kind == sekans.types.TargetKind.Ios {
+                return name.clone()
+            }
+        }
+    }
+    "ios"
+}
+
+/// Processes one incoming SekansKit JSON text frame (`hello`, `route_changed`, `source_map`,
+/// `network`, `error`, `breadcrumb`, `ping`), mutating `hub` state and returning a `BridgeEvent`.
+pub fn handle_bridge_message(
+    mut hub: IosBridgeHub,
+    client_id: str,
+    raw_json: str,
+    targets: Map<str, sekans.types.TargetConfig>,
+    capture_response_body: bool,
+    now_rfc3339: str,
+) -> BridgeEvent {
+    let val = std.json.Value.parse(raw_json.trim()) catch {
+        std.json.Bad { .. } => return BridgeEvent.Ignored
+    }
+    let msg_type = json_get_str(val, "type") ?? ""
+
+    if msg_type == "hello" {
+        let bundle_id: Option<str> = match json_get_str(val, "bundle_id") {
+            .Some(s) => Option.Some(sekans.util.take_chars(s, 255u64)),
+            .None => Option.None,
+        }
+        let device_name: Option<str> = match json_get_str(val, "device_name") {
+            .Some(s) => Option.Some(sekans.util.take_chars(s, 128u64)),
+            .None => Option.None,
+        }
+        let routes: Vec<str> = []
+        if val.get_view("routes") is .Some(rv) {
+            match rv {
+                std.json.Value.List { items } => {
+                    let limit = std.num.min<u64>(items.len(), 200u64)
+                    for i in 0..limit {
+                        if items.get(i).as_str() is .Some(rs) {
+                            routes.push(sekans.util.take_chars(sekans.redact.sanitize_url(rs), 256u64))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        hub.update_hello(client_id, bundle_id, device_name, routes)
+        return BridgeEvent.SyncState
+    }
+
+    if msg_type == "route_changed" {
+        let raw_path = json_get_str(val, "path") ?? "/"
+        let path = sekans.util.take_chars(sekans.redact.sanitize_url(raw_path), 512u64)
+        let screen_id: Option<str> = match json_get_str(val, "screen_id") {
+            .Some(s) => Option.Some(sekans.util.take_chars(s, 128u64)),
+            .None => Option.None,
+        }
+        let client_bundle_id: Option<str> = match hub.clients.get_view(client_id) {
+            .Some(c) => c.info.bundle_id.clone(),
+            .None => Option.None,
+        }
+        let target = find_ios_target_for_bundle(targets, client_bundle_id)
+        return BridgeEvent.RouteChanged { target, path, screen_id }
+    }
+
+    if msg_type == "source_map" {
+        let batch: Vec<(str, sekans.types.SourceMapEntry)> = []
+        if val.get_view("entries") is .Some(ev) {
+            match ev {
+                std.json.Value.Object { keys, values } => {
+                    let total = std.num.min<u64>(keys.len(), values.len())
+                    let limit = std.num.min<u64>(total, SOURCE_MAP_MAX_PER_MSG)
+                    for i in 0..limit {
+                        if parse_source_map_entry_json(values.get(i)) is .Some(parsed) {
+                            let safe_id = sekans.util.take_chars(keys.get(i), 160u64)
+                            batch.push((safe_id, sanitize_source_map_entry(parsed)))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        } else if json_get_str(val, "id") is .Some(id) {
+            if parse_source_map_entry_json(val) is .Some(parsed) {
+                let safe_id = sekans.util.take_chars(id, 160u64)
+                batch.push((safe_id, sanitize_source_map_entry(parsed)))
+            }
+        }
+        if batch.is_empty() {
+            return BridgeEvent.Ignored
+        }
+        let applied = hub.upsert_source_entries(batch)
+        return BridgeEvent.SourceMapUpdated { count: applied }
+    }
+
+    if msg_type == "network" {
+        let status_u64 = json_get_u64(val, "status") ?? 0u64
+        let status: u16 = if status_u64 > 65535u64 { 65535u16 } else { status_u64.to_u16() }
+        let ok = json_get_bool(val, "ok") ?? (status >= 200u16 && status < 400u16)
+        let method = sekans.util.take_chars(json_get_str(val, "method") ?? "GET", 16u64)
+        let url = sekans.util.take_chars(sekans.redact.sanitize_url(json_get_str(val, "url") ?? ""), 512u64)
+        let duration_ms: Option<u64> = Option.Some(json_get_u64(val, "duration_ms") ?? 0u64)
+        let page_url: Option<str> = match json_get_str(val, "page_url") {
+            .Some(u) => Option.Some(sekans.util.take_chars(sekans.redact.sanitize_url(u), 260u64)),
+            .None => Option.None,
+        }
+        let screen_id: Option<str> = match json_get_str(val, "screen_id") {
+            .Some(s) => Option.Some(sekans.util.take_chars(s, 128u64)),
+            .None => Option.None,
+        }
+        let body_truncated_flag = json_get_bool(val, "error_body_truncated") ?? false
+        let error_body: Option<str> = if capture_response_body {
+            match json_get_str(val, "error_body") {
+                .Some(b) => {
+                    let was_trunc = body_truncated_flag || b.len() >= 512u64
+                    let red = sekans.util.take_chars(sekans.redact.redact_text_truncated(b, was_trunc), 400u64)
+                    if red.is_empty() { Option.None } else { Option.Some(red) }
+                },
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        return BridgeEvent.Network {
+            entry: sekans.types.NetworkEntry {
+                screen_id,
+                kind: "urlsession",
+                method,
+                url,
+                status,
+                ok,
+                duration_ms,
+                error_body,
+                page_url,
+                timestamp: now_rfc3339.clone(),
+            },
+        }
+    }
+
+    if msg_type == "error" {
+        let .Some(msg) = json_get_nonempty_str(val, "message") else {
+            return BridgeEvent.Ignored
+        }
+        let kind = json_get_str(val, "kind") ?? "ios_error"
+        let source = json_get_str(val, "source")
+        let screen_id = json_get_str(val, "screen_id")
+        let entry = normalize_runtime_error(
+            sekans.types.RuntimeErrorEntry {
+                screen_id,
+                kind,
+                message: msg,
+                source,
+                timestamp: now_rfc3339.clone(),
+            },
+            now_rfc3339,
+        )
+        return BridgeEvent.Error { entry }
+    }
+
+    if msg_type == "breadcrumb" {
+        let .Some(lbl) = json_get_nonempty_str(val, "label") else {
+            return BridgeEvent.Ignored
+        }
+        let kind = sekans.util.take_chars(json_get_str(val, "kind") ?? "ios", 32u64)
+        let label = sekans.util.take_chars(sekans.redact.redact_text(lbl), 240u64)
+        let url: Option<str> = match json_get_str(val, "url") {
+            .Some(u) => Option.Some(sekans.util.take_chars(sekans.redact.sanitize_url(u), 260u64)),
+            .None => Option.None,
+        }
+        let screen_id: Option<str> = match json_get_str(val, "screen_id") {
+            .Some(s) => Option.Some(sekans.util.take_chars(s, 128u64)),
+            .None => Option.None,
+        }
+        return BridgeEvent.Breadcrumb {
+            entry: sekans.types.BreadcrumbEntry {
+                screen_id,
+                kind,
+                label,
+                url,
+                timestamp: now_rfc3339.clone(),
+            },
+        }
+    }
+
+    if msg_type == "ping" {
+        let pong = build_pong_message()
+        let _ = hub.queue_to_client_id(client_id, pong)
+        return BridgeEvent.Reply { json: pong }
+    }
+
+    BridgeEvent.Ignored
+}
+
+// =========================================================================
+// JSON encoders for Wave 2 server / MCP responses
+// =========================================================================
+
+priv fn json_push_f64(mut out: std.bytes.Bytes, v: f64) {
+    let s = std.json.encode<f64>(if std.f64.is_finite(v) { v } else { 0.0 })
+    out.push_str(s)
+}
+
+pub fn encode_ios_device_json(mut out: std.bytes.Bytes, d: sekans.types.IosDevice) {
+    out.push_str("{\"udid\":")
+    sekans.util.json_push_str(mut out, d.udid)
+    out.push_str(",\"name\":")
+    sekans.util.json_push_str(mut out, d.name)
+    out.push_str(",\"state\":")
+    sekans.util.json_push_str(mut out, d.state)
+    out.push_str(",\"runtime\":")
+    sekans.util.json_push_str(mut out, d.runtime)
+    out.push_str(",\"platform\":")
+    sekans.util.json_push_str(mut out, d.platform)
+    out.push_str(",\"is_physical\":")
+    out.push_str(if d.is_physical { "true" } else { "false" })
+    out.push_byte(125u8)
+}
+
+pub fn encode_ax_frame_json(mut out: std.bytes.Bytes, f: sekans.types.AxFrame) {
+    out.push_str("{\"x\":")
+    json_push_f64(mut out, f.x)
+    out.push_str(",\"y\":")
+    json_push_f64(mut out, f.y)
+    out.push_str(",\"width\":")
+    json_push_f64(mut out, f.width)
+    out.push_str(",\"height\":")
+    json_push_f64(mut out, f.height)
+    out.push_byte(125u8)
+}
+
+pub fn encode_ax_node_json(mut out: std.bytes.Bytes, n: sekans.types.AxNode) {
+    out.push_str("{\"id\":")
+    sekans.util.json_push_opt_str(mut out, n.id)
+    out.push_str(",\"role\":")
+    sekans.util.json_push_str(mut out, n.role)
+    out.push_str(",\"label\":")
+    sekans.util.json_push_opt_str(mut out, n.label)
+    out.push_str(",\"value\":")
+    sekans.util.json_push_opt_str(mut out, n.value)
+    out.push_str(",\"frame\":")
+    encode_ax_frame_json(mut out, n.frame)
+    out.push_str(",\"depth\":")
+    out.push_u64(n.depth)
+    out.push_str(",\"path\":")
+    sekans.util.json_push_str(mut out, n.path)
+    if n.source_location is .Some(sl) {
+        out.push_str(",\"source_location\":")
+        sekans.util.json_push_str(mut out, sl)
+    }
+    if n.component_stack is .Some(cs) {
+        out.push_str(",\"component_stack\":")
+        sekans.util.json_push_str(mut out, cs)
+    }
+    if n.component_props is .Some(cp) {
+        out.push_str(",\"component_props\":")
+        sekans.util.json_push_str(mut out, cp)
+    }
+    out.push_byte(125u8)
+}
+
+pub fn encode_connected_client_json(mut out: std.bytes.Bytes, c: ConnectedClientInfo) {
+    out.push_str("{\"client_id\":")
+    sekans.util.json_push_str(mut out, c.client_id)
+    out.push_str(",\"bundle_id\":")
+    sekans.util.json_push_opt_str(mut out, c.bundle_id)
+    out.push_str(",\"device_name\":")
+    sekans.util.json_push_opt_str(mut out, c.device_name)
+    out.push_str(",\"routes\":")
+    sekans.util.json_push_str_vec(mut out, c.routes)
+    out.push_byte(125u8)
+}

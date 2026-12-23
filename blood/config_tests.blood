@@ -1,0 +1,969 @@
+namespace sekans.config
+
+// =========================================================================
+// Ported Rust config::tests (all 8) + write_init_config & parity tests
+// =========================================================================
+
+// Rust test 1: rejects_parent_traversal
+test "rejects parent traversal and absolute paths in safe_join" {
+    provide { std.sys.Host } {
+        let root = "/tmp"
+        let err1 = try { sekans.util.safe_join(root, "../etc/passwd")?; false } catch { sekans.util.SekansError { .. } => true }
+        assert err1
+        let err2 = try { sekans.util.safe_join(root, "/etc/passwd")?; false } catch { sekans.util.SekansError { .. } => true }
+        assert err2
+        let ok = sekans.util.safe_join(root, "docs/rehber/ekranlar/cari.png")?
+        assert ok.ends_with("docs/rehber/ekranlar/cari.png")
+    }
+}
+
+// Rust test 2: rejects_symlink_ancestor_and_dangling_leaf_escapes
+test "rejects symlink ancestor and dangling leaf escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-sym-test-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let proj = tmp.join("proj")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(std.path.join(proj, ".sekans"))?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, std.path.join(proj, ".sekans/thumbs"))?
+        std.sys.Fs.symlink(std.path.join(outside, "not-yet-created.png"), std.path.join(proj, ".sekans/dangling.png"))?
+
+        let esc_dir = try { sekans.util.safe_join(proj, ".sekans/thumbs/escape.png")?; false } catch { sekans.util.SekansError { .. } => true }
+        assert esc_dir
+
+        let esc_dangling = try { sekans.util.safe_join(proj, ".sekans/dangling.png")?; false } catch { sekans.util.SekansError { .. } => true }
+        assert esc_dangling
+
+        let safe = sekans.util.safe_join(proj, ".sekans/safe/ok.png")?
+        assert safe.ends_with(".sekans/safe/ok.png")
+    }
+}
+
+// Rust test 3: discovers_nextjs_app_routes
+test "discovers Next.js app routes with route groups and script port" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-next-test-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/app/(marketing)/pricing"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/app/dashboard/settings"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/app/api/health"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/app/@modal/login"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/app/users/[id]"))?
+
+        std.sys.write_text(
+            std.path.join(dir, "package.json"),
+            r#"{"name":"acme-web","dependencies":{"next":"15.0.0","react":"19.0.0"},"scripts":{"dev":"next dev -p 3005"}}"#,
+        )?
+        std.sys.write_text(std.path.join(dir, "src/app/page.tsx"), "export default function Home() {}")?
+        std.sys.write_text(std.path.join(dir, "src/app/(marketing)/pricing/page.tsx"), "export default function Pricing() {}")?
+        std.sys.write_text(std.path.join(dir, "src/app/dashboard/settings/page.tsx"), "export default function Settings() {}")?
+        std.sys.write_text(std.path.join(dir, "src/app/api/health/page.tsx"), "export default function Ignored() {}")?
+        std.sys.write_text(std.path.join(dir, "src/app/@modal/login/page.tsx"), "export default function Parallel() {}")?
+        std.sys.write_text(std.path.join(dir, "src/app/users/[id]/page.tsx"), "export default function User() {}")?
+
+        let cfg = discover_project_resolved(dir, Option.None, false, sekans.types.IosOverrides {})?
+        assert cfg.raw.project.name == "acme-web"
+        assert cfg.is_ephemeral
+        let .Some(app) = cfg.raw.targets.get_view("app") else { assert false }
+        assert app.kind == sekans.types.TargetKind.Web
+        assert app.url == "http://127.0.0.1:3005"
+        assert app.label == Option.Some("Next.js (Local)")
+
+        let paths: Vec<str> = []
+        for s in cfg.raw.screens {
+            paths.push(s.path.clone())
+        }
+        assert paths == ["/", "/dashboard/settings", "/pricing", "/users/1"]
+    }
+}
+
+// Rust test 4: discovers_tanstack_routes_and_persists_added_screen
+test "discovers TanStack routes and persists added screen with Turkish slug" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-tsr-test-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, "src/routes/orders"))?
+        std.sys.write_text(
+            std.path.join(dir, "package.json"),
+            r#"{"name":"tsr-demo","dependencies":{"@tanstack/react-router":"1.0.0","react":"19.0.0"}}"#,
+        )?
+        std.sys.write_text(std.path.join(dir, "src/routes/__root.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "src/routes/index.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "src/routes/orders/index.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, r"src/routes/orders/$orderId.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "src/routes/orders/route.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "src/routes/orders/item.lazy.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "src/routes/orders/item.test.tsx"), "")?
+
+        let cfg = discover_project_resolved(dir, Option.Some("http://localhost:5179"), false, sekans.types.IosOverrides {})?
+        let .Some(app) = cfg.raw.targets.get_view("app") else { assert false }
+        assert app.url == "http://localhost:5179"
+        assert app.label == Option.Some("TanStack (Local)")
+
+        let paths: Vec<str> = []
+        for s in cfg.raw.screens {
+            paths.push(s.path.clone())
+        }
+        assert paths == ["/", "/orders", "/orders/1"]
+
+        let (added, is_eph) = add_screen(
+            mut cfg,
+            "/reports/sales",
+            Option.Some("Satış Özeti"),
+            Option.Some("Raporlar"),
+            Option.Some("app"),
+            true,
+            [],
+        )?
+        assert added.id == "satis-ozeti"
+        assert !is_eph
+        assert !cfg.is_ephemeral
+        assert std.sys.Fs.exists(cfg.config_path)?
+
+        let reloaded = load_from_file(cfg.config_path, Option.None, sekans.types.IosOverrides {})?
+        assert reloaded.raw.screens.len() == 4u64
+        assert reloaded.raw.screens[3].path == "/reports/sales"
+        assert reloaded.raw.screens[3].id == "satis-ozeti"
+        assert reloaded.raw.screens[3].group == "Raporlar"
+    }
+}
+
+// Rust test 5: discovers_xcode_swift_project_and_roundtrips_ios_toml
+test "discovers Xcode Swift project and roundtrips iOS TOML" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-ios-test-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, "DemoApp.xcodeproj"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "DemoApp/Features/Auth"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "DemoApp/Features/Orders"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "DemoAppTests"))?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "Packages/SekansKit/Sources"))?
+
+        let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key>
+  <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLSchemes</key>
+    <array><string>demoapp</string></array>
+  </dict></array>
+</dict></plist>"#
+        std.sys.write_text(std.path.join(dir, "DemoApp/Info.plist"), plist_xml)?
+
+        let pbxproj = r#"
+            PRODUCT_BUNDLE_IDENTIFIER = com.acme.DemoAppTests;
+            PRODUCT_BUNDLE_IDENTIFIER = "com.acme.demoapp";
+        "#
+        std.sys.write_text(std.path.join(dir, "DemoApp.xcodeproj/project.pbxproj"), pbxproj)?
+
+        std.sys.write_text(std.path.join(dir, "DemoApp/ContentView.swift"), "struct ContentView {}")?
+        std.sys.write_text(std.path.join(dir, "DemoApp/Features/Auth/LoginScreen.swift"), "struct LoginScreen {}")?
+        std.sys.write_text(std.path.join(dir, "DemoApp/Features/Orders/OrderDetailView.swift"), "struct OrderDetailView {}")?
+        // Ignored files
+        std.sys.write_text(std.path.join(dir, "DemoAppTests/LoginView.swift"), "")?
+        std.sys.write_text(std.path.join(dir, "Packages/SekansKit/Sources/HelperView.swift"), "")?
+        std.sys.write_text(std.path.join(dir, "DemoApp/SekansDebugView.swift"), "")?
+        std.sys.write_text(std.path.join(dir, "DemoApp/FooPreview.swift"), "")?
+
+        let cfg = discover_project_resolved(dir, Option.None, false, sekans.types.IosOverrides {})?
+        assert cfg.raw.project.name == "DemoApp"
+        let .Some(ios) = cfg.raw.targets.get_view("ios") else { assert false }
+        assert ios.kind == sekans.types.TargetKind.Ios
+        assert ios.bundle_id == Option.Some("com.acme.demoapp")
+        assert ios.scheme == Option.Some("demoapp")
+        assert ios.xcode_project == Option.Some("DemoApp.xcodeproj")
+
+        let paths: Vec<str> = []
+        for s in cfg.raw.screens {
+            paths.push(s.path.clone())
+        }
+        assert paths == ["/", "/login", "/order-detail"]
+        assert cfg.raw.screens[0].checklist.len() == 4u64
+        assert cfg.raw.screens[0].viewport == Option.Some("mobile")
+        assert cfg.raw.screens[1].group == "Auth"
+        assert cfg.raw.screens[2].group == "Orders"
+        assert cfg.raw.screens[2].title == "Order Detail"
+
+        // add_screen preserves iOS deep links and launch flags without forcing leading '/'
+        let (deep, _) = add_screen(
+            mut cfg,
+            "demoapp://checkout/cart",
+            Option.None,
+            Option.None,
+            Option.Some("ios"),
+            true,
+            ["-debug"],
+        )?
+        assert deep.path == "demoapp://checkout/cart"
+        assert deep.title == "Checkout / Cart"
+        assert deep.group == "Checkout"
+        assert deep.launch_args == ["-debug"]
+
+        let reloaded = load_from_file(cfg.config_path, Option.None, sekans.types.IosOverrides {})?
+        let .Some(re_ios) = reloaded.raw.targets.get_view("ios") else { assert false }
+        assert re_ios.kind == sekans.types.TargetKind.Ios
+        assert re_ios.bundle_id == Option.Some("com.acme.demoapp")
+        assert re_ios.scheme == Option.Some("demoapp")
+        let last_idx = reloaded.raw.screens.len() - 1u64
+        assert reloaded.raw.screens[last_idx].path == "demoapp://checkout/cart"
+        assert reloaded.raw.screens[last_idx].launch_args == ["-debug"]
+    }
+}
+
+// Rust test 6: legacy_web_toml_remains_100_percent_backwards_compatible
+test "legacy web TOML and [t3] alias remain backwards compatible" {
+    let legacy_toml = r#"
+[project]
+name = "legacy-web"
+root = "."
+
+[targets.web]
+url = "http://localhost:5173"
+label = "Vite"
+
+[[screens]]
+id = "home"
+group = "Genel"
+title = "Ana Sayfa"
+target = "web"
+path = "/"
+"#
+    let parsed = parse_config_toml(legacy_toml)?
+    let .Some(web) = parsed.targets.get_view("web") else { assert false }
+    assert web.kind == sekans.types.TargetKind.Web
+    assert web.url == "http://localhost:5173"
+    assert web.udid.is_none()
+    assert parsed.screens.len() == 1u64
+    assert parsed.screens[0].launch_args.is_empty()
+
+    // Both [agent] and legacy [t3] blocks deserialize into `agent`
+    let agent_toml = r#"
+[project]
+name = "demo"
+[agent]
+label = "Codex"
+command = ["codex", "exec"]
+timeout_secs = 45
+"#
+    let parsed_agent = parse_config_toml(agent_toml)?
+    let .Some(ag) = parsed_agent.agent else { assert false }
+    assert ag.label == Option.Some("Codex")
+    assert ag.command == ["codex", "exec"]
+    assert ag.timeout_secs == Option.Some(45u64)
+
+    let legacy_t3_toml = r#"
+[project]
+name = "demo"
+[t3]
+runtime_mode = "auto"
+"#
+    let parsed_legacy = parse_config_toml(legacy_t3_toml)?
+    let .Some(leg_ag) = parsed_legacy.agent else { assert false }
+    assert leg_ag.command.is_empty()
+    assert leg_ag.label.is_none()
+
+    // Specifying both [agent] and [t3] must fail
+    let dup_toml = r#"
+[project]
+name = "dup"
+[agent]
+command = ["a"]
+[t3]
+runtime_mode = "auto"
+"#
+    let dup_err = try { let _ = parse_config_toml(dup_toml)?; false } catch { sekans.util.SekansError { .. } => true }
+    assert dup_err
+}
+
+// Rust test 7: rejects_state_file_escaping_project_root_and_honors_persist_false
+test "rejects state_file escaping project root and honors persist false" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-state-escape-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+        let cfg_path = std.path.join(dir, "sekans.toml")
+
+        let bad_toml = r#"
+[project]
+name = "escape"
+root = "."
+state_file = "../outside.json"
+"#
+        std.sys.write_text(cfg_path, bad_toml)?
+        let bad_res = try { let _ = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?; false } catch { sekans.util.SekansError { .. } => true }
+        assert bad_res
+
+        let good_toml = r#"
+[project]
+name = "good"
+root = "."
+state_file = ".sekans/custom-state.json"
+[targets.app]
+url = "http://127.0.0.1:3000"
+"#
+        std.sys.write_text(cfg_path, good_toml)?
+        let loaded = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?
+        assert loaded.state_path.ends_with(".sekans/custom-state.json")
+
+        let (eph, is_eph) = add_screen(
+            mut loaded,
+            "/ephemeral",
+            Option.Some("Ephemeral"),
+            Option.Some("Temp"),
+            Option.Some("app"),
+            false,
+            [],
+        )?
+        assert eph.id == "ephemeral"
+        assert !is_eph
+        assert loaded.ephemeral_screen_ids.contains("ephemeral")
+
+        let disk = std.sys.Fs.read_text(cfg_path)?
+        assert !disk.contains("ephemeral")
+
+        // Subsequent save_persisted_config must still exclude temporary (persist: false) screens
+        save_persisted_config(loaded)?
+        let disk_after = std.sys.Fs.read_text(cfg_path)?
+        assert !disk_after.contains("ephemeral")
+
+        // save_all_config includes ephemeral screens and clears ephemeral_screen_ids
+        save_all_config(mut loaded)?
+        assert loaded.ephemeral_screen_ids.is_empty()
+        assert !loaded.is_ephemeral
+        let disk_all = std.sys.Fs.read_text(cfg_path)?
+        assert disk_all.contains("ephemeral")
+
+        // project.root escaping config directory must be rejected
+        let escape_root_toml = r#"
+[project]
+name = "escape-root"
+root = "../.."
+"#
+        std.sys.write_text(cfg_path, escape_root_toml)?
+        let esc_root = try { let _ = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?; false } catch { sekans.util.SekansError { .. } => true }
+        assert esc_root
+    }
+}
+
+// Rust test 8: zero_config_discovery_blocks_symlinked_sekans_state_dir
+test "zero-config discovery blocks symlinked .sekans state dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-zero-sym-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        let proj = tmp.join("proj")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(proj)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.symlink(outside, std.path.join(proj, ".sekans"))?
+
+        let blocked1 = try {
+            let _ = discover_project_resolved(proj, Option.Some("http://127.0.0.1:3000"), false, sekans.types.IosOverrides {})?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert blocked1
+
+        let blocked2 = try {
+            let _ = load_or_discover(Option.None, Option.Some("http://127.0.0.1:3000"), sekans.types.IosOverrides {}, proj)?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert blocked2
+    }
+}
+
+// =========================================================================
+// write_init_config tests
+// =========================================================================
+
+test "write_init_config writes pretty TOML and respects force flag" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-init-test-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, "pages"))?
+        std.sys.write_text(
+            std.path.join(dir, "package.json"),
+            r#"{"name":"init-demo","dependencies":{"vite":"5.0.0"}}"#,
+        )?
+        std.sys.write_text(std.path.join(dir, "pages/index.tsx"), "")?
+        std.sys.write_text(std.path.join(dir, "pages/about.tsx"), "")?
+
+        let (written_path, cfg1) = write_init_config(
+            dir,
+            "sekans.toml",
+            false,
+            Option.Some("5188"),
+            sekans.types.IosOverrides {},
+        )?
+        assert written_path.ends_with("sekans.toml")
+        assert cfg1.project.name == "init-demo"
+        let .Some(app) = cfg1.targets.get_view("app") else { assert false }
+        assert app.url == "http://127.0.0.1:5188"
+        assert cfg1.screens.len() == 2u64
+
+        // Without force, second call must fail
+        let refused = try {
+            let _ = write_init_config(dir, "sekans.toml", false, Option.Some("5199"), sekans.types.IosOverrides {})?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert refused
+
+        // With force, overwrites with updated URL
+        let (_, cfg2) = write_init_config(dir, "sekans.toml", true, Option.Some("5199"), sekans.types.IosOverrides {})?
+        let .Some(app2) = cfg2.targets.get_view("app") else { assert false }
+        assert app2.url == "http://127.0.0.1:5199"
+
+        let reloaded = load_from_file(written_path, Option.None, sekans.types.IosOverrides {})?
+        let .Some(re_app) = reloaded.raw.targets.get_view("app") else { assert false }
+        assert re_app.url == "http://127.0.0.1:5199"
+        assert reloaded.raw.screens.len() == 2u64
+        assert reloaded.raw.screens[0].path == "/"
+        assert reloaded.raw.screens[1].path == "/about"
+    }
+}
+
+// =========================================================================
+// Additional coverage: .sekans parent rule, serialization, overrides,
+// thumbnail confinement, delete_screen, monorepo/pages/XcodeGen, TCP probe
+// =========================================================================
+
+test "dot-sekans config resolves project root to parent directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-dotdir-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".sekans"))?
+        let dot_cfg = std.path.join(dir, ".sekans/sekans.toml")
+        std.sys.write_text(
+            dot_cfg,
+            r#"
+[project]
+name = "nested-cfg"
+root = "."
+[targets.app]
+url = "http://127.0.0.1:4000"
+"#,
+        )?
+
+        let loaded = load_or_discover(Option.None, Option.None, sekans.types.IosOverrides {}, dir)?
+        let canon_dir = std.sys.Fs.resolve(dir)?
+        assert loaded.project_root == canon_dir
+        assert loaded.state_path == std.path.join(canon_dir, ".sekans/state.json")
+        assert !loaded.is_ephemeral
+    }
+}
+
+test "URL and iOS overrides follow target selection precedence" {
+    assert normalize_url_override("3000") == "http://127.0.0.1:3000"
+    assert normalize_url_override(" 5173/ ") == "http://127.0.0.1:5173"
+    assert normalize_url_override("http://localhost:8080///") == "http://localhost:8080"
+    assert normalize_url_override("https://app.test/") == "https://app.test"
+    assert normalize_url_override("localhost:4173/") == "http://localhost:4173"
+
+    // Empty targets -> creates "app"
+    let cfg = sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig { name: "t" },
+    }
+    apply_url_override(mut cfg, "4321")
+    let .Some(app) = cfg.targets.get_view("app") else { assert false }
+    assert app.url == "http://127.0.0.1:4321"
+
+    // Multiple targets without app/web -> picks alphabetically first
+    let cfg2 = sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig { name: "t2" },
+    }
+    cfg2.targets.insert("zeta", sekans.types.TargetConfig { url: "http://127.0.0.1:1" })
+    cfg2.targets.insert("alpha", sekans.types.TargetConfig { url: "http://127.0.0.1:2" })
+    apply_url_override(mut cfg2, "9090")
+    let .Some(alpha) = cfg2.targets.get_view("alpha") else { assert false }
+    assert alpha.url == "http://127.0.0.1:9090"
+
+    // Multiple targets with "web" (no "app") -> picks "web"
+    cfg2.targets.insert("web", sekans.types.TargetConfig { url: "http://127.0.0.1:3" })
+    apply_url_override(mut cfg2, "8081")
+    let .Some(web) = cfg2.targets.get_view("web") else { assert false }
+    assert web.url == "http://127.0.0.1:8081"
+
+    // iOS overrides create "ios" when absent, then update existing iOS target
+    apply_ios_overrides(
+        mut cfg2,
+        sekans.types.IosOverrides {
+            enabled: true,
+            udid: Option.Some("UDID-1"),
+            bundle_id: Option.Some("com.test.app"),
+            scheme: Option.Some("testapp"),
+        },
+    )
+    let .Some(ios) = cfg2.targets.get_view("ios") else { assert false }
+    assert ios.kind == sekans.types.TargetKind.Ios
+    assert ios.udid == Option.Some("UDID-1")
+    assert ios.bundle_id == Option.Some("com.test.app")
+    assert ios.scheme == Option.Some("testapp")
+}
+
+test "TOML serializer omits defaults and roundtrips full config deterministically" {
+    let cfg = sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig {
+            name: "Full Example",
+            root: ".",
+            state_file: Option.None,
+            capture_response_body: false,
+        },
+        agent: Option.Some(sekans.types.AgentConfig {
+            label: Option.Some("Codex"),
+            command: ["codex", "exec"],
+            timeout_secs: Option.Some(30u64),
+        }),
+        forgejo: Option.Some(sekans.types.ForgejoConfig {
+            base_url: "https://forge.example",
+            repo: "owner/repo",
+            token_env: "FORGEJO_TOKEN",
+            labels: ["feedback", "ui"],
+        }),
+        targets: Map.new(),
+        screens: [
+            sekans.types.ScreenConfig {
+                id: "home",
+                group: "General",
+                title: "Home",
+                target: "app",
+                path: "/",
+                description: Option.Some("Landing \"page\""),
+                thumbnail: Option.Some(".sekans/thumbs/home.png"),
+                files: ["src/index.tsx"],
+                checklist: ["Loads cleanly"],
+                viewport: Option.Some("desktop"),
+                launch_args: [],
+            },
+        ],
+    }
+    cfg.targets.insert("z_ios", sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Ios,
+        url: "",
+        label: Option.Some("iOS Sim"),
+        bundle_id: Option.Some("com.example.ios"),
+        scheme: Option.Some("ex"),
+        xcode_project: Option.Some("Ex.xcodeproj"),
+    })
+    cfg.targets.insert("app", sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Web,
+        url: "http://127.0.0.1:5173",
+        label: Option.Some("Web"),
+        proxy_port: Option.Some(7778u16),
+    })
+
+    let toml_text = serialize_config_toml(cfg)
+    assert !toml_text.contains("capture_response_body")
+    assert !toml_text.contains("kind = \"web\"")
+    assert !toml_text.contains("url = \"\"")
+    assert !toml_text.contains("launch_args")
+
+    // Sorted target keys: [targets.app] must precede [targets.z_ios]
+    let pos_app = toml_text.find("[targets.app]")?
+    let pos_ios = toml_text.find("[targets.z_ios]")?
+    assert pos_app < pos_ios
+
+    let reparsed = parse_config_toml(toml_text)?
+    assert reparsed == cfg
+}
+
+test "resolve_thumbnail_path confines thumbnails and delete_screen persists properly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-thumb-del-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+
+        let cfg_path = std.path.join(dir, "sekans.toml")
+        std.sys.write_text(
+            cfg_path,
+            r#"
+[project]
+name = "thumbs"
+root = "."
+[targets.app]
+url = "http://127.0.0.1:3000"
+
+[[screens]]
+id = "ok-screen"
+group = "G"
+title = "Ok"
+target = "app"
+path = "/"
+thumbnail = ".sekans/thumbs/ok.png"
+
+[[screens]]
+id = "bad-screen"
+group = "G"
+title = "Bad"
+target = "app"
+path = "/bad"
+thumbnail = "../../etc/passwd"
+
+[[screens]]
+id = "no-thumb"
+group = "G"
+title = "No Thumb"
+target = "app"
+path = "/none"
+"#,
+        )?
+
+        let loaded = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?
+
+        let .Some(ok_thumb) = resolve_thumbnail_path(loaded, "ok-screen")? else { assert false }
+        assert ok_thumb.ends_with(".sekans/thumbs/ok.png")
+
+        let no_thumb = resolve_thumbnail_path(loaded, "no-thumb")?
+        assert no_thumb.is_none()
+
+        let missing = resolve_thumbnail_path(loaded, "does-not-exist")?
+        assert missing.is_none()
+
+        let escaped = try {
+            let _ = resolve_thumbnail_path(loaded, "bad-screen")?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert escaped
+
+        // Add ephemeral screen, then delete a persisted screen:
+        // persisted deletion writes config while keeping ephemeral screen off disk
+        let _ = add_screen(mut loaded, "/temp", Option.Some("Temp"), Option.None, Option.None, false, [])?
+        assert delete_screen(mut loaded, "bad-screen")?
+        assert !delete_screen(mut loaded, "bad-screen")?
+
+        let disk = std.sys.Fs.read_text(cfg_path)?
+        assert !disk.contains("bad-screen")
+        assert !disk.contains("temp")
+        assert disk.contains("ok-screen")
+    }
+}
+
+test "XcodeGen project.yml, Package.swift, monorepo apps/*, and live TCP port probe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-extra-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        // 1. XcodeGen project.yml discovery
+        let yml_proj = tmp.join("yml-ios")?
+        std.sys.Fs.make_dir_all(yml_proj)?
+        std.sys.write_text(
+            std.path.join(yml_proj, "project.yml"),
+            r#"
+name: "RocketApp"
+settings:
+  PRODUCT_BUNDLE_IDENTIFIER: com.rocket.app
+info:
+  properties:
+    CFBundleURLSchemes:
+      - rocket
+"#,
+        )?
+        let yml_cfg = discover_project_resolved(yml_proj, Option.None, false, sekans.types.IosOverrides {})?
+        assert yml_cfg.raw.project.name == "RocketApp"
+        let .Some(y_ios) = yml_cfg.raw.targets.get_view("ios") else { assert false }
+        assert y_ios.bundle_id == Option.Some("com.rocket.app")
+        assert y_ios.scheme == Option.Some("rocket")
+        assert y_ios.xcode_project == Option.Some("project.yml")
+        // Fallback mobile Home screen when no Swift files exist
+        assert yml_cfg.raw.screens.len() == 1u64
+        assert yml_cfg.raw.screens[0].id == "home"
+        assert yml_cfg.raw.screens[0].viewport == Option.Some("mobile")
+
+        // 2. Monorepo apps/* + PORT= script port
+        let mono = tmp.join("mono")?
+        std.sys.Fs.make_dir_all(std.path.join(mono, "apps/web/src/pages"))?
+        std.sys.write_text(std.path.join(mono, "package.json"), r#"{"name":"mono-root"}"#)?
+        std.sys.write_text(
+            std.path.join(mono, "apps/web/package.json"),
+            r#"{"name":"web","dependencies":{"vite":"5.0.0"},"scripts":{"start":"PORT=4444 vite"}}"#,
+        )?
+        std.sys.write_text(std.path.join(mono, "apps/web/src/pages/index.tsx"), "")?
+        std.sys.write_text(std.path.join(mono, "apps/web/src/pages/404.tsx"), "")?
+        std.sys.write_text(std.path.join(mono, "apps/web/src/pages/[slug].tsx"), "")?
+
+        let mono_cfg = discover_project_resolved(mono, Option.None, false, sekans.types.IosOverrides {})?
+        assert mono_cfg.raw.project.name == "mono-root"
+        let .Some(m_app) = mono_cfg.raw.targets.get_view("app") else { assert false }
+        assert m_app.url == "http://127.0.0.1:4444"
+        assert m_app.label == Option.Some("Vite / React (Local)")
+        assert mono_cfg.raw.screens.len() == 2u64
+        assert mono_cfg.raw.screens[0].path == "/"
+        assert mono_cfg.raw.screens[1].path == "/1"
+
+        // 3. Live loopback TCP port probe finds a bound ephemeral port
+        let bind_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port: 0u16,
+        }
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let bound_port = std.sys.Net.local_port(listener)?
+        let probed = probe_local_dev_port(bound_port)
+        assert probed == Option.Some(bound_port)
+
+        // 4. humanize_title sanity
+        assert humanize_title("/") == "Home"
+        assert humanize_title("/dashboard/user-settings") == "Dashboard / User Settings"
+        assert humanize_title("demoapp://checkout/cart") == "Checkout / Cart"
+    }
+}
+
+test "60-screen cap and empty web fallback screen work as specified" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-cap-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        // Empty web project falls back to Home screen with 2 checks
+        let empty_dir = tmp.join("empty-web")?
+        std.sys.Fs.make_dir_all(empty_dir)?
+        let empty_cfg = discover_project(empty_dir, Option.Some("3000"), sekans.types.IosOverrides {})
+        assert empty_cfg.project.name == "empty-web"
+        assert empty_cfg.screens.len() == 1u64
+        assert empty_cfg.screens[0].id == "home"
+        assert empty_cfg.screens[0].path == "/"
+        assert empty_cfg.screens[0].checklist.len() == 2u64
+
+        // 70 routes get capped to 60, with "/" sorted first
+        let many_dir = tmp.join("many-pages")?
+        let pages_dir = std.path.join(many_dir, "pages")
+        std.sys.Fs.make_dir_all(pages_dir)?
+        std.sys.write_text(std.path.join(pages_dir, "index.tsx"), "")?
+        for i in 0..70u64 {
+            let fname = if i < 10u64 { "page-0$i.tsx" } else { "page-$i.tsx" }
+            std.sys.write_text(std.path.join(pages_dir, fname), "")?
+        }
+        let capped = discover_project(many_dir, Option.Some("3000"), sekans.types.IosOverrides {})
+        assert capped.screens.len() == 60u64
+        assert capped.screens[0].path == "/"
+        assert capped.screens[1].path == "/page-00"
+    }
+}
+
+test "Package.swift, xcworkspace precedence, and explicit --ios override over package.json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-swift-prec-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        // Package.swift only
+        let spm_dir = tmp.join("spm")?
+        std.sys.Fs.make_dir_all(std.path.join(spm_dir, "Sources/Views"))?
+        std.sys.write_text(
+            std.path.join(spm_dir, "Package.swift"),
+            r#"let package = Package(name: "MySwiftPkg", products: [])"#,
+        )?
+        std.sys.write_text(std.path.join(spm_dir, "Sources/Views/ProfileView.swift"), "")?
+
+        let spm_cfg = discover_project_resolved(spm_dir, Option.None, false, sekans.types.IosOverrides {})?
+        assert spm_cfg.raw.project.name == "MySwiftPkg"
+        let .Some(ios_t) = spm_cfg.raw.targets.get_view("ios") else { assert false }
+        assert ios_t.xcode_project == Option.Some("Package.swift")
+        assert spm_cfg.raw.screens.len() == 1u64
+        assert spm_cfg.raw.screens[0].path == "/profile"
+        assert spm_cfg.raw.screens[0].group == "Screens"
+
+        // xcworkspace takes precedence over xcodeproj + explicit --ios beats package.json
+        let mixed = tmp.join("mixed")?
+        std.sys.Fs.make_dir_all(std.path.join(mixed, "Alpha.xcworkspace"))?
+        std.sys.Fs.make_dir_all(std.path.join(mixed, "Beta.xcodeproj"))?
+        std.sys.write_text(std.path.join(mixed, "package.json"), r#"{"name":"web-pkg","dependencies":{"next":"15"}}"#)?
+
+        // Without --ios, package.json wins -> web discovery
+        let web_cfg = discover_project_resolved(mixed, Option.None, false, sekans.types.IosOverrides {})?
+        assert web_cfg.raw.targets.contains("app")
+        assert !web_cfg.raw.targets.contains("ios")
+
+        // With --ios enabled, iOS discovery wins even with package.json
+        let ios_cfg = discover_project_resolved(
+            mixed,
+            Option.None,
+            false,
+            sekans.types.IosOverrides {
+                enabled: true,
+                udid: Option.Some("SIM-99"),
+                bundle_id: Option.Some("com.override.app"),
+                scheme: Option.Some("ovr"),
+            },
+        )?
+        assert ios_cfg.raw.project.name == "Alpha"
+        let .Some(m_ios) = ios_cfg.raw.targets.get_view("ios") else { assert false }
+        assert m_ios.xcode_project == Option.Some("Alpha.xcworkspace")
+        assert m_ios.udid == Option.Some("SIM-99")
+        assert m_ios.bundle_id == Option.Some("com.override.app")
+        assert m_ios.scheme == Option.Some("ovr")
+    }
+}
+
+test "add_screen handles ID collisions, web path prefixing, empty path rejection, and absolute project.root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-add-edge-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path()
+        let sub = std.path.join(dir, "frontend")
+        let outside = tmp.join("outside-root")?
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.make_dir_all(outside)?
+
+        let canon_sub = std.sys.Fs.resolve(sub)?
+        let canon_outside = std.sys.Fs.resolve(outside)?
+
+        // Absolute project.root inside config dir succeeds
+        let cfg_path = std.path.join(dir, "sekans.toml")
+        std.sys.write_text(cfg_path, "[project]\nname = \"abs-ok\"\nroot = \"$canon_sub\"\n")?
+        let loaded = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?
+        assert loaded.project_root == canon_sub
+
+        // Empty path rejected
+        let empty_err = try {
+            let _ = add_screen(mut loaded, "   ", Option.None, Option.None, Option.None, false, [])?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert empty_err
+
+        // Auto leading slash for web path + collision suffixes (-2, -3)
+        let (s1, _) = add_screen(mut loaded, "pricing", Option.None, Option.None, Option.None, false, [])?
+        assert s1.path == "/pricing"
+        assert s1.target == "app"
+        assert s1.id == "pricing"
+        assert s1.title == "Pricing"
+        assert s1.group == "Pricing"
+
+        let (s2, _) = add_screen(mut loaded, "/pricing", Option.None, Option.None, Option.None, false, [])?
+        assert s2.id == "pricing-2"
+
+        let (s3, _) = add_screen(mut loaded, "/pricing", Option.None, Option.None, Option.None, false, [])?
+        assert s3.id == "pricing-3"
+
+        // Absolute project.root outside config dir rejected
+        let nested_dir = std.path.join(dir, "nested")
+        std.sys.Fs.make_dir_all(nested_dir)?
+        let nested_cfg = std.path.join(nested_dir, "sekans.toml")
+        std.sys.write_text(nested_cfg, "[project]\nname = \"abs-bad\"\nroot = \"$canon_outside\"\n")?
+        let esc_abs = try {
+            let _ = load_from_file(nested_cfg, Option.None, sekans.types.IosOverrides {})?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert esc_abs
+
+        // Non-existent absolute project.root inside config dir rejected
+        let missing_sub = std.path.join(canon_sub, "does-not-exist")
+        std.sys.write_text(cfg_path, "[project]\nname = \"abs-missing\"\nroot = \"$missing_sub\"\n")?
+        let miss_abs = try {
+            let _ = load_from_file(cfg_path, Option.None, sekans.types.IosOverrides {})?
+            false
+        } catch {
+            sekans.util.SekansError { .. } => true
+        }
+        assert miss_abs
+    }
+}
+
+test "parse_config_toml validates schema errors and roundtrips example config" {
+    // Missing [project]
+    let e1 = try { let _ = parse_config_toml("[targets.app]\nurl = \"http://localhost:3000\"\n")?; false } catch { sekans.util.SekansError { .. } => true }
+    assert e1
+
+    // Invalid target kind
+    let e2 = try { let _ = parse_config_toml("[project]\nname = \"x\"\n[targets.a]\nkind = \"android\"\n")?; false } catch { sekans.util.SekansError { .. } => true }
+    assert e2
+
+    // Out-of-range proxy_port
+    let e3 = try { let _ = parse_config_toml("[project]\nname = \"x\"\n[targets.a]\nproxy_port = 70000\n")?; false } catch { sekans.util.SekansError { .. } => true }
+    assert e3
+
+    // Negative timeout_secs
+    let e4 = try { let _ = parse_config_toml("[project]\nname = \"x\"\n[agent]\ntimeout_secs = -5\n")?; false } catch { sekans.util.SekansError { .. } => true }
+    assert e4
+
+    // Quoted target key roundtrip
+    let quoted_toml = r#"
+[project]
+name = "Quoted Target"
+root = "."
+capture_response_body = true
+
+[targets."my.app"]
+url = "http://127.0.0.1:4000"
+"#
+    let parsed = parse_config_toml(quoted_toml)?
+    assert parsed.project.capture_response_body
+    let .Some(qt) = parsed.targets.get_view("my.app") else { assert false }
+    assert qt.url == "http://127.0.0.1:4000"
+    let ser = serialize_config_toml(parsed)
+    assert ser.contains("capture_response_body = true")
+    assert ser.contains("[targets.\"my.app\"]")
+    assert parse_config_toml(ser)? == parsed
+}
+
+test "punctuation-only discovered routes and Swift views fall back to ekran while add_screen uses screen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-ekran-fallback-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+
+        // 1. Auto-discovered web routes with punctuation-only titles / paths produce `ekran`
+        let web_dir = tmp.join("web-punct")?
+        std.sys.Fs.make_dir_all(std.path.join(web_dir, "pages"))?
+        std.sys.write_text(std.path.join(web_dir, "pages/!!!.tsx"), "")?
+        std.sys.write_text(std.path.join(web_dir, "pages/---.tsx"), "")?
+
+        let web_cfg = discover_project_resolved(web_dir, Option.Some("3000"), false, sekans.types.IosOverrides {})?
+        assert web_cfg.raw.screens.len() == 2u64
+        assert web_cfg.raw.screens[0].id == "ekran"
+        assert web_cfg.raw.screens[1].id == "ekran-2"
+
+        // 2. Auto-discovered Swift screens with punctuation-only titles produce `ekran`
+        let ios_dir = tmp.join("ios-punct")?
+        std.sys.Fs.make_dir_all(std.path.join(ios_dir, "Demo.xcodeproj"))?
+        std.sys.Fs.make_dir_all(std.path.join(ios_dir, "Sources"))?
+        std.sys.write_text(std.path.join(ios_dir, "Sources/!!!View.swift"), "struct PunctView {}")?
+
+        let ios_cfg = discover_project_resolved(ios_dir, Option.None, false, sekans.types.IosOverrides {})?
+        assert ios_cfg.raw.screens.len() == 1u64
+        assert ios_cfg.raw.screens[0].id == "ekran"
+
+        // 3. add_screen with punctuation-only title falls back to `screen` (matching src/config.rs:298)
+        let (added1, _) = add_screen(
+            mut web_cfg,
+            "/punct-a",
+            Option.Some("!!!"),
+            Option.None,
+            Option.Some("app"),
+            false,
+            [],
+        )?
+        assert added1.id == "screen"
+
+        let (added2, _) = add_screen(
+            mut web_cfg,
+            "/punct-b",
+            Option.Some("___"),
+            Option.None,
+            Option.Some("app"),
+            false,
+            [],
+        )?
+        assert added2.id == "screen-2"
+    }
+}

@@ -1,0 +1,765 @@
+namespace sekans.ws
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Computes RFC 6455 §4.2.2 Sec-WebSocket-Accept from the client's Sec-WebSocket-Key.
+pub fn compute_accept_key(client_key: str) -> str {
+    let trimmed = client_key.trim()
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len() + WS_GUID.len())
+    buf.push_str(trimmed)
+    buf.push_str(WS_GUID)
+    let digest: [u8; 20] = std.crypto.sha1(buf.view_of())
+    std.enc.base64_str(digest[0..20], std.enc.Base64.Standard)
+}
+
+/// Parses one or more `Sec-WebSocket-Protocol` header values by splitting on `,`,
+/// trimming whitespace, and dropping empty entries.
+pub fn parse_subprotocols(header_values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in header_values {
+        let parts = raw.split(",")
+        for part in parts {
+            let trimmed = part.trim()
+            if !trimmed.is_empty() {
+                out.push(trimmed)
+            }
+        }
+    }
+    out
+}
+
+/// Joins subprotocols into a comma-separated `Sec-WebSocket-Protocol` header value.
+pub fn join_subprotocols(protocols: Vec<str>) -> str {
+    std.text.join(protocols, ", ")
+}
+
+/// Builds an HTTP/1.1 101 Switching Protocols response for a WebSocket upgrade.
+pub fn build_upgrade_response(client_key: str, selected_protocol: Option<str>) -> str {
+    let accept = compute_accept_key(client_key)
+    let proto_line = match selected_protocol {
+        .Some(proto) => {
+            let trimmed = proto.trim()
+            if trimmed.is_empty() { "" } else { "Sec-WebSocket-Protocol: $trimmed\r\n" }
+        },
+        .None => "",
+    }
+    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$proto_line\r\n"
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum WsOpcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+pub fn WsOpcode.to_u8(op: WsOpcode) -> u8 {
+    match op {
+        WsOpcode.Continuation => 0x0u8,
+        WsOpcode.Text => 0x1u8,
+        WsOpcode.Binary => 0x2u8,
+        WsOpcode.Close => 0x8u8,
+        WsOpcode.Ping => 0x9u8,
+        WsOpcode.Pong => 0xau8,
+    }
+}
+
+pub fn WsOpcode.from_u8(raw: u8) -> Option<WsOpcode> {
+    if raw == 0x0u8 {
+        Option.Some(WsOpcode.Continuation)
+    } else if raw == 0x1u8 {
+        Option.Some(WsOpcode.Text)
+    } else if raw == 0x2u8 {
+        Option.Some(WsOpcode.Binary)
+    } else if raw == 0x8u8 {
+        Option.Some(WsOpcode.Close)
+    } else if raw == 0x9u8 {
+        Option.Some(WsOpcode.Ping)
+    } else if raw == 0xau8 {
+        Option.Some(WsOpcode.Pong)
+    } else {
+        Option.None
+    }
+}
+
+pub fn WsOpcode.is_control(op: WsOpcode) -> bool {
+    match op {
+        WsOpcode.Close | WsOpcode.Ping | WsOpcode.Pong => true,
+        WsOpcode.Continuation | WsOpcode.Text | WsOpcode.Binary => false,
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum WsMessage {
+    Text { text: str },
+    Binary { data: Vec<u8> },
+    Ping { data: Vec<u8> },
+    Pong { data: Vec<u8> },
+    Close { code: u16, reason: str },
+}
+
+priv fn encode_frame_bytes(
+    opcode: WsOpcode,
+    payload: [u8],
+    mask: Option<[u8; 4]>,
+    fin: bool,
+) -> Vec<u8> {
+    let n = payload.len
+    let extra: u64 = 2u64 + (if n < 126u64 { 0u64 } else if n <= 0xffffu64 { 2u64 } else { 8u64 }) + (if mask is .Some { 4u64 } else { 0u64 })
+    let out = std.bytes.Bytes.with_capacity(n + extra)
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | opcode.to_u8()
+    out.push_byte(b0)
+    let mask_bit: u8 = if mask is .Some { 0x80u8 } else { 0u8 }
+    if n < 126u64 {
+        out.push_byte(mask_bit | n.to_u8())
+    } else if n <= 0xffffu64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(n)
+    }
+    match mask {
+        .Some(key) => {
+            out.push_byte(key[0])
+            out.push_byte(key[1])
+            out.push_byte(key[2])
+            out.push_byte(key[3])
+            for i in 0..n {
+                out.push_byte(payload[i] ^ key[i & 3u64])
+            }
+        },
+        .None => {
+            out.push_bytes(payload)
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an unmasked RFC 6455 server frame.
+pub fn encode_server_frame(opcode: WsOpcode, payload: [u8], fin: bool) -> Vec<u8> {
+    encode_frame_bytes(opcode, payload, Option.None, fin)
+}
+
+/// Encodes a masked RFC 6455 client frame with the provided 4-byte mask key.
+pub fn encode_client_frame(opcode: WsOpcode, payload: [u8], mask_key: [u8; 4], fin: bool) -> Vec<u8> {
+    encode_frame_bytes(opcode, payload, Option.Some(mask_key), fin)
+}
+
+priv fn is_valid_close_code(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16)
+        || (code >= 1007u16 && code <= 1014u16)
+        || (code >= 3000u16 && code <= 4999u16)
+}
+
+pub struct WsDecoder {
+    pub max_message_bytes: u64,
+    pub require_client_mask: bool,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv frag_opcode: Option<WsOpcode>,
+    priv frag_buf: std.bytes.Bytes,
+}
+
+pub fn WsDecoder.new(max_message_bytes: u64, require_client_mask: bool) -> WsDecoder {
+    WsDecoder {
+        max_message_bytes,
+        require_client_mask,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
+        frag_opcode: Option.None,
+        frag_buf: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn compact_rx(mut d: WsDecoder) {
+    let total = d.rx.len()
+    if d.rx_pos == 0u64 {
+        return
+    }
+    if d.rx_pos >= total {
+        d.rx.clear()
+        d.rx_pos = 0u64
+        return
+    }
+    if d.rx_pos >= 4096u64 && d.rx_pos * 2u64 >= total {
+        let rem = total - d.rx_pos
+        let next = std.bytes.Bytes.with_capacity(rem)
+        let view = d.rx.view_of()
+        next.push_bytes(view[d.rx_pos..total])
+        d.rx = move next
+        d.rx_pos = 0u64
+    }
+}
+
+/// Appends `chunk` to the decoder buffer and decodes all complete RFC 6455 messages into `out`.
+/// Enforces masking (when `require_client_mask` is true), minimal length encoding, control frame
+/// rules, interleaved control frames during fragmentation, UTF-8 validity on Text and Close reason,
+/// and `max_message_bytes` (checked on declared frame headers before buffering oversized payloads).
+pub fn WsDecoder.push_and_decode(
+    mut d: WsDecoder,
+    chunk: [u8],
+    mut out: Vec<WsMessage>,
+) fails { sekans.util.SekansError } {
+    if chunk.len > 0u64 {
+        d.rx.push_bytes(chunk)
+    }
+
+    loop () {
+        let total = d.rx.len()
+        let pos = d.rx_pos
+        if total <= pos {
+            break
+        }
+        let avail = total - pos
+        if avail < 2u64 {
+            break
+        }
+
+        let b0: u8 = d.rx.view_of()[pos]
+        let b1: u8 = d.rx.view_of()[pos + 1u64]
+
+        if (b0 & 0x70u8) != 0u8 {
+            fail sekans.util.err("WebSocket frame has non-zero reserved bits")
+        }
+        let fin = (b0 & 0x80u8) != 0u8
+        let op_raw = b0 & 0x0fu8
+        let .Some(op) = WsOpcode.from_u8(op_raw) else {
+            fail sekans.util.err("Invalid WebSocket opcode: $op_raw")
+        }
+
+        let masked = (b1 & 0x80u8) != 0u8
+        if d.require_client_mask && !masked {
+            fail sekans.util.err("Client WebSocket frames must be masked")
+        }
+
+        let len7 = b1 & 0x7fu8
+        let hdr_len: u64 = 2u64
+        let plen: u64 = 0u64
+        if len7 < 126u8 {
+            plen = len7.to_u64()
+        } else if len7 == 126u8 {
+            if avail < 4u64 {
+                break
+            }
+            let view = d.rx.view_of()
+            plen = (view[pos + 2u64].to_u64() << 8u64) | view[pos + 3u64].to_u64()
+            if plen < 126u64 {
+                fail sekans.util.err("Non-minimal 16-bit WebSocket frame length")
+            }
+            hdr_len = 4u64
+        } else {
+            if avail < 10u64 {
+                break
+            }
+            let view = d.rx.view_of()
+            plen = std.bytes.load_u64_be(view, pos + 2u64)
+            if (plen >> 63u64) != 0u64 {
+                fail sekans.util.err("WebSocket 64-bit frame length MSB must be zero")
+            }
+            if plen <= 0xffffu64 {
+                fail sekans.util.err("Non-minimal 64-bit WebSocket frame length")
+            }
+            hdr_len = 10u64
+        }
+
+        let is_ctrl = op.is_control()
+        if is_ctrl {
+            if !fin {
+                fail sekans.util.err("WebSocket control frame must not be fragmented")
+            }
+            if plen > 125u64 {
+                fail sekans.util.err("WebSocket control frame payload exceeds 125 bytes")
+            }
+            if op == WsOpcode.Close && plen == 1u64 {
+                fail sekans.util.err("WebSocket close frame cannot have 1-byte payload")
+            }
+        } else {
+            if plen > d.max_message_bytes {
+                fail sekans.util.err("WebSocket message exceeds max size ($plen > ${d.max_message_bytes})")
+            }
+            if op == WsOpcode.Continuation {
+                if d.frag_opcode.is_none() {
+                    fail sekans.util.err("Unexpected WebSocket continuation frame")
+                }
+                let used = d.frag_buf.len()
+                if plen > d.max_message_bytes - used {
+                    fail sekans.util.err("Fragmented WebSocket message exceeds max size (${d.max_message_bytes})")
+                }
+            } else {
+                if d.frag_opcode.is_some() {
+                    fail sekans.util.err("Received new data frame while fragmented WebSocket message is in progress")
+                }
+            }
+        }
+
+        let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+        let prefix_len = hdr_len + mask_len
+        if avail < prefix_len {
+            break
+        }
+        if avail - prefix_len < plen {
+            break
+        }
+
+        let mask_key: [u8; 4] = if masked {
+            let view = d.rx.view_of()
+            [
+                view[pos + hdr_len],
+                view[pos + hdr_len + 1u64],
+                view[pos + hdr_len + 2u64],
+                view[pos + hdr_len + 3u64],
+            ]
+        } else {
+            [0u8; 4]
+        }
+
+        let payload_start = pos + prefix_len
+        let payload: Vec<u8> = Vec.with_capacity(plen)
+        if plen > 0u64 {
+            let view = d.rx.view_of()
+            if masked {
+                for i in 0..plen {
+                    payload.push(view[payload_start + i] ^ mask_key[i & 3u64])
+                }
+            } else {
+                payload.push_bytes(view[payload_start..(payload_start + plen)])
+            }
+        }
+        d.rx_pos = payload_start + plen
+
+        match op {
+            WsOpcode.Ping => {
+                out.push(WsMessage.Ping { data: payload })
+            },
+            WsOpcode.Pong => {
+                out.push(WsMessage.Pong { data: payload })
+            },
+            WsOpcode.Close => {
+                if payload.is_empty() {
+                    out.push(WsMessage.Close { code: 1005u16, reason: "" })
+                } else {
+                    let code: u16 = (payload[0].to_u16() << 8u16) | payload[1].to_u16()
+                    if !is_valid_close_code(code) {
+                        fail sekans.util.err("Invalid WebSocket close status code: $code")
+                    }
+                    let reason = if payload.len() > 2u64 {
+                        std.text.from_utf8_slice(payload.view_of()[2..payload.len()]) catch {
+                            std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in WebSocket close reason")
+                        }
+                    } else {
+                        ""
+                    }
+                    out.push(WsMessage.Close { code, reason })
+                }
+            },
+            WsOpcode.Text => {
+                if fin {
+                    let text = std.text.from_utf8(payload) catch {
+                        std.Malformed { .. } => fail sekans.util.err("Invalid UTF-8 in WebSocket text frame")
+                    }
+                    out.push(WsMessage.Text { text })
+                } else {
+                    d.frag_opcode = Option.Some(WsOpcode.Text)
+                    d.frag_buf.clear()
+                    d.frag_buf.push_bytes(payload.view_of())
+                }
+            },
+            WsOpcode.Binary => {
+                if fin {
+                    out.push(WsMessage.Binary { data: payload })
+                } else {
+                    d.frag_opcode = Option.Some(WsOpcode.Binary)
+                    d.frag_buf.clear()
+                    d.frag_buf.push_bytes(payload.view_of())
+                }
+            },
+            WsOpcode.Continuation => {
+                d.frag_buf.push_bytes(payload.view_of())
+                if fin {
+                    let kind = d.frag_opcode
+                    d.frag_opcode = Option.None
+                    match kind {
+                        .Some(WsOpcode.Text) => {
+                            let text = std.text.from_utf8_slice(d.frag_buf.view_of()) catch {
+                                std.Malformed { .. } => {
+                                    d.frag_buf.clear()
+                                    fail sekans.util.err("Invalid UTF-8 in fragmented WebSocket text message")
+                                }
+                            }
+                            d.frag_buf.clear()
+                            out.push(WsMessage.Text { text })
+                        },
+                        .Some(WsOpcode.Binary) => {
+                            let data: Vec<u8> = Vec.with_capacity(d.frag_buf.len())
+                            data.push_bytes(d.frag_buf.view_of())
+                            d.frag_buf.clear()
+                            out.push(WsMessage.Binary { data })
+                        },
+                        _ => {
+                            d.frag_buf.clear()
+                            fail sekans.util.err("Invalid fragmented WebSocket state")
+                        },
+                    }
+                }
+            },
+        }
+        continue()
+    }
+
+    compact_rx(mut d)
+}
+
+/// Generates a 4-byte masking key from `std.sys.Random`.
+pub fn ws_random_mask() -> [u8; 4] needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(4u64) catch {
+        std.os.Errno { .. } => []
+    }
+    if raw.len() == 4u64 {
+        [raw[0], raw[1], raw[2], raw[3]]
+    } else {
+        [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    }
+}
+
+/// Encodes a `WsMessage` as a single complete RFC 6455 frame (masked for client, unmasked for server).
+pub fn ws_encode_message(msg: WsMessage, masked: bool) -> Vec<u8> needs { std.sys.Random } {
+    let mask: Option<[u8; 4]> = if masked {
+        Option.Some(ws_random_mask())
+    } else {
+        Option.None
+    }
+    match msg {
+        WsMessage.Text { text } => {
+            let bytes = std.bytes.of_str(text)
+            encode_frame_bytes(WsOpcode.Text, bytes.view_of(), mask, true)
+        },
+        WsMessage.Binary { data } => {
+            encode_frame_bytes(WsOpcode.Binary, data.view_of(), mask, true)
+        },
+        WsMessage.Ping { data } => {
+            encode_frame_bytes(WsOpcode.Ping, data.view_of(), mask, true)
+        },
+        WsMessage.Pong { data } => {
+            encode_frame_bytes(WsOpcode.Pong, data.view_of(), mask, true)
+        },
+        WsMessage.Close { code, reason } => {
+            if code == 0u16 || (code == 1005u16 && reason.is_empty()) {
+                encode_frame_bytes(WsOpcode.Close, [], mask, true)
+            } else {
+                let reason_bytes = std.bytes.of_str(reason)
+                let max_reason = if reason_bytes.len() > 123u64 {
+                    reason.floor_char_boundary(123u64)
+                } else {
+                    reason_bytes.len()
+                }
+                let payload = std.bytes.Bytes.with_capacity(2u64 + max_reason)
+                payload.push_u16_be(code)
+                if max_reason > 0u64 {
+                    payload.push_bytes(reason_bytes.view_of()[0..max_reason])
+                }
+                encode_frame_bytes(WsOpcode.Close, payload.view_of(), mask, true)
+            }
+        },
+    }
+}
+
+/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, safely handling partial writes
+/// and transient `WouldBlock` on non-blocking sockets.
+pub fn ws_send_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { sekans.util.SekansError } {
+    if data.len == 0u64 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    let total = tx.len()
+    loop (pos: u64 = 0u64, tries: u64 = 0u64) {
+        if pos >= total {
+            break
+        }
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail sekans.util.err("WebSocket peer closed during write")
+                }
+                continue(pos + n, 0u64)
+            },
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.WouldBlock {
+                    if tries >= 10000u64 {
+                        fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+                    }
+                    continue(pos, tries + 1u64)
+                }
+                fail sekans.util.err("WebSocket write failed: ${std.sys.IoKind.message(io_err.kind)}")
+            },
+        }
+    }
+}
+
+priv const WS_POLL_MAX_SLICE_NS: u64 = 250_000_000u64
+
+priv fn ws_close_poller_quiet(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let closed_ok: bool = try {
+        std.sys.Poll.close(mut p)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = closed_ok
+}
+
+priv fn ws_send_bytes_poll_deadline_slow(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start_pos: u64,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let total = tx.len()
+    let p = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll open failed: ${std.sys.IoKind.message(kind)}")
+    }
+    defer ws_close_poller_quiet(mut p)
+    std.sys.Poll.register_fd(
+        mut p,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Writable),
+    ) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll register failed: ${std.sys.IoKind.message(kind)}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let pos = start_pos
+    while pos < total {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+        }
+        let rem = deadline_ns - now
+        let slice_ns = if rem < WS_POLL_MAX_SLICE_NS { rem } else { WS_POLL_MAX_SLICE_NS }
+        let n_ready = std.sys.Poll.wait(mut p, mut events, Option.Some(slice_ns)) catch {
+            std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll wait failed: ${std.sys.IoKind.message(kind)}")
+        }
+        if n_ready == 0u64 {
+            if std.sys.Clock.now() >= deadline_ns {
+                fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+            }
+            continue
+        }
+        loop () {
+            if pos >= total {
+                break
+            }
+            let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        fail sekans.util.err("WebSocket peer closed during write")
+                    }
+                    pos += n
+                    if pos < total && std.sys.Clock.now() >= deadline_ns {
+                        fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+                    }
+                    continue()
+                },
+                .Err(io_err) => {
+                    if io_err.kind == std.sys.IoKind.WouldBlock {
+                        break
+                    }
+                    fail sekans.util.err("WebSocket write failed: ${std.sys.IoKind.message(io_err.kind)}")
+                },
+            }
+        }
+    }
+}
+
+/// Zero-copy deadline writer: writes all of `tx` to `fd` using `std.sys.Net.send_from`,
+/// waiting via `std.sys.Poll` when a non-blocking socket reports `WouldBlock`. Enforces a
+/// single absolute monotonic deadline (`start_ns + timeout_ns`) across the entire write call.
+pub fn ws_send_buf_poll_deadline(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    let total = tx.len()
+    if total == 0u64 {
+        return
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if timeout_ns > std.u64.MAX - start_ns {
+        std.u64.MAX
+    } else {
+        start_ns + timeout_ns
+    }
+    let pos: u64 = 0u64
+    while pos < total {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail sekans.util.err("WebSocket peer closed during write")
+                }
+                pos += n
+                if pos < total && std.sys.Clock.now() >= deadline_ns {
+                    fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+                }
+            },
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.WouldBlock {
+                    ws_send_bytes_poll_deadline_slow(fd, tx, pos, deadline_ns)?
+                    return
+                }
+                fail sekans.util.err("WebSocket write failed: ${std.sys.IoKind.message(io_err.kind)}")
+            },
+        }
+    }
+}
+
+/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
+/// when a non-blocking socket reports `WouldBlock`. Enforces a single absolute monotonic
+/// deadline (`start_ns + timeout_ns`) across the entire write call, polling in bounded slices.
+pub fn ws_send_bytes_poll_deadline(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sekans.util.SekansError } {
+    if data.len == 0u64 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    ws_send_buf_poll_deadline(fd, tx, timeout_ns)?
+}
+
+priv fn ws_send_bytes_poll_budget_slow(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    start_pos: u64,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let total = tx.len()
+    let p = std.sys.Poll.open() catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll open failed: ${std.sys.IoKind.message(kind)}")
+    }
+    defer ws_close_poller_quiet(mut p)
+    std.sys.Poll.register_fd(
+        mut p,
+        fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(.Writable),
+    ) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll register failed: ${std.sys.IoKind.message(kind)}")
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let pos = start_pos
+    let rem_ns = timeout_ns
+    let max_waits: u64 = (timeout_ns / 1_000_000u64) + 64u64
+    let waits: u64 = 0u64
+    while pos < total {
+        if rem_ns == 0u64 || waits >= max_waits {
+            fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+        }
+        let slice_ns = if rem_ns < WS_POLL_MAX_SLICE_NS { rem_ns } else { WS_POLL_MAX_SLICE_NS }
+        let n_ready = std.sys.Poll.wait(mut p, mut events, Option.Some(slice_ns)) catch {
+            std.sys.IoError { kind, .. } => fail sekans.util.err("WebSocket poll wait failed: ${std.sys.IoKind.message(kind)}")
+        }
+        waits += 1u64
+        if n_ready == 0u64 {
+            rem_ns = if rem_ns > slice_ns { rem_ns - slice_ns } else { 0u64 }
+            if rem_ns == 0u64 {
+                fail sekans.util.err("WebSocket write timed out (WouldBlock)")
+            }
+            continue
+        }
+        let wrote_any = false
+        loop () {
+            if pos >= total {
+                break
+            }
+            let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
+            match res {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        fail sekans.util.err("WebSocket peer closed during write")
+                    }
+                    pos += n
+                    wrote_any = true
+                    continue()
+                },
+                .Err(io_err) => {
+                    if io_err.kind == std.sys.IoKind.WouldBlock {
+                        break
+                    }
+                    fail sekans.util.err("WebSocket write failed: ${std.sys.IoKind.message(io_err.kind)}")
+                },
+            }
+        }
+        if !wrote_any {
+            // Spurious wakeup without progress: charge at least 1ms against the budget.
+            rem_ns = if rem_ns > 1_000_000u64 { rem_ns - 1_000_000u64 } else { 0u64 }
+        }
+    }
+}
+
+/// Zero-copy writer: writes all of `tx` to `fd` using `std.sys.Net.send_from`, waiting via
+/// `std.sys.Poll` when a non-blocking socket reports `WouldBlock`. Enforces a single total
+/// timeout budget across the entire write call (without resetting on partial writes).
+pub fn ws_send_buf_poll(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    let total = tx.len()
+    if total == 0u64 {
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < total {
+        let res: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, tx, pos)
+        match res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail sekans.util.err("WebSocket peer closed during write")
+                }
+                pos += n
+            },
+            .Err(io_err) => {
+                if io_err.kind == std.sys.IoKind.WouldBlock {
+                    ws_send_bytes_poll_budget_slow(fd, tx, pos, timeout_ns)?
+                    return
+                }
+                fail sekans.util.err("WebSocket write failed: ${std.sys.IoKind.message(io_err.kind)}")
+            },
+        }
+    }
+}
+
+/// Writes all of `data` to `fd` using `std.sys.Net.send_from`, waiting via `std.sys.Poll`
+/// when a non-blocking socket reports `WouldBlock`. Enforces a single total timeout budget
+/// across the entire write call (without resetting on partial writes), polling in bounded slices.
+pub fn ws_send_bytes_poll(
+    fd: std.os.Fd,
+    data: [u8],
+    timeout_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
+    if data.len == 0u64 {
+        return
+    }
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    ws_send_buf_poll(fd, tx, timeout_ns)?
+}
+
+/// Encodes and writes a `WsMessage` to `fd` using `std.sys.Net.send_from` (safe on non-blocking sockets).
+pub fn ws_send_message(
+    fd: std.os.Fd,
+    msg: WsMessage,
+    masked: bool,
+) needs { std.sys.Net, std.sys.Random } fails { sekans.util.SekansError } {
+    let frame = ws_encode_message(msg, masked)
+    ws_send_bytes(fd, frame.view_of())?
+}

@@ -1,0 +1,86 @@
+namespace sekans.util
+
+test "slugify handles Turkish characters and punctuation" {
+    assert slugify("Ana Sayfa / Çığ Öşü") == "ana-sayfa-cig-osu"
+    assert slugify("___") == ""
+    assert slugify("!!!") == ""
+    assert slugify("") == ""
+    assert slugify("Product Detail!") == "product-detail"
+}
+
+test "take_chars respects UTF-8 boundaries" {
+    assert take_chars("hello", 3u64) == "hel"
+    assert take_chars("çığöşü", 3u64) == "çığ"
+    assert take_chars("abc", 10u64) == "abc"
+    assert take_chars("abc", 0u64) == ""
+}
+
+test "sha256_hex matches known vector" {
+    assert sha256_hex_str("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex_str("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "uuid_v4 produces canonical 36-char v4 format" {
+    provide { std.sys.Random.Live } {
+        let id = uuid_v4()
+        assert id.len() == 36u64
+        assert id.byte(8u64) == 45u8
+        assert id.byte(13u64) == 45u8
+        assert id.byte(14u64) == 52u8 // '4'
+        assert id.byte(18u64) == 45u8
+        assert id.byte(23u64) == 45u8
+        assert is_valid_pin_id(id)
+    }
+}
+
+test "utc_now_rfc3339 formats Z timestamp" {
+    provide { std.sys.Clock.Live } {
+        let ts = utc_now_rfc3339()
+        assert ts.ends_with("Z")
+        assert ts.contains("T")
+    }
+}
+
+test "safe_join rejects traversal and escaping symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-util-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let root = tmp.join("proj")?
+        let outside = tmp.join("outside")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.make_dir_all(outside)?
+        let secret = std.path.join(outside, "secret.txt")
+        std.sys.write_text(secret, "secret")?
+
+        let ok_path = safe_join(root, ".sekans/state.json")?
+        assert ok_path.ends_with(".sekans/state.json")
+
+        let escaped = try { safe_join(root, "../outside/secret.txt")?; false } catch { SekansError { .. } => true }
+        assert escaped
+
+        let abs_bad = try { safe_join(root, "/etc/passwd")?; false } catch { SekansError { .. } => true }
+        assert abs_bad
+
+        let sym = std.path.join(root, "escape-link")
+        std.sys.Fs.symlink(outside, sym)?
+        let sym_bad = try { safe_join(root, "escape-link/secret.txt")?; false } catch { SekansError { .. } => true }
+        assert sym_bad
+
+        let dangling = std.path.join(root, "dangling.json")
+        std.sys.Fs.symlink(std.path.join(outside, "missing.json"), dangling)?
+        let dang_bad = try { safe_join(root, "dangling.json")?; false } catch { SekansError { .. } => true }
+        assert dang_bad
+    }
+}
+
+test "embedded assets render studio HTML and bridge JS" {
+    let html = sekans.assets.studio_html()
+    assert html.starts_with("<!doctype html>")
+    assert html.contains("function sekansRedactText")
+    assert !html.contains("/*__SEKANS_REDACT_JS__*/")
+
+    let bridge = sekans.assets.bridge_js(7777u16, true)
+    assert bridge.contains("http://127.0.0.1:7777")
+    assert bridge.contains("const CAPTURE_RESPONSE_BODY = true;")
+    assert bridge.contains("function sekansRedactText")
+}

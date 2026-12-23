@@ -1,0 +1,679 @@
+namespace sekans.mcp
+
+priv layer McpHost = {
+    std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Random.Fixed,
+}
+
+priv fn test_core() -> sekans.runtime.AppCore {
+    let raw = sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig { name: "Demo" },
+        screens: [
+            sekans.types.ScreenConfig {
+                id: "home", group: "Main", title: "Home", target: "app",
+                path: "/home?token=hidden#intro", files: ["src/Hero.tsx"], checklist: ["Layout", "Start"],
+            },
+            sekans.types.ScreenConfig {
+                id: "cart", group: "Shop", title: "Cart", target: "app", path: "/cart",
+            },
+        ],
+    }
+    raw.targets.insert("app", sekans.types.TargetConfig { url: "http://127.0.0.1:5173" })
+    let cfg = sekans.types.ResolvedConfig {
+        raw, config_path: "/project/sekans.toml", project_root: "/project",
+        state_path: "/project/.sekans/state.json", is_ephemeral: false,
+    }
+    sekans.runtime.AppCore.new(move cfg, sekans.types.SekansState {}, [], 7777, false)
+}
+
+priv fn post(mut core: sekans.runtime.AppCore, body: str) -> McpHttpResponse
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    handle_mcp_http(mut core, "POST", .None, body)
+}
+
+priv fn request(mut core: sekans.runtime.AppCore, method: str, params: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, NotFound } {
+    let response = post(mut core, """
+        {"jsonrpc":"2.0","id":"req-1","method":${std.json.encode(method)},"params":$params}
+        """)
+    assert response.status == 200
+    assert response.content_type == Option.Some("application/json")
+    let rpc = std.json.Value.parse(response.body)?
+    assert rpc.get("jsonrpc")?.as_str() == Option.Some("2.0")
+    assert rpc.get("id")?.as_str() == Option.Some("req-1")
+    assert rpc.get_view("error").is_none()
+    rpc.get("result")?
+}
+
+priv fn tool_text(mut core: sekans.runtime.AppCore, name: str, args: str, error: bool) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, NotFound } {
+    let params = "{\"name\":${std.json.encode(name)},\"arguments\":$args}"
+    let result = request(mut core, "tools/call", params)?
+    assert result.get("isError")?.as_bool() == Option.Some(error)
+    let content = result.get("content")?
+    assert content.len() == 1
+    let item = content.at(0)?
+    assert item.get("type")?.as_str() == Option.Some("text")
+    item.get("text")?.as_str() ?? ""
+}
+
+priv fn call(mut core: sekans.runtime.AppCore, name: str, args: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.json.Bad, NotFound } {
+    let text = tool_text(mut core, name, args, false)?
+    assert text.starts_with("{\n  \"")
+    std.json.Value.parse(text)?
+}
+
+test "MCP rejects non-POST methods, malformed JSON, bad envelopes and unknown methods" {
+    provide { McpHost } {
+        let core = test_core()
+        for method in ["GET", "DELETE", "PUT", "OPTIONS", "post"] {
+            let res = handle_mcp_http(mut core, method, .None, "")
+            assert res == McpHttpResponse { status: 405, allow_header: .Some("POST") }
+        }
+        for body in ["", "{", "null!", "{}{}"] {
+            let res = post(mut core, body)
+            assert res.status == 400
+            let rpc = std.json.Value.parse(res.body)?
+            assert rpc.get("id")?.is_null()
+            assert rpc.get("error")?.get("code")?.as_i64() == Option.Some(-32700)
+        }
+        for body in [
+            r#"{"id":2,"method":"ping"}"#, r#"{"jsonrpc":"1.0","id":2,"method":"ping"}"#,
+        ] {
+            let res = post(mut core, body)
+            assert res.status == 400
+            let rpc = std.json.Value.parse(res.body)?
+            assert rpc.get("id")?.as_u64() == Option.Some(2)
+            assert rpc.get("error")?.get("code")?.as_i64() == Option.Some(-32600)
+        }
+        for body in [r#"{"jsonrpc":2,"id":2,"method":"ping"}"#, r#"{"jsonrpc":"2.0","id":2}"#, "{}"] {
+            assert post(mut core, body).status == 422
+        }
+        let unknown = post(mut core, r#"{"jsonrpc":"2.0","id":18446744073709551615,"method":"bad\"method"}"#)
+        assert unknown.status == 200
+        let rpc = std.json.Value.parse(unknown.body)?
+        assert rpc.get("id")?.as_u64() == Option.Some(std.u64.MAX)
+        assert rpc.get("error")?.get("code")?.as_i64() == Option.Some(-32601)
+        assert rpc.get("error")?.get("message")?.as_str() == Option.Some("Method not found: bad\"method")
+        assert core.mcp_client.is_none() && core.events.is_empty()
+    }
+}
+
+test "MCP protocol compliance, notifications, version negotiation and client reset" {
+    provide { McpHost } {
+        let core = test_core()
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        let bad = handle_mcp_http(mut core, "POST", .Some(" 1999-01-01 "), ping)
+        assert bad.status == 400
+        let err = std.json.Value.parse(bad.body)?
+        assert err.get("error")?.as_str() == Option.Some("Unsupported MCP-Protocol-Version: 1999-01-01")
+        let versions: Vec<str> = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+        assert err.get("supported")?.encode() == std.json.encode(versions)
+        let invalid = handle_mcp_http(mut core, "POST", .Some("invalid\nversion"), ping)
+        assert invalid.status == 400 && invalid.body.contains("Invalid MCP-Protocol-Version")
+        assert post(mut core, r#"{"method":"ping"}"#).status == 400
+
+        let ignored = post(mut core, r#"{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"sekans_navigate"}}"#)
+        assert ignored == McpHttpResponse { status: 202 }
+        assert core.mcp_client.is_none() && core.events.is_empty()
+        let notif = post(mut core, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        assert notif == McpHttpResponse { status: 202 }
+        assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client"
+        assert core.events.len() == 1 && core.events[0].1 == r#"{"type":"sync_state"}"#
+
+        let init = request(mut core, "initialize", r#"{
+            "protocolVersion":"\u2003 2025-11-25 \u00a0", "clientInfo":{"name":"  Co\u0000dex\t ","version":" 1.2.0 "}
+        }"#)?
+        assert init.get("protocolVersion")?.as_str() == Option.Some("2025-11-25")
+        assert init.get("capabilities")?.encode() == r#"{"tools":{"listChanged":false}}"#
+        assert init.get("serverInfo")?.encode() == r#"{"name":"sekans","version":"0.4.0"}"#
+        assert core.mcp_client is .Some(c) && c.initialized && c.name == "Codex" && c.version == Option.Some("1.2.0")
+        assert core.events.len() == 2 && core.events[1].1 == r#"{"type":"sync_state"}"#
+        let _ = call(mut core, "sekans_list_screens", "{}")?
+        assert core.mcp_client is .Some(c) && c.last_tool == Option.Some("sekans_list_screens")
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let reset = request(mut core, "initialize", r#"{"protocolVersion":"future","clientInfo":{"name":"Cursor"}}"#)?
+        assert reset.get("protocolVersion")?.as_str() == Option.Some("2025-06-18")
+        assert core.mcp_client is .Some(c) && c.name == "Cursor" && c.version.is_none() && c.last_tool.is_none()
+        assert core.mcp_client is .Some(c) && c.connected_at == c.last_seen_at && c.connected_at == sekans.util.utc_now_rfc3339()
+        for version in versions {
+            let body = """
+                {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"$version"}}
+                """
+            let response = handle_mcp_http(mut core, "POST", .Some(" $version "), body)
+            assert response.status == 200
+            let result = std.json.Value.parse(response.body)?.get("result")?
+            assert result.get("protocolVersion")?.as_str() == Option.Some(version.clone())
+            assert core.mcp_client is .Some(c) && c.protocol_version == Option.Some(version.clone())
+        }
+    }
+}
+
+test "MCP metadata strips controls and trims before capping Unicode scalars" {
+    provide { McpHost } {
+        let core = test_core()
+        let long = std.text.repeat("🦀", 80)
+        let _ = request(mut core, "initialize", """
+            {"clientInfo":{"name":"　\\u0001\\u0080$long","version":"\\u009f$long"}}
+            """)?
+        assert core.mcp_client is .Some(c) && c.name == std.text.repeat("🦀", 64)
+        assert core.mcp_client is .Some(c) && c.version == Option.Some(std.text.repeat("🦀", 32))
+        let _ = request(mut core, "initialize", r#"{"clientInfo":{"name":" \t\n ","version":"\u007f "}}"#)?
+        assert core.mcp_client is .Some(c) && c.name == "MCP Client" && c.version.is_none()
+    }
+}
+
+test "MCP activity updates timestamps on every request and broadcasts at the 30 second boundary or tool change" {
+    provide { McpHost } {
+        let core = test_core()
+        let ping = request(mut core, "ping", "{}")?
+        assert ping.encode() == "{}" && core.events.len() == 1
+        assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client"
+        std.sys.Clock.Test.advance(std.time.nanos(29_999_999_999))
+        let _ = post(mut core, r#"{"jsonrpc":"2.0","id":null,"method":"notifications/initialized"}"#)
+        assert core.mcp_client is .Some(c) && !c.initialized && c.last_seen_at != c.connected_at
+        assert core.events.len() == 1
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        let _ = request(mut core, "tools/list", "{}")?
+        assert core.events.len() == 2 && core.mcp_last_broadcast_ns == 30_000_000_000
+        let _ = call(mut core, "sekans_get_errors", "{}")?
+        let _ = call(mut core, "sekans_get_errors", "{}")?
+        let _ = request(mut core, "ping", "{}")?
+        assert core.events.len() == 3
+        assert core.mcp_client is .Some(c) && c.last_tool == Option.Some("sekans_get_errors")
+        let _ = call(mut core, "sekans_get_network", "{}")?
+        assert core.events.len() == 4
+        let result = request(mut core, "tools/call", r#"{"name":"sekans_get_network"}"#)?
+        assert result.get("isError")?.as_bool() == Option.Some(false)
+        assert core.events.len() == 4
+    }
+}
+
+test "tools/list matches all ten Rust tool names, descriptions and input schemas" {
+    provide { McpHost } {
+        let core = test_core()
+        let tools = request(mut core, "tools/list", "{}")?.get("tools")?
+        let expected: Vec<(str, str, str)> = [
+            (
+                "sekans_list_screens",
+                "List all configured or auto-discovered screens in Sekans Studio with review status, checklist progress, open pin count, and source files.",
+                r#"{"type":"object","properties":{"status":{"type":"string","enum":["all","pending","flagged","approved"],"description":"Optional status filter (default: all)"}}}"#,
+            ),
+            (
+                "sekans_list_pins",
+                "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes selector, HTML snippet, React component stack & props, source location, recent breadcrumbs, failed HTTP requests, URL, and note).",
+                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional filter by screen ID"},"only_open":{"type":"boolean","description":"If true (default), return only unresolved pins"}}}"#,
+            ),
+            (
+                "sekans_resolve_pin",
+                "Mark a Sekans pin as resolved (or reopen it) and immediately update the live Sekans Studio UI.",
+                r#"{"type":"object","properties":{"pin_id":{"type":"string","description":"Pin UUID"},"resolved":{"type":"boolean","description":"Default true"}},"required":["pin_id"]}"#,
+            ),
+            (
+                "sekans_navigate",
+                "Remotely steer the open Sekans Studio browser to a specific screen, change viewport (desktop/tablet/mobile), or reload the live app iframe.",
+                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional screen ID to open in Sekans Studio"},"viewport":{"type":"string","enum":["desktop","tablet","mobile"],"description":"Optional viewport mode"},"reload":{"type":"boolean","description":"If true, reload the live app iframe"}}}"#,
+            ),
+            (
+                "sekans_update_review",
+                "Update a screen's review status (pending/flagged/approved) or toggle a functional test checklist item in Sekans Studio.",
+                r#"{"type":"object","properties":{"screen_id":{"type":"string"},"status":{"type":"string","enum":["pending","flagged","approved"]},"check_index":{"type":"integer"},"checked":{"type":"boolean"}},"required":["screen_id"]}"#,
+            ),
+            (
+                "sekans_get_errors",
+                "Return recent runtime JS, Promise, console.error, broken asset, and HTTP >= 400 errors captured live from the running app inside Sekans Studio.",
+                r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Max errors to return (default 25)"}}}"#,
+            ),
+            (
+                "sekans_get_network",
+                "Return recent fetch and XMLHttpRequest calls captured live from the running app (method, URL, status, latency ms, and error body snippets).",
+                r#"{"type":"object","properties":{"only_errors":{"type":"boolean","description":"If true, return only failed/4xx/5xx requests (default false)"},"screen_id":{"type":"string","description":"Optional filter by screen ID"},"limit":{"type":"integer","description":"Max entries to return (default 30)"}}}"#,
+            ),
+            (
+                "sekans_get_breadcrumbs",
+                "Return recent user action breadcrumbs (clicks, form inputs, submits, SPA navigations, iOS touch inputs) captured live from the running app.",
+                r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Max breadcrumbs to return (default 25)"}}}"#,
+            ),
+            (
+                "sekans_ios_devices",
+                "List available and booted iOS Simulators and connected physical iOS devices, plus AXe and SekansKit bridge status.",
+                r#"{"type":"object","properties":{}}"#,
+            ),
+            (
+                "sekans_ios_inspect",
+                "Inspect a running iOS target: returns logical display size, accessibility tree (enriched with SekansKit Swift file:line if connected), optional hit-test at (x, y), SekansKit status, and optional screenshot capture path.",
+                r#"{"type":"object","properties":{"target":{"type":"string","description":"Optional iOS target name (defaults to first iOS target)"},"x":{"type":"number","description":"Optional logical X point coordinate for hit-testing"},"y":{"type":"number","description":"Optional logical Y point coordinate for hit-testing"},"capture_screenshot":{"type":"boolean","description":"If true, capture a PNG screenshot into .sekans/thumbs/"},"screen_id":{"type":"string","description":"Optional screen ID to associate with captured screenshot"}}}"#,
+            ),
+        ]
+        assert tools.is_array() && tools.len() == expected.len()
+        for i in 0..expected.len() {
+            let tool = tools.at(i)?
+            assert tool.len() == 3
+            assert tool.get("name")?.as_str() == Option.Some(expected[i].0.clone())
+            assert tool.get("description")?.as_str() == Option.Some(expected[i].1.clone())
+            assert tool.get("inputSchema")? == std.json.Value.parse(expected[i].2)?
+        }
+    }
+}
+
+priv fn seed_pin(mut core: sekans.runtime.AppCore) needs { std.sys.Clock, std.sys.Random } {
+    let pin = sekans.state.new_pin(sekans.types.NewPinInput {
+        screen_id: "home", note: "Button overflows on mobile",
+        x: .Some(0.4), y: .Some(0.6), selector: .Some("[data-testid=\"cta\"]"),
+        element_tag: .Some("button"), element_text: .Some("Start"),
+        component_stack: .Some("<Hero> › <CtaButton>"), component_props: .Some("size=\"lg\""),
+        source_location: .Some("src/Hero.tsx:24"), html_snippet: .Some("<button>Start</button>"),
+        page_url: .Some("/"), viewport: .Some("mobile"),
+        breadcrumbs: ["[click] <CtaButton> \"Start\""], failed_requests: ["HTTP 500 POST /api/start"],
+    })
+    pin.id = "p1"
+    pin.forgejo_issue_number = .Some(12)
+    pin.forgejo_issue_url = .Some("https://issues.test/12")
+    pin.agent_task_id = .Some("task-1")
+    pin.agent_task_link = .Some("https://tasks.test/1")
+    core.state.pins.push(move pin)
+}
+
+test "MCP tools roundtrip, persist pin resolution and broadcast web navigation" {
+    provide { McpHost } {
+        let core = test_core()
+        seed_pin(mut core)
+        sekans.runtime.push_network_entry(
+            mut core, "fetch", "POST", "/api/start", 500, false, .Some(42),
+            .Some("Internal Server Error"), false, .Some("/"), .Some("home"), .None,
+        )
+        sekans.runtime.push_network_entry(
+            mut core, "fetch", "GET", "/api/ok", 200, true, .Some(9),
+            .None, false, .Some("/"), .Some("home"), .None,
+        )
+        sekans.runtime.push_breadcrumb(mut core, "click", "<CtaButton> \"Başla\"", .Some("/"), .Some("home"), .None)
+        let list = request(mut core, "tools/list", "{}")?
+        assert list.get("tools")?.len() == 10
+        let net = call(mut core, "sekans_get_network", r#"{"only_errors":true}"#)?
+        assert net.get("count")?.as_u64() == Option.Some(1)
+        assert net.get("requests")?.at(0)?.get("status")?.as_u64() == Option.Some(500)
+        let crumbs = call(mut core, "sekans_get_breadcrumbs", "{}")?
+        assert crumbs.get("breadcrumbs")?.at(0)?.get("label")?.as_str() == Option.Some("<CtaButton> \"Başla\"")
+
+        let cursor = sekans.runtime.current_event_cursor(core)
+        let resolved = call(mut core, "sekans_resolve_pin", r#"{"pin_id":"p1"}"#)?
+        assert resolved.get("ok")?.as_bool() == Option.Some(true)
+        assert resolved.get("pin")?.get("resolved")?.as_bool() == Option.Some(true)
+        assert resolved.get("pin")?.get("x")?.as_f64() == Option.Some(0.4)
+        assert core.state.pins[0].resolved
+        assert sekans.state.load_state(core.config.state_path)?.pins[0].resolved
+        let syncs = sekans.runtime.poll_events_since(core, cursor)
+        // One activity update followed by one durable mutation.
+        assert syncs.1.len() == 2 && syncs.1[1] == r#"{"type":"sync_state"}"#
+        let nav = call(mut core, "sekans_navigate", r#"{"screen_id":"home","viewport":"mobile","reload":true}"#)?
+        assert nav.get("ok")?.as_bool() == Option.Some(true) && nav.get("ios")?.is_null()
+        assert nav.get("viewport")?.as_str() == Option.Some("mobile")
+        let events = sekans.runtime.poll_events_since(core, syncs.0)
+        assert events.1.len() == 2
+        assert events.1[1] == r#"{"type":"navigate","screen_id":"home","viewport":"mobile","reload":true,"skip_ios_action":false}"#
+    }
+}
+
+test "list_pins includes the review context, filters by screen and omits private links and coordinates" {
+    provide { McpHost } {
+        let core = test_core()
+        seed_pin(mut core)
+        core.state.pins.push(sekans.types.Pin {
+            id: "orphan", screen_id: "gone", note: "old", created_at: sekans.util.utc_now_rfc3339(), resolved: true,
+        })
+        let open = call(mut core, "sekans_list_pins", "{}")?
+        assert open.get("count")?.as_u64() == Option.Some(1)
+        let pin = open.get("pins")?.at(0)?
+        assert pin.get("screen_title")?.as_str() == Option.Some("Home")
+        assert pin.get("screen_files")?.encode() == r#"["src/Hero.tsx"]"#
+        let full = std.json.Value.parse(sekans.state.pin_to_json(core.state.pins[0]))?
+        for key in [
+            "id", "screen_id", "note", "selector", "element_tag", "element_text", "component_stack",
+            "component_props", "source_location", "html_snippet", "page_url", "viewport", "breadcrumbs",
+            "failed_requests", "resolved", "forgejo_issue_url", "agent_task_id", "created_at",
+        ] {
+            assert pin.get(key)? == full.get(key)?
+        }
+        for key in ["x", "y", "agent_task_link", "forgejo_issue_number"] {
+            assert pin.get_view(key).is_none()
+        }
+        let old = call(mut core, "sekans_list_pins", r#"{"screen_id":"gone","only_open":false}"#)?
+        assert old.get("count")?.as_u64() == Option.Some(1)
+        let orphan = old.get("pins")?.at(0)?
+        assert orphan.get("screen_title")?.is_null() && orphan.get("screen_files")?.is_null()
+        assert orphan.get("selector")?.is_null()
+        let _ = call(mut core, "sekans_resolve_pin", r#"{"pin_id":"p1"}"#)?
+        assert call(mut core, "sekans_list_pins", "{}")?.get("pins")?.len() == 0
+        let _ = call(mut core, "sekans_resolve_pin", r#"{"pin_id":"p1","resolved":false}"#)?
+        assert !sekans.state.load_state(core.config.state_path)?.pins[0].resolved
+    }
+}
+
+test "list_screens sanitizes routes and reflects persisted review status, checklist progress and open pins" {
+    provide { McpHost } {
+        let core = test_core()
+        seed_pin(mut core)
+        let all = call(mut core, "sekans_list_screens", "{}")?
+        assert all.get("project")?.as_str() == Option.Some("Demo")
+        assert all.get("project_root")?.as_str() == Option.Some("/project")
+        assert all.get("total")?.as_u64() == Option.Some(2)
+        let home = all.get("screens")?.at(0)?
+        assert home.get("id")?.as_str() == Option.Some("home")
+        assert home.get("path")?.as_str() == Option.Some("/home")
+        assert home.get("status")?.as_str() == Option.Some("pending")
+        assert home.get("open_pins")?.as_u64() == Option.Some(1)
+        assert home.get("files")?.at(0)?.as_str() == Option.Some("src/Hero.tsx")
+        assert home.get("checklist_total")?.as_u64() == Option.Some(2)
+        assert home.get("checklist_done")?.as_u64() == Option.Some(0)
+        let review = call(mut core, "sekans_update_review", r#"{"screen_id":"home","status":"flagged","check_index":0,"checked":true}"#)?
+        assert review.get("review")?.get("checks")?.get("0")?.as_bool() == Option.Some(true)
+        let no_value = call(mut core, "sekans_update_review", r#"{"screen_id":"home","check_index":1}"#)?
+        assert no_value.get("review")?.get("checks")?.get_view("1").is_none()
+        let before = core.events.len()
+        let _ = call(mut core, "sekans_update_review", r#"{"screen_id":"home","check_index":1,"checked":false}"#)?
+        assert core.events.len() == before + 1 && core.events[before].1 == r#"{"type":"sync_state"}"#
+        let state = sekans.state.load_state(core.config.state_path)?
+        let saved = state.reviews.get("home")?
+        assert saved.status == sekans.types.ScreenStatus.Flagged && saved.updated_at.is_some()
+        assert saved.checks.get(0)? && !saved.checks.get(1)?
+        let flagged = call(mut core, "sekans_list_screens", r#"{"status":"flagged"}"#)?
+        assert flagged.get("total")?.as_u64() == Option.Some(1)
+        assert flagged.get("screens")?.at(0)?.get("checklist_done")?.as_u64() == Option.Some(1)
+        let pending = call(mut core, "sekans_list_screens", r#"{"status":"pending"}"#)?
+        assert pending.get("screens")?.at(0)?.get("id")?.as_str() == Option.Some("cart")
+        let _ = call(mut core, "sekans_update_review", r#"{"screen_id":"home","status":"approved"}"#)?
+        let _ = call(mut core, "sekans_resolve_pin", r#"{"pin_id":"p1"}"#)?
+        let approved = call(mut core, "sekans_list_screens", r#"{"status":"approved"}"#)?
+        assert approved.get("screens")?.at(0)?.get("open_pins")?.as_u64() == Option.Some(0)
+        assert call(mut core, "sekans_list_screens", r#"{"status":"other"}"#)?.get("screens")?.len() == 0
+    }
+}
+
+test "tool validation and persistence failures return text errors without partial mutations" {
+    provide { McpHost } {
+        let core = test_core()
+        seed_pin(mut core)
+        for (name, args, message) in [
+            ("fake", "{}", "Unknown MCP tool: fake"),
+            ("sekans_resolve_pin", "{}", "pin_id is required"),
+            ("sekans_resolve_pin", r#"{"pin_id":"none"}"#, "Pin not found: none"),
+            ("sekans_navigate", r#"{"screen_id":"gone"}"#, "Screen not found: gone"),
+            ("sekans_update_review", "{}", "screen_id is required"),
+            ("sekans_update_review", r#"{"screen_id":"home","status":"done"}"#, "Invalid status: done"),
+            ("sekans_update_review", r#"{"screen_id":"gone"}"#, "Screen not found: gone"),
+            ("sekans_update_review", r#"{"screen_id":"home","check_index":2}"#, "Checklist index 2 out of range (screen has 2 items)"),
+            ("sekans_ios_inspect", "{}", "No iOS target configured."),
+        ] {
+            assert tool_text(mut core, name, args, true)? == message
+        }
+        for event in core.events { assert event.1 == r#"{"type":"sync_state"}"# }
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/project/.sekans", "blocked")?
+        let before = core.state.clone()
+        let failure = tool_text(mut core, "sekans_update_review", r#"{"screen_id":"home","status":"approved"}"#, true)?
+        assert failure.starts_with("Failed to persist review update: ")
+        let cursor = sekans.runtime.current_event_cursor(core)
+        let error = tool_text(mut core, "sekans_resolve_pin", r#"{"pin_id":"p1"}"#, true)?
+        assert error.starts_with("Failed to persist pin update: ")
+        assert sekans.runtime.current_event_cursor(core) == cursor + 1
+        assert core.state == before
+    }
+}
+
+test "telemetry tools return newest first, filter before limiting and use the ok flag" {
+    provide { McpHost } {
+        let core = test_core()
+        for i in 0..35 {
+            core.telemetry.errors.push(sekans.types.RuntimeErrorEntry { kind: "js", message: "e$i", timestamp: "$i" })
+            core.telemetry.breadcrumbs.push(sekans.types.BreadcrumbEntry { kind: "click", label: "b$i", timestamp: "$i" })
+            core.telemetry.network.push(sekans.types.NetworkEntry {
+                kind: "fetch", method: "GET", url: "/$i", status: 200, ok: i % 2 == 0,
+                screen_id: if i % 3 == 0 { .Some("home") } else { .None }, timestamp: "$i",
+            })
+        }
+        let errors = call(mut core, "sekans_get_errors", "{}")?
+        assert errors.get("count")?.as_u64() == Option.Some(25)
+        assert errors.get("errors")?.at(0)?.get("message")?.as_str() == Option.Some("e34")
+        let crumbs = call(mut core, "sekans_get_breadcrumbs", r#"{"limit":-1}"#)?
+        assert crumbs.get("count")?.as_u64() == Option.Some(25)
+        assert crumbs.get("breadcrumbs")?.at(24)?.get("label")?.as_str() == Option.Some("b10")
+        let net = call(mut core, "sekans_get_network", "{}")?
+        assert net.get("requests")?.len() == 30
+        assert net.get("requests")?.at(0)?.get("url")?.as_str() == Option.Some("/34")
+        let failed = call(mut core, "sekans_get_network", r#"{"limit":2,"only_errors":true,"screen_id":"home"}"#)?
+        assert failed.get("count")?.as_u64() == Option.Some(2)
+        assert failed.get("requests")?.at(0)?.get("url")?.as_str() == Option.Some("/33")
+        assert failed.get("requests")?.at(1)?.get("url")?.as_str() == Option.Some("/27")
+        for tool in ["sekans_get_errors", "sekans_get_network", "sekans_get_breadcrumbs"] {
+            assert call(mut core, tool, r#"{"limit":0}"#)?.get("count")?.as_u64() == Option.Some(0)
+        }
+    }
+}
+
+priv fn add_ios(mut core: sekans.runtime.AppCore, mixed: bool) {
+    if !mixed {
+        core.config.raw.targets = Map.new()
+        core.config.raw.screens.clear()
+    }
+    core.config.raw.targets.insert("ios", sekans.types.TargetConfig {
+        kind: .Ios, udid: .Some("SIM-999"), bundle_id: .Some("com.acme.ios"), scheme: .Some("acme"),
+    })
+    core.config.raw.screens.push(sekans.types.ScreenConfig {
+        id: "profile", group: "Native", title: "Profile", target: "ios", path: "/profile",
+    })
+}
+
+priv fn connect_kit(mut core: sekans.runtime.AppCore) {
+    core.ios_hub.register_client("kit-1")
+    core.ios_hub.update_hello("kit-1", .Some("com.acme.ios"), .Some("iPhone"), ["/profile"])
+}
+
+test "MCP iOS navigation sets skip_ios_action and drives SekansKit once" {
+    provide { McpHost } {
+        let core = test_core()
+        add_ios(mut core, false)
+        connect_kit(mut core)
+        let nav = call(mut core, "sekans_navigate", r#"{"screen_id":"profile","reload":true}"#)?
+        assert nav.get("ios")?.get("via")?.as_str() == Option.Some("sekans_kit_navigate_and_reload")
+        assert core.events.len() == 2
+        assert core.events[1].1 == r#"{"type":"navigate","screen_id":"profile","viewport":null,"reload":true,"skip_ios_action":true}"#
+        let messages = core.ios_hub.drain_outbox("kit-1")
+        assert messages.len() == 2
+        assert messages[0] == r#"{"type":"navigate","screen_id":"profile","path":"/profile"}"#
+        assert messages[1] == r#"{"type":"reload"}"#
+
+        let open = call(mut core, "sekans_navigate", r#"{"screen_id":"profile"}"#)?
+        assert open.get("ios")?.get("via")?.as_str() == Option.Some("sekans_kit")
+        let single = core.ios_hub.drain_outbox("kit-1")
+        assert single.len() == 1 && single[0] == messages[0]
+        let reload = call(mut core, "sekans_navigate", r#"{"reload":true}"#)?
+        assert reload.get("ios")?.get("via")?.as_str() == Option.Some("sekans_kit_reload")
+        let implicit = core.ios_hub.drain_outbox("kit-1")
+        assert implicit.len() == 1 && implicit[0] == messages[1]
+        let viewport = call(mut core, "sekans_navigate", r#"{"viewport":"tablet"}"#)?
+        assert viewport.get("ios")?.is_null() && core.ios_hub.drain_outbox("kit-1").is_empty()
+        assert core.events[4].1.contains(r#""skip_ios_action":false"#)
+    }
+}
+
+test "MCP navigate without a screen never relaunches iOS in a mixed project" {
+    provide { McpHost } {
+        let core = test_core()
+        add_ios(mut core, true)
+        connect_kit(mut core)
+        let result = call(mut core, "sekans_navigate", r#"{"reload":true}"#)?
+        assert result.get("ios")?.is_null()
+        assert core.ios_hub.drain_outbox("kit-1").is_empty()
+        assert core.events[1].1 == r#"{"type":"navigate","screen_id":null,"viewport":null,"reload":true,"skip_ios_action":true}"#
+        let web = call(mut core, "sekans_navigate", r#"{"screen_id":"home","reload":true}"#)?
+        assert web.get("ios")?.is_null() && core.ios_hub.drain_outbox("kit-1").is_empty()
+        assert core.events[2].1.contains(r#""skip_ios_action":false"#)
+        let native = call(mut core, "sekans_navigate", r#"{"screen_id":"profile","reload":true}"#)?
+        assert native.get("ios")?.get("ok")?.as_bool() == Option.Some(true)
+        assert core.ios_hub.drain_outbox("kit-1").len() == 2
+        assert core.events[3].1.contains(r#""skip_ios_action":true"#)
+    }
+}
+
+test "MCP cannot implicitly choose between two native targets" {
+    provide { McpHost } {
+        let core = test_core()
+        add_ios(mut core, false)
+        core.config.raw.targets.insert("second", sekans.types.TargetConfig { kind: .Ios })
+        connect_kit(mut core)
+        let result = call(mut core, "sekans_navigate", r#"{"reload":true}"#)?
+        assert result.get("ios")?.is_null()
+        assert core.ios_hub.drain_outbox("kit-1").is_empty()
+        assert core.events[1].1.contains(r#""skip_ios_action":false"#)
+    }
+}
+
+test "iOS tools report unavailable devices, tree errors and capture failures within successful results" {
+    provide { McpHost } {
+        let core = test_core()
+        add_ios(mut core, true)
+        connect_kit(mut core)
+        core.config.raw.targets.insert("tablet", sekans.types.TargetConfig { kind: .Ios })
+        let devices = call(mut core, "sekans_ios_devices", "{}")?
+        assert devices.get("count")?.as_u64() == Option.Some(0)
+        assert devices.get("devices")?.len() == 0
+        assert devices.get("axe_available")?.as_bool() == Option.Some(false)
+        assert devices.get("xcrun_available")?.as_bool() == Option.Some(false)
+        assert devices.get("sekans_kit_clients")?.at(0)?.get("client_id")?.as_str() == Option.Some("kit-1")
+        let missing = call(mut core, "sekans_ios_inspect", r#"{"target":"tablet"}"#)?
+        assert missing.get("udid")?.is_null()
+        assert missing.get("error")?.as_str() == Option.Some("No booted iOS Simulator or connected device found.")
+        assert tool_text(mut core, "sekans_ios_inspect", r#"{"target":"unknown"}"#, true)? == "No iOS target configured."
+        let inspect = call(mut core, "sekans_ios_inspect", r#"{"capture_screenshot":true,"x":1,"y":2}"#)?
+        assert inspect.get("target")?.as_str() == Option.Some("ios")
+        assert inspect.get("udid")?.as_str() == Option.Some("SIM-999")
+        assert inspect.get("sekans_kit_connected")?.as_bool() == Option.Some(true)
+        assert inspect.get("tree_error")?.is_str() && inspect.get("screenshot_error")?.is_str()
+        assert inspect.get("hit")?.is_null() && inspect.get("screenshot_path")?.is_null()
+        assert inspect.get("nodes")?.len() == 0 && inspect.get("node_count")?.as_u64() == Option.Some(0)
+        core.ios_hub.unregister_client("kit-1")
+        let nav = call(mut core, "sekans_navigate", r#"{"screen_id":"profile","reload":true}"#)?
+        assert nav.get("ios")?.get("ok")?.as_bool() == Option.Some(false)
+        assert nav.get("ios")?.get("error")?.is_str()
+        assert core.events[3].1.contains(r#""skip_ios_action":true"#)
+    }
+}
+
+// Keep the real iOS adapter in the call path. Only fake the child processes,
+// including their arguments and the screenshot they write into MemFs.
+priv layer IosCommands: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.timeout_ns > 0 && cmd.timeout_ns <= 30_000_000_000
+        let line = std.text.join(cmd.args, " ")
+        let log = std.sys.Fs.read_text("/commands") ?? ""
+        std.sys.write_text("/commands", "$log$line\n")?
+        let stdout = match line {
+            "--output json list-simulators" => r#"[{"udid":"SIM-123","name":"iPhone","state":"Booted"}]"#,
+            "--output json list-devices" => "[]",
+            "--output json displays --udid SIM-123" => r#"[{"widthPoints":402,"heightPoints":874}]"#,
+            "describe-ui --udid SIM-123 --point 1.0,2.0" => {
+                let empty = std.text.repeat("{},", 120)
+                "[$empty{\"id\":\"last\",\"role\":\"Button\"}]"
+            },
+            "describe-ui --udid SIM-123" => r#"[{"id":"first","role":"Application"}]"#,
+            "simctl openurl SIM-123 acme://failure" => {
+                return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "open failed" }
+            },
+            _ => {
+                if line.starts_with("screenshot ") && cmd.args.len() == 5 {
+                    std.sys.write_text(cmd.args[4], "PNG")?
+                }
+                ""
+            },
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout, stderr: "" }
+    }
+    ..
+}
+
+test "iOS inspection uses active device, hits the full tree, limits returned nodes and saves safe screenshot paths" {
+    provide { McpHost } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.write_text("/axe", "")?
+        std.sys.Env.Test.set("SEKANS_AXE_BIN", "/axe")
+        let core = test_core()
+        add_ios(mut core, true)
+        core.ios_hub.set_active_udid("ios", "SIM-123")
+        core.ios_hub.source_map.insert("last", sekans.types.SourceMapEntry {
+            view_name: "Start", file: "Profile.swift", line: 42,
+        })
+        provide { IosCommands } {
+            let devices = call(mut core, "sekans_ios_devices", "{}")?
+            assert devices.get("count")?.as_u64() == Option.Some(1)
+            assert devices.get("devices")?.at(0)?.get("udid")?.as_str() == Option.Some("SIM-123")
+            let result = call(mut core, "sekans_ios_inspect", r#"{
+                "x":1,"y":2,"capture_screenshot":true,"screen_id":"../../İşlem Özeti"
+            }"#)?
+            assert result.get("udid")?.as_str() == Option.Some("SIM-123")
+            assert result.get("display")?.get("width")?.as_f64() == Option.Some(402.0)
+            assert result.get("node_count")?.as_u64() == Option.Some(121)
+            assert result.get("nodes")?.len() == 120
+            assert result.get("hit")?.get("id")?.as_str() == Option.Some("last")
+            assert result.get("hit")?.get("source_location")?.as_str() == Option.Some("Profile.swift:42")
+            assert result.get("tree_error")?.is_null() && result.get("screenshot_error")?.is_null()
+            assert result.get("screenshot_path")?.as_str() == Option.Some(".sekans/thumbs/islem-ozeti.png")
+            assert std.sys.Fs.read_text("/project/.sekans/thumbs/islem-ozeti.png")? == "PNG"
+            std.sys.Clock.Test.advance(std.time.seconds(42))
+            let capture = call(mut core, "sekans_ios_inspect", r#"{"x":1,"capture_screenshot":true}"#)?
+            assert capture.get("hit")?.is_null() && capture.get("nodes")?.len() == 1
+            assert capture.get("screenshot_path")?.as_str() == Option.Some(".sekans/thumbs/inspect-42.png")
+            assert screenshot_path(.Some("..//..")) == ".sekans/thumbs/inspect-42.png"
+            assert screenshot_path(.Some("screen")) == ".sekans/thumbs/screen.png"
+        }
+    }
+}
+
+test "native reload runs simctl once, then opens deep links and reports partial failure" {
+    provide { McpHost } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.write_text("/usr/bin/xcrun", "")?
+        let core = test_core()
+        add_ios(mut core, false)
+        core.ios_hub.set_active_udid("ios", "SIM-123")
+        core.config.raw.screens.push(sekans.types.ScreenConfig {
+            id: "args", group: "Native", title: "Arguments", target: "ios", path: "-screen  login",
+        })
+        core.config.raw.screens.push(sekans.types.ScreenConfig {
+            id: "failure", group: "Native", title: "Failure", target: "ios", path: "acme://failure",
+            launch_args: ["--demo"],
+        })
+        provide { IosCommands } {
+            let first = call(mut core, "sekans_navigate", r#"{"screen_id":"profile","reload":true}"#)?
+            assert first.get("ios")?.get("via")?.as_str() == Option.Some("simctl_relaunch_and_openurl")
+            let second = call(mut core, "sekans_navigate", r#"{"screen_id":"args","reload":true}"#)?
+            assert second.get("ios")?.get("via")?.as_str() == Option.Some("simctl_relaunch")
+            let third = call(mut core, "sekans_navigate", r#"{"screen_id":"failure","reload":true}"#)?
+            assert third.get("ios")?.get("ok")?.as_bool() == Option.Some(false)
+            assert third.get("ios")?.get("via")?.as_str() == Option.Some("simctl_relaunch")
+            assert third.get("ios")?.get("error")?.as_str() == Option.Some("simctl error: open failed")
+            assert std.sys.Fs.read_text("/commands")?.trim() == """
+                simctl launch --terminate-running-process SIM-123 com.acme.ios
+                simctl openurl SIM-123 acme://profile
+                simctl launch --terminate-running-process SIM-123 com.acme.ios -screen login
+                simctl launch --terminate-running-process SIM-123 com.acme.ios --demo
+                simctl openurl SIM-123 acme://failure
+                """.trim()
+        }
+    }
+}
+
+test "notifications record activity and preserve the last initialize state" {
+    provide { McpHost } {
+        let core = test_core()
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        assert post(mut core, body).status == 202
+        assert core.mcp_client is .Some(c) && !c.initialized && c.name == "MCP Client" && !c.last_seen_at.is_empty()
+        let _ = request(mut core, "initialize", "{}")?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert post(mut core, body).status == 202
+        assert core.mcp_client is .Some(c) && c.initialized && c.last_seen_at != c.connected_at
+    }
+}

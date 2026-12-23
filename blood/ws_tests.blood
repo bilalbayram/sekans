@@ -1,0 +1,328 @@
+namespace sekans.ws
+
+test "RFC 6455 Sec-WebSocket-Accept test vector and upgrade response" {
+    // RFC 6455 §4.2.2 canonical test vector
+    let accept = compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let resp_no_proto = build_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==", Option.None)
+    assert resp_no_proto.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert resp_no_proto.contains("Upgrade: websocket\r\n")
+    assert resp_no_proto.contains("Connection: Upgrade\r\n")
+    assert resp_no_proto.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+    assert !resp_no_proto.contains("Sec-WebSocket-Protocol:")
+    assert resp_no_proto.ends_with("\r\n\r\n")
+
+    let resp_proto = build_upgrade_response("dGhlIHNhbXBsZSBub25jZQ==", Option.Some("vite-hmr"))
+    assert resp_proto.contains("Sec-WebSocket-Protocol: vite-hmr\r\n")
+}
+
+test "parse_subprotocols splits trims and drops empty entries" {
+    let parsed = parse_subprotocols([" vite-hmr , , chat ", "superchat,  "])
+    assert parsed.len() == 3u64
+    assert parsed[0] == "vite-hmr"
+    assert parsed[1] == "chat"
+    assert parsed[2] == "superchat"
+    assert join_subprotocols(parsed) == "vite-hmr, chat, superchat"
+}
+
+test "masked client and unmasked server framing round-trip including 16-bit and 64-bit lengths" {
+    let key: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let payload = std.bytes.of_str("Hello")
+    let client_frame = encode_client_frame(WsOpcode.Text, payload.view_of(), key, true)
+    // RFC 6455 §5.7 masked "Hello" exact bytes: 81 85 37 fa 21 3d 7f 9f 4d 51 58
+    assert client_frame.len() == 11u64
+    assert client_frame[0] == 0x81u8
+    assert client_frame[1] == 0x85u8
+    assert client_frame[6] == 0x7fu8
+    assert client_frame[7] == 0x9fu8
+    assert client_frame[8] == 0x4du8
+    assert client_frame[9] == 0x51u8
+    assert client_frame[10] == 0x58u8
+
+    let dec = WsDecoder.new(256u64 * 1024u64, true)
+    let msgs: Vec<WsMessage> = []
+    // Feed byte-by-byte to test incremental partial reads
+    for i in 0..client_frame.len() {
+        dec.push_and_decode(client_frame.view_of()[i..(i + 1u64)], mut msgs)?
+    }
+    assert msgs.len() == 1u64
+    assert msgs[0] == WsMessage.Text { text: "Hello" }
+
+    // Require client mask rejects unmasked frame
+    let unmasked = encode_server_frame(WsOpcode.Text, payload.view_of(), true)
+    let rejected = try {
+        let out2: Vec<WsMessage> = []
+        dec.push_and_decode(unmasked.view_of(), mut out2)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert rejected
+
+    // 16-bit extended length (200 bytes)
+    let med: Vec<u8> = Vec.with_capacity(200u64)
+    for i in 0..200u64 {
+        med.push((i & 0xffu64).to_u8())
+    }
+    let srv_med = encode_server_frame(WsOpcode.Binary, med.view_of(), true)
+    assert srv_med[1] == 126u8
+    let dec_srv = WsDecoder.new(256u64 * 1024u64, false)
+    let med_out: Vec<WsMessage> = []
+    dec_srv.push_and_decode(srv_med.view_of(), mut med_out)?
+    assert med_out.len() == 1u64
+    assert med_out[0] == WsMessage.Binary { data: med }
+
+    // 64-bit extended length (70000 bytes)
+    let big: Vec<u8> = Vec.with_capacity(70000u64)
+    for i in 0..70000u64 {
+        big.push(((i * 7u64) & 0xffu64).to_u8())
+    }
+    let srv_big = encode_server_frame(WsOpcode.Binary, big.view_of(), true)
+    assert srv_big[1] == 127u8
+    let big_out: Vec<WsMessage> = []
+    dec_srv.push_and_decode(srv_big.view_of(), mut big_out)?
+    assert big_out.len() == 1u64
+    assert big_out[0] == WsMessage.Binary { data: big }
+}
+
+test "fragmented UTF-8 text with interleaved ping and pong control frames" {
+    let key: [u8; 4] = [0xa1u8, 0xb2u8, 0xc3u8, 0xd4u8]
+    // Split UTF-8 "Ödeme" (0xc3 0x96 'd' 'e' 'm' 'e') right in the middle of the 2-byte 'Ö'!
+    let part1: Vec<u8> = [0xc3u8]
+    let part2: Vec<u8> = [0x96u8, 100u8, 101u8]
+    let part3: Vec<u8> = [109u8, 101u8]
+    let ping_data = std.bytes.of_str("hb")
+    let pong_data = std.bytes.of_str("ok")
+
+    let f1 = encode_client_frame(WsOpcode.Text, part1.view_of(), key, false)
+    let f_ping = encode_client_frame(WsOpcode.Ping, ping_data.view_of(), key, true)
+    let f2 = encode_client_frame(WsOpcode.Continuation, part2.view_of(), key, false)
+    let f_pong = encode_client_frame(WsOpcode.Pong, pong_data.view_of(), key, true)
+    let f3 = encode_client_frame(WsOpcode.Continuation, part3.view_of(), key, true)
+
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(f1.view_of())
+    wire.push_bytes(f_ping.view_of())
+    wire.push_bytes(f2.view_of())
+    wire.push_bytes(f_pong.view_of())
+    wire.push_bytes(f3.view_of())
+
+    let dec = WsDecoder.new(1024u64, true)
+    let msgs: Vec<WsMessage> = []
+    dec.push_and_decode(wire.view_of(), mut msgs)?
+    assert msgs.len() == 3u64
+    assert msgs[0] == WsMessage.Ping { data: ping_data }
+    assert msgs[1] == WsMessage.Pong { data: pong_data }
+    assert msgs[2] == WsMessage.Text { text: "Ödeme" }
+}
+
+test "close frames UTF-8 rejection and max message size enforcement" {
+    let dec = WsDecoder.new(16u64, false)
+    let out: Vec<WsMessage> = []
+
+    // Valid close frame with code 1000 and reason "bye"
+    let close_payload = std.bytes.Bytes.new()
+    close_payload.push_u16_be(1000u16)
+    close_payload.push_str("bye")
+    let close_frame = encode_server_frame(WsOpcode.Close, close_payload.view_of(), true)
+    dec.push_and_decode(close_frame.view_of(), mut out)?
+    assert out.len() == 1u64
+    assert out[0] == WsMessage.Close { code: 1000u16, reason: "bye" }
+
+    // Oversized frame rejected on header alone (without needing payload bytes!)
+    let bad_hdr: Vec<u8> = [0x82u8, 17u8]
+    let too_big = try {
+        let dec2 = WsDecoder.new(16u64, false)
+        let o2: Vec<WsMessage> = []
+        dec2.push_and_decode(bad_hdr.view_of(), mut o2)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert too_big
+
+    // Fragmented total exceeding max_message_bytes rejected
+    let frag_too_big = try {
+        let dec3 = WsDecoder.new(10u64, false)
+        let o3: Vec<WsMessage> = []
+        let a = encode_server_frame(WsOpcode.Binary, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8], false)
+        let b = encode_server_frame(WsOpcode.Continuation, [7u8, 8u8, 9u8, 10u8, 11u8], true)
+        dec3.push_and_decode(a.view_of(), mut o3)?
+        dec3.push_and_decode(b.view_of(), mut o3)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert frag_too_big
+
+    // Invalid UTF-8 in Text frame rejected
+    let bad_utf8 = try {
+        let dec4 = WsDecoder.new(1024u64, false)
+        let o4: Vec<WsMessage> = []
+        let bad = encode_server_frame(WsOpcode.Text, [0xffu8, 0xfeu8], true)
+        dec4.push_and_decode(bad.view_of(), mut o4)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert bad_utf8
+
+    // Fragmented control frame rejected
+    let bad_ctrl = try {
+        let dec5 = WsDecoder.new(1024u64, false)
+        let o5: Vec<WsMessage> = []
+        let bad = encode_server_frame(WsOpcode.Ping, [1u8], false)
+        dec5.push_and_decode(bad.view_of(), mut o5)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert bad_ctrl
+
+    // Empty 0-byte close frame decodes to code 1005
+    let dec6 = WsDecoder.new(1024u64, false)
+    let o6: Vec<WsMessage> = []
+    let empty_close = encode_server_frame(WsOpcode.Close, [], true)
+    dec6.push_and_decode(empty_close.view_of(), mut o6)?
+    assert o6.len() == 1u64
+    assert o6[0] == WsMessage.Close { code: 1005u16, reason: "" }
+
+    // Invalid close code (1006) rejected
+    let bad_close = try {
+        let dec7 = WsDecoder.new(1024u64, false)
+        let o7: Vec<WsMessage> = []
+        let b = std.bytes.Bytes.new()
+        b.push_u16_be(1006u16)
+        let f = encode_server_frame(WsOpcode.Close, b.view_of(), true)
+        dec7.push_and_decode(f.view_of(), mut o7)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert bad_close
+
+    // Non-minimal 16-bit length encoding rejected (len7=126 with plen=10)
+    let bad_min = try {
+        let dec8 = WsDecoder.new(1024u64, false)
+        let o8: Vec<WsMessage> = []
+        let wire: Vec<u8> = [0x82u8, 126u8, 0u8, 10u8]
+        dec8.push_and_decode(wire.view_of(), mut o8)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert bad_min
+
+    // Unexpected continuation frame rejected
+    let bad_cont = try {
+        let dec9 = WsDecoder.new(1024u64, false)
+        let o9: Vec<WsMessage> = []
+        let f = encode_server_frame(WsOpcode.Continuation, [1u8, 2u8], true)
+        dec9.push_and_decode(f.view_of(), mut o9)?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert bad_cont
+}
+
+test "ws_send_message round-trips over real loopback non-blocking TCP sockets" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port: 0u16,
+        }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port,
+        }
+        let client = std.sys.Net.connect(peer_addr, Option.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        ws_send_message(client, WsMessage.Text { text: "{\"type\":\"ping\"}" }, true)?
+        ws_send_message(server, WsMessage.Text { text: "{\"type\":\"pong\"}" }, false)?
+
+        // Read client -> server
+        std.sys.Net.set_nonblocking(server, false)?
+        let srv_buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(server, mut srv_buf)?
+        let srv_dec = WsDecoder.new(256u64 * 1024u64, true)
+        let srv_msgs: Vec<WsMessage> = []
+        srv_dec.push_and_decode(srv_buf.view_of(), mut srv_msgs)?
+        assert srv_msgs.len() == 1u64
+        assert srv_msgs[0] == WsMessage.Text { text: "{\"type\":\"ping\"}" }
+
+        // Read server -> client
+        std.sys.Net.set_nonblocking(client, false)?
+        let cli_buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(client, mut cli_buf)?
+        let cli_dec = WsDecoder.new(256u64 * 1024u64, false)
+        let cli_msgs: Vec<WsMessage> = []
+        cli_dec.push_and_decode(cli_buf.view_of(), mut cli_msgs)?
+        assert cli_msgs.len() == 1u64
+        assert cli_msgs[0] == WsMessage.Text { text: "{\"type\":\"pong\"}" }
+    }
+}
+
+test "ws_send_bytes_poll enforces single monotonic deadline across partial writes and WouldBlock" {
+    provide { std.sys.Host } {
+        let addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port: 0u16,
+        }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer_addr = std.sys.SocketAddr.V4 {
+            ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+            port,
+        }
+        let client = std.sys.Net.connect(peer_addr, Option.None)?
+        defer std.sys.Net.close_quiet(move client)
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+
+        // Send a large buffer (32 MiB) against a peer that never reads so the socket saturates
+        // after partial writes and blocks on WouldBlock. With a 120ms deadline it must fail
+        // promptly near 120ms (not 200 * 120ms = 24s!).
+        let big_len: u64 = 32u64 * 1024u64 * 1024u64
+        let big: Vec<u8> = Vec.with_capacity(big_len)
+        let block: [u8; 4096] = [0x41u8; 4096]
+        for _ in 0u64..(big_len / 4096u64) {
+            big.push_bytes(block)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let timed_out = try {
+            ws_send_bytes_poll(client, big.view_of(), 120_000_000u64)?
+            false
+        } catch {
+            sekans.util.SekansError { message } => message.contains("timed out")
+        }
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert timed_out
+        assert elapsed_ns >= 100_000_000u64
+        assert elapsed_ns < 1_000_000_000u64
+
+        // Also test monotonic-clock deadline variant (`ws_send_bytes_poll_deadline`)
+        let t1 = std.sys.Clock.now()
+        let timed_out2 = try {
+            ws_send_bytes_poll_deadline(client, big.view_of(), 120_000_000u64)?
+            false
+        } catch {
+            sekans.util.SekansError { message } => message.contains("timed out")
+        }
+        let elapsed_ns2 = std.sys.Clock.now() - t1
+        assert timed_out2
+        assert elapsed_ns2 >= 100_000_000u64
+        assert elapsed_ns2 < 1_000_000_000u64
+    }
+}

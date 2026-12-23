@@ -1,0 +1,2360 @@
+namespace sekans.config
+
+// =========================================================================
+// Path & filesystem helpers
+// =========================================================================
+
+priv fn is_abs(p: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), p)
+}
+
+priv fn path_file_name(p: str) -> Option<str> {
+    try {
+        Option.Some(std.path.file_name_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+priv fn path_parent(p: str) -> Option<str> {
+    try {
+        Option.Some(std.path.parent(p)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+}
+
+priv fn split_file_stem_ext(name: str) -> (str, str) {
+    let dot_opt: Option<u64> = try {
+        Option.Some(std.text.rfind(name, ".")?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    match dot_opt {
+        .Some(dot) if dot > 0u64 => (name[0..dot].clone(), name[(dot + 1u64)..name.len()].clone()),
+        _ => (name.clone(), ""),
+    }
+}
+
+priv fn strip_path_prefix(path: str, prefix: str) -> str {
+    let np = std.path.normalize(path)
+    let nb = std.path.normalize(prefix)
+    let raw = if np == nb {
+        ""
+    } else if nb == "/" && np.starts_with("/") {
+        np[1..np.len()].clone()
+    } else if np.starts_with(nb) && np.len() > nb.len() && np.byte(nb.len()) == 47u8 {
+        np[(nb.len() + 1u64)..np.len()].clone()
+    } else {
+        np
+    }
+    raw.replace("\\", "/")
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.File
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind == std.sys.FileKind.Dir
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv struct DirItem {
+    pub path: str,
+    pub name: str,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+priv fn list_dir_sorted(dir: str) -> Option<Vec<DirItem>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return Option.None
+    }
+    let items: Vec<DirItem> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let full = std.path.join(dir, e.name)
+        let d = if e.kind == std.sys.FileKind.Dir {
+            true
+        } else if e.kind == std.sys.FileKind.Symlink {
+            is_dir(full)
+        } else {
+            false
+        }
+        let f = if e.kind == std.sys.FileKind.File {
+            true
+        } else if e.kind == std.sys.FileKind.Symlink {
+            is_file(full)
+        } else {
+            false
+        }
+        items.push(DirItem { path: full, name: e.name.clone(), is_dir: d, is_file: f })
+    }
+    items.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    Option.Some(items)
+}
+
+// =========================================================================
+// Character, string, title, and URL helpers
+// =========================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u16_strict(s: str) -> Option<u16> {
+    if !is_all_ascii_digits(s) {
+        return Option.None
+    }
+    let v = std.num.parse_u64(s) catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v <= 65535u64 {
+        Option.Some(v.to_u16())
+    } else {
+        Option.None
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        if is_ascii_ws(s.byte(i)) {
+            continue(i + 1u64)
+        }
+        let end = loop (j: u64 = i) {
+            if j >= n || is_ascii_ws(s.byte(j)) {
+                break j
+            }
+            continue(j + 1u64)
+        }
+        out.push(s[i..end].clone())
+        continue(end)
+    }
+    out
+}
+
+priv fn trim_end_byte(s: str, ch: u8) -> str {
+    let end = loop (k: u64 = s.len()) {
+        if k == 0u64 || s.byte(k - 1u64) != ch {
+            break k
+        }
+        continue(k - 1u64)
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_both_byte(s: str, ch: u8) -> str {
+    let n = s.len()
+    let start = loop (i: u64 = 0u64) {
+        if i >= n || s.byte(i) != ch {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    let end = loop (j: u64 = n) {
+        if j <= start || s.byte(j - 1u64) != ch {
+            break j
+        }
+        continue(j - 1u64)
+    }
+    s[start..end].clone()
+}
+
+priv fn is_upper_scalar(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32)
+        || (c >= 192u32 && c <= 214u32)
+        || (c >= 216u32 && c <= 222u32)
+        || c == 286u32
+        || c == 304u32
+        || c == 350u32
+}
+
+priv fn is_lower_scalar(c: u32) -> bool {
+    (c >= 97u32 && c <= 122u32)
+        || (c >= 224u32 && c <= 246u32)
+        || (c >= 248u32 && c <= 254u32)
+        || c == 287u32
+        || c == 305u32
+        || c == 351u32
+}
+
+priv fn to_upper_scalar(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 {
+        c - 32u32
+    } else if (c >= 224u32 && c <= 246u32) || (c >= 248u32 && c <= 254u32) {
+        c - 32u32
+    } else if c == 287u32 {
+        286u32 // ğ -> Ğ
+    } else if c == 305u32 {
+        73u32 // ı -> I
+    } else if c == 351u32 {
+        350u32 // ş -> Ş
+    } else {
+        c
+    }
+}
+
+priv fn to_ascii_lower_scalar(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 {
+        c + 32u32
+    } else {
+        c
+    }
+}
+
+priv fn is_ascii_alnum_scalar(c: u32) -> bool {
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+
+priv fn humanize_segment(seg: str) -> str {
+    let words: Vec<str> = []
+    let n = seg.len()
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let b = seg.byte(i)
+        if b == 45u8 || b == 95u8 {
+            continue(i + 1u64)
+        }
+        let end = loop (j: u64 = i) {
+            if j >= n || seg.byte(j) == 45u8 || seg.byte(j) == 95u8 {
+                break j
+            }
+            continue(j + 1u64)
+        }
+        let w = seg[i..end].clone()
+        if !w.is_empty() {
+            let dec = std.text.decode_char(w, 0u64)
+            let upper = to_upper_scalar(dec.c)
+            let word = std.text.from_scalar(upper)
+            if dec.len < w.len() {
+                word.push(w[dec.len..w.len()])
+            }
+            words.push(move word)
+        }
+        continue(end)
+    }
+    std.text.join(words, " ")
+}
+
+priv fn strip_url_scheme_and_slashes(path: str) -> str {
+    let sanitized = sekans.redact.sanitize_url(path)
+    let scheme_pos: Option<u64> = try {
+        Option.Some(sanitized.find("://")?)
+    } catch {
+        NotFound { .. } => Option.None
+    }
+    let without_scheme = match scheme_pos {
+        .Some(pos) => sanitized[(pos + 3u64)..sanitized.len()].clone(),
+        .None => {
+            if sanitized.starts_with("//") {
+                sanitized[2..sanitized.len()].clone()
+            } else {
+                sanitized
+            }
+        },
+    }
+    trim_both_byte(without_scheme, 47u8)
+}
+
+pub fn title_from_path(path: str) -> str {
+    let clean = strip_url_scheme_and_slashes(path)
+    if clean.is_empty() {
+        return "Home"
+    }
+    let segs = clean.split("/")
+    let out: Vec<str> = []
+    for s in segs {
+        if !s.is_empty() {
+            out.push(humanize_segment(s))
+        }
+    }
+    if out.is_empty() {
+        "Home"
+    } else {
+        std.text.join(out, " / ")
+    }
+}
+
+pub fn humanize_title(raw: str) -> str {
+    title_from_path(raw)
+}
+
+pub fn group_from_path(path: str) -> str {
+    let clean = strip_url_scheme_and_slashes(path)
+    let parts = clean.split("/")
+    if parts.len() > 0u64 && !parts[0].is_empty() {
+        humanize_segment(parts[0])
+    } else {
+        "General"
+    }
+}
+
+priv fn camel_to_kebab(input: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in input.chars() {
+        chars.push(ch)
+    }
+    let out = ""
+    let n = chars.len()
+    for i in 0..n {
+        let ch = chars[i]
+        if is_upper_scalar(ch) {
+            let prev_lower = i > 0u64 && is_lower_scalar(chars[i - 1u64])
+            let next_lower = (i + 1u64) < n && is_lower_scalar(chars[i + 1u64])
+            if i > 0u64 && (prev_lower || next_lower) && !out.ends_with("-") {
+                out.push("-")
+            }
+            std.text.push_scalar(mut out, to_ascii_lower_scalar(ch))
+        } else if is_ascii_alnum_scalar(ch) {
+            std.text.push_scalar(mut out, to_ascii_lower_scalar(ch))
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    trim_both_byte(out, 45u8)
+}
+
+priv fn camel_to_title(input: str) -> str {
+    let chars: Vec<std.text.Char> = []
+    for ch in input.chars() {
+        chars.push(ch)
+    }
+    let out = ""
+    let n = chars.len()
+    for i in 0..n {
+        let ch = chars[i]
+        if ch == 95u32 || ch == 45u32 {
+            if !out.ends_with(" ") {
+                out.push(" ")
+            }
+        } else {
+            if is_upper_scalar(ch) && i > 0u64 {
+                let prev_lower = is_lower_scalar(chars[i - 1u64])
+                let next_lower = (i + 1u64) < n && is_lower_scalar(chars[i + 1u64])
+                if (prev_lower || next_lower) && !out.ends_with(" ") {
+                    out.push(" ")
+                }
+            }
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out.trim()
+}
+
+pub fn normalize_url_override(raw: str) -> str {
+    let trimmed = trim_end_byte(raw.trim(), 47u8)
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed
+    } else if is_all_ascii_digits(trimmed) {
+        "http://127.0.0.1:$trimmed"
+    } else if trimmed.is_empty() {
+        "http://127.0.0.1:"
+    } else {
+        "http://$trimmed"
+    }
+}
+
+// =========================================================================
+// TOML parsing (parse_config_toml)
+// =========================================================================
+
+priv fn find_toml_entry(entries: Vec<toml.Entry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn toml_req_str(entries: Vec<toml.Entry>, key: str, ctx: str) -> str fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        fail sekans.util.err("Missing required string field `$key` in $ctx")
+    }
+    match entries[idx].value {
+        toml.Value.Str { v } => v.clone(),
+        _ => fail sekans.util.err("Field `$key` in $ctx must be a string"),
+    }
+}
+
+priv fn toml_opt_str(entries: Vec<toml.Entry>, key: str, ctx: str) -> Option<str> fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        return Option.None
+    }
+    match entries[idx].value {
+        toml.Value.Str { v } => Option.Some(v.clone()),
+        _ => fail sekans.util.err("Field `$key` in $ctx must be a string"),
+    }
+}
+
+priv fn toml_opt_bool(entries: Vec<toml.Entry>, key: str, ctx: str) -> Option<bool> fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        return Option.None
+    }
+    match entries[idx].value {
+        toml.Value.Bool { v } => Option.Some(v),
+        _ => fail sekans.util.err("Field `$key` in $ctx must be a boolean"),
+    }
+}
+
+priv fn toml_opt_u64(entries: Vec<toml.Entry>, key: str, ctx: str) -> Option<u64> fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        return Option.None
+    }
+    match entries[idx].value {
+        toml.Value.Int { v } => {
+            if v < 0i64 {
+                fail sekans.util.err("Field `$key` in $ctx must be a non-negative integer")
+            }
+            Option.Some(v.to_u64())
+        },
+        _ => fail sekans.util.err("Field `$key` in $ctx must be an integer"),
+    }
+}
+
+priv fn toml_opt_u16(entries: Vec<toml.Entry>, key: str, ctx: str) -> Option<u16> fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        return Option.None
+    }
+    match entries[idx].value {
+        toml.Value.Int { v } => {
+            if v < 0i64 || v > 65535i64 {
+                fail sekans.util.err("Field `$key` in $ctx must be an integer in 0..=65535")
+            }
+            Option.Some(v.to_u16())
+        },
+        _ => fail sekans.util.err("Field `$key` in $ctx must be an integer"),
+    }
+}
+
+priv fn toml_opt_str_vec(entries: Vec<toml.Entry>, key: str, ctx: str) -> Vec<str> fails { sekans.util.SekansError } {
+    let .Some(idx) = find_toml_entry(entries, key) else {
+        return []
+    }
+    match entries[idx].value {
+        toml.Value.Array { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                match item {
+                    toml.Value.Str { v } => out.push(v.clone()),
+                    _ => fail sekans.util.err("Array `$key` in $ctx must contain only strings"),
+                }
+            }
+            out
+        },
+        _ => fail sekans.util.err("Field `$key` in $ctx must be an array of strings"),
+    }
+}
+
+priv fn parse_project_table(val: toml.Value) -> sekans.types.ProjectConfig fails { sekans.util.SekansError } {
+    let toml.Value.Table { entries } = val else {
+        fail sekans.util.err("`[project]` must be a TOML table")
+    }
+    let name = toml_req_str(entries, "name", "[project]")?
+    let root = toml_opt_str(entries, "root", "[project]")? ?? "."
+    let state_file = toml_opt_str(entries, "state_file", "[project]")?
+    let capture_response_body = toml_opt_bool(entries, "capture_response_body", "[project]")? ?? false
+    sekans.types.ProjectConfig {
+        name,
+        root,
+        state_file,
+        capture_response_body,
+    }
+}
+
+priv fn parse_agent_table(val: toml.Value, ctx: str) -> sekans.types.AgentConfig fails { sekans.util.SekansError } {
+    let toml.Value.Table { entries } = val else {
+        fail sekans.util.err("`$ctx` must be a TOML table")
+    }
+    let label = toml_opt_str(entries, "label", ctx)?
+    let command = toml_opt_str_vec(entries, "command", ctx)?
+    let timeout_secs = toml_opt_u64(entries, "timeout_secs", ctx)?
+    sekans.types.AgentConfig {
+        label,
+        command,
+        timeout_secs,
+    }
+}
+
+priv fn parse_forgejo_table(val: toml.Value) -> sekans.types.ForgejoConfig fails { sekans.util.SekansError } {
+    let toml.Value.Table { entries } = val else {
+        fail sekans.util.err("`[forgejo]` must be a TOML table")
+    }
+    let base_url = toml_req_str(entries, "base_url", "[forgejo]")?
+    let repo = toml_req_str(entries, "repo", "[forgejo]")?
+    let token_env = toml_opt_str(entries, "token_env", "[forgejo]")? ?? "FORGEJO_TOKEN"
+    let labels = toml_opt_str_vec(entries, "labels", "[forgejo]")?
+    sekans.types.ForgejoConfig {
+        base_url,
+        repo,
+        token_env,
+        labels,
+    }
+}
+
+priv fn parse_target_table(val: toml.Value, target_name: str) -> sekans.types.TargetConfig fails { sekans.util.SekansError } {
+    let ctx = "[targets.$target_name]"
+    let toml.Value.Table { entries } = val else {
+        fail sekans.util.err("`$ctx` must be a TOML table")
+    }
+    let kind_raw = toml_opt_str(entries, "kind", ctx)?
+    let kind = match kind_raw {
+        .None => sekans.types.TargetKind.Web,
+        .Some(k) => {
+            let .Some(parsed) = sekans.types.TargetKind.from_str(k) else {
+                fail sekans.util.err("Invalid target kind `$k` in $ctx (expected `web` or `ios`)")
+            }
+            parsed
+        },
+    }
+    let url = toml_opt_str(entries, "url", ctx)? ?? ""
+    let label = toml_opt_str(entries, "label", ctx)?
+    let proxy_port = toml_opt_u16(entries, "proxy_port", ctx)?
+    let udid = toml_opt_str(entries, "udid", ctx)?
+    let bundle_id = toml_opt_str(entries, "bundle_id", ctx)?
+    let scheme = toml_opt_str(entries, "scheme", ctx)?
+    let xcode_project = toml_opt_str(entries, "xcode_project", ctx)?
+    sekans.types.TargetConfig {
+        kind,
+        url,
+        label,
+        proxy_port,
+        udid,
+        bundle_id,
+        scheme,
+        xcode_project,
+    }
+}
+
+priv fn parse_screen_table(val: toml.Value, index: u64) -> sekans.types.ScreenConfig fails { sekans.util.SekansError } {
+    let ctx = "[[screens]][$index]"
+    let toml.Value.Table { entries } = val else {
+        fail sekans.util.err("`$ctx` must be a TOML table")
+    }
+    let id = toml_req_str(entries, "id", ctx)?
+    let group = toml_req_str(entries, "group", ctx)?
+    let title = toml_req_str(entries, "title", ctx)?
+    let target = toml_req_str(entries, "target", ctx)?
+    let path = toml_req_str(entries, "path", ctx)?
+    let description = toml_opt_str(entries, "description", ctx)?
+    let thumbnail = toml_opt_str(entries, "thumbnail", ctx)?
+    let files = toml_opt_str_vec(entries, "files", ctx)?
+    let checklist = toml_opt_str_vec(entries, "checklist", ctx)?
+    let viewport = toml_opt_str(entries, "viewport", ctx)?
+    let launch_args = toml_opt_str_vec(entries, "launch_args", ctx)?
+    sekans.types.ScreenConfig {
+        id,
+        group,
+        title,
+        target,
+        path,
+        description,
+        thumbnail,
+        files,
+        checklist,
+        viewport,
+        launch_args,
+    }
+}
+
+pub fn parse_config_toml(raw: str) -> sekans.types.SekansConfig fails { sekans.util.SekansError } {
+    let doc = toml.parse(raw) catch {
+        toml.Error { line, col, msg, .. } => fail sekans.util.err("TOML parse error at $line:$col: $msg")
+    }
+    let toml.Value.Table { entries } = doc else {
+        fail sekans.util.err("TOML root must be a table")
+    }
+
+    let .Some(proj_idx) = find_toml_entry(entries, "project") else {
+        fail sekans.util.err("Missing required `[project]` table in sekans.toml")
+    }
+    let project = parse_project_table(entries[proj_idx].value)?
+
+    let agent_idx = find_toml_entry(entries, "agent")
+    let t3_idx = find_toml_entry(entries, "t3")
+    let agent: Option<sekans.types.AgentConfig> = match (agent_idx, t3_idx) {
+        (.Some(_), .Some(_)) => fail sekans.util.err("Duplicate field `agent` (cannot specify both `[agent]` and legacy `[t3]`)"),
+        (.Some(i), .None) => Option.Some(parse_agent_table(entries[i].value, "[agent]")?),
+        (.None, .Some(i)) => Option.Some(parse_agent_table(entries[i].value, "[t3]")?),
+        (.None, .None) => Option.None,
+    }
+
+    let forgejo: Option<sekans.types.ForgejoConfig> = match find_toml_entry(entries, "forgejo") {
+        .Some(i) => Option.Some(parse_forgejo_table(entries[i].value)?),
+        .None => Option.None,
+    }
+
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    if find_toml_entry(entries, "targets") is .Some(t_idx) {
+        let toml.Value.Table { entries: target_entries } = entries[t_idx].value else {
+            fail sekans.util.err("`[targets]` must be a TOML table")
+        }
+        for te in target_entries {
+            let parsed_t = parse_target_table(te.value, te.key)?
+            targets.insert(te.key.clone(), move parsed_t)
+        }
+    }
+
+    let screens: Vec<sekans.types.ScreenConfig> = []
+    if find_toml_entry(entries, "screens") is .Some(s_idx) {
+        let toml.Value.Array { items } = entries[s_idx].value else {
+            fail sekans.util.err("`screens` must be an array of tables (`[[screens]]`)")
+        }
+        for i in 0..items.len() {
+            screens.push(parse_screen_table(items[i], i)?)
+        }
+    }
+
+    sekans.types.SekansConfig {
+        project,
+        agent,
+        forgejo,
+        targets,
+        screens,
+    }
+}
+
+// =========================================================================
+// TOML serialization (serialize_config_toml)
+// =========================================================================
+
+priv fn write_toml_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    out.push_str(key)
+    out.push_str(" = ")
+    toml.write_toml_basic_str(mut out, val)
+    out.push_byte(10u8)
+}
+
+priv fn write_toml_kv_opt_str(mut out: std.bytes.Bytes, key: str, val: Option<str>) {
+    if val is .Some(s) {
+        write_toml_kv_str(mut out, key, s)
+    }
+}
+
+priv fn write_toml_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    out.push_str(key)
+    out.push_str(" = ")
+    out.push_u64(val)
+    out.push_byte(10u8)
+}
+
+priv fn write_toml_kv_str_vec(mut out: std.bytes.Bytes, key: str, items: Vec<str>) {
+    if items.is_empty() {
+        return
+    }
+    out.push_str(key)
+    out.push_str(" = [")
+    let total_len: u64 = 0u64
+    for s in items {
+        total_len += s.len() + 4u64
+    }
+    if items.len() == 1u64 || total_len <= 72u64 {
+        for i in 0..items.len() {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            toml.write_toml_basic_str(mut out, items[i])
+        }
+        out.push_str("]\n")
+    } else {
+        out.push_byte(10u8)
+        for s in items {
+            out.push_str("    ")
+            toml.write_toml_basic_str(mut out, s)
+            out.push_str(",\n")
+        }
+        out.push_str("]\n")
+    }
+}
+
+pub fn serialize_config_toml(cfg: sekans.types.SekansConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+
+    // [project]
+    out.push_str("[project]\n")
+    write_toml_kv_str(mut out, "name", cfg.project.name)
+    write_toml_kv_str(mut out, "root", cfg.project.root)
+    write_toml_kv_opt_str(mut out, "state_file", cfg.project.state_file)
+    if cfg.project.capture_response_body {
+        out.push_str("capture_response_body = true\n")
+    }
+
+    // [agent]
+    if cfg.agent is .Some(agent) {
+        out.push_str("\n[agent]\n")
+        write_toml_kv_opt_str(mut out, "label", agent.label)
+        write_toml_kv_str_vec(mut out, "command", agent.command)
+        if agent.timeout_secs is .Some(t) {
+            write_toml_kv_u64(mut out, "timeout_secs", t)
+        }
+    }
+
+    // [forgejo]
+    if cfg.forgejo is .Some(fg) {
+        out.push_str("\n[forgejo]\n")
+        write_toml_kv_str(mut out, "base_url", fg.base_url)
+        write_toml_kv_str(mut out, "repo", fg.repo)
+        write_toml_kv_str(mut out, "token_env", fg.token_env)
+        write_toml_kv_str_vec(mut out, "labels", fg.labels)
+    }
+
+    // [targets.<name>] sorted by key for deterministic output
+    let target_keys: Vec<str> = []
+    for k in cfg.targets.keys_view() {
+        target_keys.push(k.clone())
+    }
+    target_keys.sort()
+    for name in target_keys {
+        if cfg.targets.get_view(name) is .Some(t) {
+            out.push_str("\n[targets.")
+            toml.write_toml_key_seg(mut out, name)
+            out.push_str("]\n")
+            if !t.kind.is_web() {
+                write_toml_kv_str(mut out, "kind", t.kind.as_str())
+            }
+            if !t.url.is_empty() {
+                write_toml_kv_str(mut out, "url", t.url)
+            }
+            write_toml_kv_opt_str(mut out, "label", t.label)
+            if t.proxy_port is .Some(pp) {
+                write_toml_kv_u64(mut out, "proxy_port", pp.to_u64())
+            }
+            write_toml_kv_opt_str(mut out, "udid", t.udid)
+            write_toml_kv_opt_str(mut out, "bundle_id", t.bundle_id)
+            write_toml_kv_opt_str(mut out, "scheme", t.scheme)
+            write_toml_kv_opt_str(mut out, "xcode_project", t.xcode_project)
+        }
+    }
+
+    // [[screens]]
+    for s in cfg.screens {
+        out.push_str("\n[[screens]]\n")
+        write_toml_kv_str(mut out, "id", s.id)
+        write_toml_kv_str(mut out, "group", s.group)
+        write_toml_kv_str(mut out, "title", s.title)
+        write_toml_kv_str(mut out, "target", s.target)
+        write_toml_kv_str(mut out, "path", s.path)
+        write_toml_kv_opt_str(mut out, "description", s.description)
+        write_toml_kv_opt_str(mut out, "thumbnail", s.thumbnail)
+        write_toml_kv_str_vec(mut out, "files", s.files)
+        write_toml_kv_str_vec(mut out, "checklist", s.checklist)
+        write_toml_kv_opt_str(mut out, "viewport", s.viewport)
+        write_toml_kv_str_vec(mut out, "launch_args", s.launch_args)
+    }
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// =========================================================================
+// Path confinement, overrides, and config resolution
+// =========================================================================
+
+priv fn resolve_state_path(project_root: str, state_file: Option<str>) -> str needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    match state_file {
+        .Some(p) => {
+            sekans.util.safe_join(project_root, p) catch {
+                sekans.util.SekansError { message } => fail sekans.util.err("Invalid project.state_file (must stay within project root): $p ($message)")
+            }
+        },
+        .None => {
+            sekans.util.safe_join(project_root, ".sekans/state.json") catch {
+                sekans.util.SekansError { message } => fail sekans.util.err("Default state path `.sekans/state.json` escapes project root via symlink ($message)")
+            }
+        },
+    }
+}
+
+priv fn resolve_project_root(config_dir: str, raw_root: str) -> str needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let base_dir = match path_file_name(config_dir) {
+        .Some(fname) if fname == ".sekans" => {
+            match path_parent(config_dir) {
+                .Some(par) if !par.is_empty() => par,
+                _ => ".",
+            }
+        },
+        _ => config_dir.clone(),
+    }
+    let canon_base = std.sys.Fs.resolve(base_dir) catch {
+        std.sys.IoError { .. } => std.path.normalize(base_dir)
+    }
+    let trimmed = raw_root.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return canon_base
+    }
+    if is_abs(trimmed) {
+        if !path_exists(trimmed) {
+            fail sekans.util.err("Invalid project.root: $trimmed")
+        }
+        let canon_target = std.sys.Fs.resolve(trimmed) catch {
+            std.sys.IoError { .. } => fail sekans.util.err("Invalid project.root: $trimmed")
+        }
+        if !path_exists(canon_target) {
+            fail sekans.util.err("Invalid project.root: $trimmed")
+        }
+        if !sekans.util.is_path_within(canon_target, canon_base) {
+            fail sekans.util.err("project.root `$trimmed` escapes configuration directory `$canon_base`")
+        }
+        return canon_target
+    }
+    sekans.util.safe_join(canon_base, trimmed) catch {
+        sekans.util.SekansError { message } => fail sekans.util.err("project.root `$trimmed` escapes configuration directory ($message)")
+    }
+}
+
+pub fn apply_url_override(mut raw: sekans.types.SekansConfig, url: str) {
+    let normalized = normalize_url_override(url)
+    if raw.targets.is_empty() {
+        raw.targets.insert(
+            "app",
+            sekans.types.TargetConfig {
+                kind: sekans.types.TargetKind.Web,
+                url: normalized,
+                label: Option.Some("Local App"),
+            },
+        )
+        return
+    }
+    let chosen_key = if raw.targets.len() == 1u64 {
+        raw.targets.keys_view()[0].clone()
+    } else if raw.targets.contains("app") {
+        "app"
+    } else if raw.targets.contains("web") {
+        "web"
+    } else {
+        let keys: Vec<str> = []
+        for k in raw.targets.keys_view() {
+            keys.push(k.clone())
+        }
+        keys.sort()
+        keys[0].clone()
+    }
+    if raw.targets.lookup(chosen_key) is .Some(t) {
+        let updated = t
+        updated.url = normalized
+        raw.targets.insert(chosen_key, move updated)
+    }
+}
+
+pub fn apply_ios_overrides(mut raw: sekans.types.SekansConfig, ios: sekans.types.IosOverrides) {
+    let keys: Vec<str> = []
+    for k in raw.targets.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+
+    let target_key: Option<str> = Option.None
+    for k in keys {
+        if raw.targets.get_view(k) is .Some(t) {
+            if t.kind == sekans.types.TargetKind.Ios {
+                target_key = Option.Some(k.clone())
+                break
+            }
+        }
+    }
+    if target_key.is_none() && raw.targets.contains("ios") {
+        target_key = Option.Some("ios")
+    }
+
+    match target_key {
+        .Some(key) => {
+            if raw.targets.lookup(key) is .Some(t) {
+                let updated = t
+                updated.kind = sekans.types.TargetKind.Ios
+                if ios.udid is .Some(u) {
+                    updated.udid = Option.Some(u.clone())
+                }
+                if ios.bundle_id is .Some(b) {
+                    updated.bundle_id = Option.Some(b.clone())
+                }
+                if ios.scheme is .Some(s) {
+                    updated.scheme = Option.Some(s.clone())
+                }
+                raw.targets.insert(key, move updated)
+            }
+        },
+        .None => {
+            if ios.any_set() {
+                raw.targets.insert(
+                    "ios",
+                    sekans.types.TargetConfig {
+                        kind: sekans.types.TargetKind.Ios,
+                        url: "",
+                        label: Option.Some("iOS Simulator"),
+                        udid: ios.udid.clone(),
+                        bundle_id: ios.bundle_id.clone(),
+                        scheme: ios.scheme.clone(),
+                    },
+                )
+            }
+        },
+    }
+}
+
+pub fn load_from_file(
+    path: str,
+    url_override: Option<str>,
+    ios_overrides: sekans.types.IosOverrides,
+) -> sekans.types.ResolvedConfig needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let abs_config = if is_abs(path) {
+        path.clone()
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to determine current directory: ${std.text.show(kind)}")
+        }
+        std.path.join(cwd, path)
+    }
+
+    let text = std.sys.Fs.read_text(abs_config) catch {
+        std.sys.IoError { kind, .. } => fail sekans.util.err("Failed to read sekans config `$abs_config`: ${std.text.show(kind)}"),
+        std.Malformed { .. } => fail sekans.util.err("Failed to read sekans config `$abs_config`: invalid UTF-8"),
+    }
+
+    let raw = parse_config_toml(text) catch {
+        sekans.util.SekansError { message } => fail sekans.util.err("Failed to parse sekans.toml `$abs_config`: $message")
+    }
+
+    let config_dir = path_parent(abs_config) ?? "."
+    let project_root = resolve_project_root(config_dir, raw.project.root)?
+    let state_path = resolve_state_path(project_root, raw.project.state_file)?
+
+    if url_override is .Some(u) {
+        apply_url_override(mut raw, u)
+    }
+    if ios_overrides.any_set() {
+        apply_ios_overrides(mut raw, ios_overrides)
+    }
+
+    sekans.types.ResolvedConfig {
+        raw,
+        config_path: abs_config,
+        project_root,
+        state_path,
+        is_ephemeral: false,
+        ephemeral_screen_ids: Set.new(),
+    }
+}
+
+pub fn load_or_discover(
+    config_override: Option<str>,
+    url_override: Option<str>,
+    ios_overrides: sekans.types.IosOverrides,
+    cwd: str,
+) -> sekans.types.ResolvedConfig needs { std.sys.Fs, std.sys.Net } fails { sekans.util.SekansError } {
+    if config_override is .Some(explicit) {
+        let target_path = if is_abs(explicit) {
+            explicit.clone()
+        } else {
+            std.path.join(cwd, explicit)
+        }
+        return load_from_file(target_path, url_override, ios_overrides)?
+    }
+
+    let cand1 = std.path.join(cwd, "sekans.toml")
+    if is_file(cand1) {
+        return load_from_file(cand1, url_override, ios_overrides)?
+    }
+    let cand2 = std.path.join(std.path.join(cwd, ".sekans"), "sekans.toml")
+    if is_file(cand2) {
+        return load_from_file(cand2, url_override, ios_overrides)?
+    }
+
+    discover_project_resolved(cwd, url_override, true, ios_overrides)?
+}
+
+pub fn write_init_config(
+    cwd: str,
+    output: str,
+    force: bool,
+    url_override: Option<str>,
+    ios_overrides: sekans.types.IosOverrides,
+) -> (str, sekans.types.SekansConfig) needs { std.sys.Fs, std.sys.Net } fails { sekans.util.SekansError } {
+    let target_path = if is_abs(output) {
+        output.clone()
+    } else {
+        std.path.join(cwd, output)
+    }
+    if path_exists(target_path) && !force {
+        fail sekans.util.err("$target_path already exists. Pass `--force` to overwrite.")
+    }
+    let cfg = discover_project_resolved(cwd, url_override, true, ios_overrides)?
+    let body = serialize_config_toml(cfg.raw)
+    let raw_bytes = std.bytes.of_str(body)
+    sekans.util.write_atomic_file(target_path, raw_bytes.view_of())?
+    (target_path, cfg.raw)
+}
+
+pub fn forgejo_token(cfg: sekans.types.ResolvedConfig) -> Option<str> needs { std.sys.Env } {
+    let .Some(fg) = cfg.raw.forgejo else { return Option.None }
+    let .Some(v) = std.sys.Env.var(fg.token_env) else { return Option.None }
+    if v.trim().is_empty() {
+        Option.None
+    } else {
+        Option.Some(v)
+    }
+}
+
+// =========================================================================
+// Zero-config web discovery
+// =========================================================================
+
+@derive(Copy, std.Eq, std.Show)
+priv enum DetectedFramework {
+    NextJs,
+    TanStack,
+    ViteReact,
+    Generic,
+}
+
+priv fn DetectedFramework.label(fw: DetectedFramework) -> str {
+    match fw {
+        DetectedFramework.NextJs => "Next.js",
+        DetectedFramework.TanStack => "TanStack",
+        DetectedFramework.ViteReact => "Vite / React",
+        DetectedFramework.Generic => "Web App",
+    }
+}
+
+priv fn DetectedFramework.default_port(fw: DetectedFramework) -> u16 {
+    match fw {
+        DetectedFramework.NextJs => 3000u16,
+        DetectedFramework.TanStack => 3000u16,
+        DetectedFramework.ViteReact => 5173u16,
+        DetectedFramework.Generic => 3000u16,
+    }
+}
+
+priv fn json_has_dep(pkg: std.json.Value, dep: str) -> bool {
+    if pkg.get_view("dependencies") is .Some(deps) {
+        if deps.get_view(dep).is_some() {
+            return true
+        }
+    }
+    if pkg.get_view("devDependencies") is .Some(dev_deps) {
+        if dev_deps.get_view(dep).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_port_from_scripts(pkg: std.json.Value) -> Option<u16> {
+    let .Some(scripts) = pkg.get_view("scripts") else {
+        return Option.None
+    }
+    let script_str: Option<str> = match scripts.get_view("dev") {
+        .Some(v) => v.as_str(),
+        .None => match scripts.get_view("start") {
+            .Some(v2) => v2.as_str(),
+            .None => Option.None,
+        },
+    }
+    let .Some(dev) = script_str else {
+        return Option.None
+    }
+    let tokens = split_whitespace(dev)
+    let n = tokens.len()
+    for i in 0..n {
+        let tok = tokens[i]
+        if (tok == "-p" || tok == "--port") && (i + 1u64) < n {
+            if parse_u16_strict(tokens[i + 1u64]) is .Some(p) {
+                return Option.Some(p)
+            }
+        }
+        if tok.starts_with("--port=") {
+            if parse_u16_strict(tok[7..tok.len()].clone()) is .Some(p) {
+                return Option.Some(p)
+            }
+        }
+        if tok.starts_with("PORT=") {
+            if parse_u16_strict(tok[5..tok.len()].clone()) is .Some(p) {
+                return Option.Some(p)
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn inspect_package_json_inner(root: str, check_apps: bool) -> (Option<str>, DetectedFramework, Option<u16>) needs { std.sys.Fs } {
+    let pkg_path = std.path.join(root, "package.json")
+    let text = std.sys.Fs.read_text(pkg_path) catch {
+        std.sys.IoError { .. } => return (Option.None, DetectedFramework.Generic, Option.None),
+        std.Malformed { .. } => return (Option.None, DetectedFramework.Generic, Option.None),
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return (Option.None, DetectedFramework.Generic, Option.None)
+    }
+
+    let name: Option<str> = match val.get_view("name") {
+        .Some(nv) => match nv.as_str() {
+            .Some(s) => {
+                let t = s.trim()
+                if t.is_empty() { Option.None } else { Option.Some(t) }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+
+    let fw = if json_has_dep(val, "next") {
+        DetectedFramework.NextJs
+    } else if json_has_dep(val, "@tanstack/react-router")
+        || json_has_dep(val, "@tanstack/react-start")
+        || json_has_dep(val, "@tanstack/start")
+    {
+        DetectedFramework.TanStack
+    } else if json_has_dep(val, "vite") || json_has_dep(val, "react") {
+        DetectedFramework.ViteReact
+    } else {
+        DetectedFramework.Generic
+    }
+
+    let script_port = extract_port_from_scripts(val)
+
+    // Check monorepo apps/* if root didn't specify a web framework
+    if check_apps && fw == DetectedFramework.Generic {
+        let apps_dir = std.path.join(root, "apps")
+        if list_dir_sorted(apps_dir) is .Some(items) {
+            for item in items {
+                if item.is_dir {
+                    let (_, sub_fw, sub_port) = inspect_package_json_inner(item.path, false)
+                    if sub_fw != DetectedFramework.Generic {
+                        fw = sub_fw
+                        if script_port.is_none() {
+                            script_port = sub_port
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    (name, fw, script_port)
+}
+
+priv fn inspect_package_json(root: str) -> (Option<str>, DetectedFramework, Option<u16>) needs { std.sys.Fs } {
+    inspect_package_json_inner(root, true)
+}
+
+pub fn probe_local_dev_port(preferred: u16) -> Option<u16> needs { std.sys.Net } {
+    let candidates: [u16; 9] = [3000u16, 5173u16, 4320u16, 3001u16, 4321u16, 5174u16, 4173u16, 8080u16, 8000u16]
+    let ports: Vec<u16> = [preferred]
+    for p in candidates {
+        if !ports.contains(p) {
+            ports.push(p)
+        }
+    }
+    let timeout = Option.Some(std.os.Timespec { sec: 0i64, nsec: 80_000_000i64 })
+    let localhost = std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }
+    for port in ports {
+        let addr = std.sys.SocketAddr.V4 { ip: localhost, port }
+        let ok: bool = try {
+            let fd = std.sys.Net.connect(addr, timeout)?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            return Option.Some(port)
+        }
+    }
+    Option.None
+}
+
+priv fn is_react_code_ext(ext: str) -> bool {
+    ext == "tsx" || ext == "ts" || ext == "jsx" || ext == "js"
+}
+
+priv fn is_ignored_dir_name(name: str) -> bool {
+    name == "node_modules"
+        || name == ".git"
+        || name == ".next"
+        || name == "dist"
+        || name == "build"
+        || name == "target"
+        || name == "api"
+        || name == "__tests__"
+        || name.starts_with(".")
+        || name.starts_with("_")
+        || name.starts_with("-")
+}
+
+priv fn collect_next_app_routes(
+    project_root: str,
+    app_root: str,
+    cur: str,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    let .Some(items) = list_dir_sorted(cur) else {
+        return
+    }
+    for item in items {
+        if item.is_dir {
+            if is_ignored_dir_name(item.name) || item.name.starts_with("@") {
+                // skip
+            } else {
+                collect_next_app_routes(project_root, app_root, item.path, mut out)
+            }
+        } else if item.is_file {
+            let (stem, ext) = split_file_stem_ext(item.name)
+            if stem == "page" && is_react_code_ext(ext) {
+                let rel_to_app = strip_path_prefix(cur, app_root)
+                let segs: Vec<str> = []
+                if !rel_to_app.is_empty() {
+                    for s in rel_to_app.split("/") {
+                        if s.is_empty() {
+                            // skip
+                        } else if s.starts_with("(") && s.ends_with(")") {
+                            // Skip route groups like (marketing)
+                        } else if s.starts_with("[") && s.ends_with("]") {
+                            segs.push("1")
+                        } else {
+                            segs.push(s.clone())
+                        }
+                    }
+                }
+                let route = if segs.is_empty() {
+                    "/"
+                } else {
+                    "/${std.text.join(segs, "/")}"
+                }
+                let rel_file = strip_path_prefix(item.path, project_root)
+                out.push((route, rel_file))
+            }
+        }
+    }
+}
+
+priv fn normalize_tanstack_seg(seg: str) -> str {
+    if seg.starts_with(r"$") {
+        "1"
+    } else {
+        seg.clone()
+    }
+}
+
+priv fn collect_tanstack_routes(
+    project_root: str,
+    routes_root: str,
+    cur: str,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    let .Some(items) = list_dir_sorted(cur) else {
+        return
+    }
+    for item in items {
+        if item.is_dir {
+            if !is_ignored_dir_name(item.name) {
+                collect_tanstack_routes(project_root, routes_root, item.path, mut out)
+            }
+        } else if item.is_file {
+            let (stem, ext) = split_file_stem_ext(item.name)
+            let skip = !is_react_code_ext(ext)
+                || item.name.ends_with(".d.ts")
+                || item.name.contains(".test.")
+                || item.name.contains(".spec.")
+                || item.name.starts_with("__")
+                || item.name.starts_with("-")
+                || stem == "route"
+                || stem == "__root"
+                || stem.ends_with(".lazy")
+            if !skip {
+                let rel_dir = strip_path_prefix(cur, routes_root)
+                let segs: Vec<str> = []
+                if !rel_dir.is_empty() {
+                    for s in rel_dir.split("/") {
+                        if !s.is_empty() && !s.starts_with("_") {
+                            segs.push(normalize_tanstack_seg(s))
+                        }
+                    }
+                }
+                for part in stem.split(".") {
+                    if !part.is_empty() && part != "index" && !part.starts_with("_") {
+                        segs.push(normalize_tanstack_seg(part))
+                    }
+                }
+                let route = if segs.is_empty() {
+                    "/"
+                } else {
+                    "/${std.text.join(segs, "/")}"
+                }
+                let rel_file = strip_path_prefix(item.path, project_root)
+                out.push((route, rel_file))
+            }
+        }
+    }
+}
+
+priv fn collect_pages_routes(
+    project_root: str,
+    pages_root: str,
+    cur: str,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } {
+    let .Some(items) = list_dir_sorted(cur) else {
+        return
+    }
+    for item in items {
+        if item.is_dir {
+            if !is_ignored_dir_name(item.name) {
+                collect_pages_routes(project_root, pages_root, item.path, mut out)
+            }
+        } else if item.is_file {
+            let (stem, ext) = split_file_stem_ext(item.name)
+            let skip = !is_react_code_ext(ext)
+                || item.name.ends_with(".d.ts")
+                || item.name.contains(".test.")
+                || item.name.contains(".spec.")
+                || item.name.starts_with("_")
+                || stem == "404"
+                || stem == "500"
+            if !skip {
+                let rel_dir = strip_path_prefix(cur, pages_root)
+                let segs: Vec<str> = []
+                if !rel_dir.is_empty() {
+                    for s in rel_dir.split("/") {
+                        if !s.is_empty() {
+                            if s.starts_with("[") && s.ends_with("]") {
+                                segs.push("1")
+                            } else {
+                                segs.push(s.clone())
+                            }
+                        }
+                    }
+                }
+                if sekans.util.to_ascii_lower(stem) != "index" {
+                    if stem.starts_with("[") && stem.ends_with("]") {
+                        segs.push("1")
+                    } else {
+                        segs.push(stem.clone())
+                    }
+                }
+                let route = if segs.is_empty() {
+                    "/"
+                } else {
+                    "/${std.text.join(segs, "/")}"
+                }
+                let rel_file = strip_path_prefix(item.path, project_root)
+                out.push((route, rel_file))
+            }
+        }
+    }
+}
+
+priv fn cmp_route_paths(a: str, b: str) -> Ordering {
+    let a_root = a == "/"
+    let b_root = b == "/"
+    if a_root && !b_root {
+        Ordering.Less
+    } else if !a_root && b_root {
+        Ordering.Greater
+    } else {
+        std.text.cmp(a, b)
+    }
+}
+
+priv fn scan_project_screens(root: str, target: str) -> Vec<sekans.types.ScreenConfig> needs { std.sys.Fs } {
+    let discovered: Vec<(str, str)> = []
+    let search_roots: Vec<str> = [root.clone()]
+    let apps_dir = std.path.join(root, "apps")
+    if list_dir_sorted(apps_dir) is .Some(items) {
+        for item in items {
+            if item.is_dir {
+                search_roots.push(item.path.clone())
+            }
+        }
+    }
+
+    for base in search_roots {
+        // 1. Next.js App Router (app/**/page.* or src/app/**/page.*)
+        let app1 = std.path.join(base, "app")
+        if is_dir(app1) {
+            collect_next_app_routes(root, app1, app1, mut discovered)
+        }
+        let app2 = std.path.join(base, "src/app")
+        if is_dir(app2) {
+            collect_next_app_routes(root, app2, app2, mut discovered)
+        }
+        // 2. TanStack Router (src/routes/** or app/routes/**)
+        let r1 = std.path.join(base, "src/routes")
+        if is_dir(r1) {
+            collect_tanstack_routes(root, r1, r1, mut discovered)
+        }
+        let r2 = std.path.join(base, "app/routes")
+        if is_dir(r2) {
+            collect_tanstack_routes(root, r2, r2, mut discovered)
+        }
+        // 3. Next.js Pages Router / generic pages dir
+        let p1 = std.path.join(base, "pages")
+        if is_dir(p1) {
+            collect_pages_routes(root, p1, p1, mut discovered)
+        }
+        let p2 = std.path.join(base, "src/pages")
+        if is_dir(p2) {
+            collect_pages_routes(root, p2, p2, mut discovered)
+        }
+    }
+
+    // Deduplicate by route, retaining first source file
+    let seen_paths: Set<str> = Set.new()
+    let unique: Vec<(str, str)> = []
+    for entry in discovered {
+        let (route, file) = entry
+        if seen_paths.insert(route.clone()) {
+            unique.push((route.clone(), file.clone()))
+        }
+    }
+    unique.sort_by { a, b => cmp_route_paths(a.0, b.0) }
+    if unique.len() > 60u64 {
+        unique.truncate(60u64)
+    }
+
+    let used_ids: Set<str> = Set.new()
+    let screens: Vec<sekans.types.ScreenConfig> = Vec.with_capacity(unique.len())
+    for entry in unique {
+        let (path, rel_file) = entry
+        let title = title_from_path(path)
+        let group = group_from_path(path)
+        let slug = sekans.util.slugify(title)
+        let base_id = if slug.is_empty() { "ekran" } else { slug }
+        let id = base_id.clone()
+        let n: u64 = 2u64
+        while !used_ids.insert(id.clone()) {
+            id = "$base_id-$n"
+            n += 1u64
+        }
+        screens.push(sekans.types.ScreenConfig {
+            id,
+            group,
+            title,
+            target: target.clone(),
+            path: path.clone(),
+            files: [rel_file.clone()],
+        })
+    }
+    screens
+}
+
+// =========================================================================
+// Zero-config iOS / Swift discovery
+// =========================================================================
+
+priv struct SwiftProjectMeta {
+    pub project_name: Option<str> = Option.None,
+    pub xcode_project: Option<str> = Option.None,
+    pub bundle_id: Option<str> = Option.None,
+    pub scheme: Option<str> = Option.None,
+}
+
+priv fn ios_default_checklist() -> Vec<str> {
+    [
+        "No text overflow or truncation at Dynamic Type (XL/XXXL)",
+        "Light and Dark Mode contrast meets accessibility standards",
+        "Safe Area, Dynamic Island, and bottom bar insets are preserved",
+        "VoiceOver / Accessibility labels and tap targets (≥44pt) are valid",
+    ]
+}
+
+priv fn is_unresolved_xcode_macro(val: str) -> bool {
+    let trimmed = val.trim()
+    trimmed.is_empty() || trimmed.contains(r"$(") || trimmed.contains(r"${")
+}
+
+priv fn is_ignored_swift_dir(name: str) -> bool {
+    name == "Tests"
+        || name == "UITests"
+        || name == ".build"
+        || name == "DerivedData"
+        || name == "SekansKit"
+        || name == "Pods"
+        || name == "Packages"
+        || name == "Carthage"
+        || name == "node_modules"
+        || name == "target"
+        || name == "dist"
+        || name == "build"
+        || name == ".git"
+        || name == ".swiftpm"
+        || name.starts_with(".")
+        || name.ends_with("Tests")
+        || name.ends_with("UITests")
+        || name.ends_with(".xcodeproj")
+        || name.ends_with(".xcworkspace")
+}
+
+priv fn collect_named_files(dir: str, filename: str, max_depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Some(items) = list_dir_sorted(dir) else {
+        return
+    }
+    for item in items {
+        if item.is_dir {
+            if max_depth > 0u64 && !is_ignored_swift_dir(item.name) {
+                collect_named_files(item.path, filename, max_depth - 1u64, mut out)
+            }
+        } else if item.is_file && item.name == filename {
+            out.push(item.path.clone())
+        }
+    }
+}
+
+priv fn skip_ws_pos(s: str, from: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = from) {
+        if i >= n || !is_ascii_ws(s.byte(i)) {
+            break i
+        }
+        continue(i + 1u64)
+    }
+}
+
+priv fn extract_plist_string(plist: str, key: str) -> Option<str> {
+    let n = plist.len()
+    loop (pos: u64 = 0u64) {
+        let open_pos = plist.find_from("<key>", pos) catch {
+            NotFound { .. } => break Option.None
+        }
+        let after_open = skip_ws_pos(plist, open_pos + 5u64)
+        if std.text.matches_at(plist, after_open, key) {
+            let after_key = skip_ws_pos(plist, after_open + key.len())
+            if std.text.matches_at(plist, after_key, "</key>") {
+                let after_close_key = skip_ws_pos(plist, after_key + 6u64)
+                if std.text.matches_at(plist, after_close_key, "<string>") {
+                    let val_start = after_close_key + 8u64
+                    let lt_pos = plist.find_from("<", val_start) catch {
+                        NotFound { .. } => n
+                    }
+                    if lt_pos > val_start && std.text.matches_at(plist, lt_pos, "</string>") {
+                        let val = plist[val_start..lt_pos].trim()
+                        if is_unresolved_xcode_macro(val) {
+                            break Option.None
+                        } else {
+                            break Option.Some(val)
+                        }
+                    }
+                }
+            }
+        }
+        continue(open_pos + 5u64)
+    }
+}
+
+priv fn extract_plist_url_scheme(plist: str) -> Option<str> {
+    let n = plist.len()
+    loop (pos: u64 = 0u64) {
+        let open_pos = plist.find_from("<key>", pos) catch {
+            NotFound { .. } => break Option.None
+        }
+        let after_open = skip_ws_pos(plist, open_pos + 5u64)
+        if std.text.matches_at(plist, after_open, "CFBundleURLSchemes") {
+            let after_key = skip_ws_pos(plist, after_open + 18u64)
+            if std.text.matches_at(plist, after_key, "</key>") {
+                let after_close_key = skip_ws_pos(plist, after_key + 6u64)
+                if std.text.matches_at(plist, after_close_key, "<array>") {
+                    let arr_start = after_close_key + 7u64
+                    let arr_end_opt: Option<u64> = try {
+                        Option.Some(plist.find_from("</array>", arr_start)?)
+                    } catch {
+                        NotFound { .. } => Option.None
+                    }
+                    if arr_end_opt is .Some(arr_end) {
+                        let inner = plist[arr_start..arr_end].clone()
+                        let found: Option<str> = loop (sp: u64 = 0u64) {
+                            let st_open = inner.find_from("<string>", sp) catch {
+                                NotFound { .. } => break Option.None
+                            }
+                            let vs = st_open + 8u64
+                            let lt = inner.find_from("<", vs) catch {
+                                NotFound { .. } => inner.len()
+                            }
+                            if lt > vs && std.text.matches_at(inner, lt, "</string>") {
+                                let val = inner[vs..lt].trim()
+                                if !is_unresolved_xcode_macro(val) {
+                                    break Option.Some(val)
+                                }
+                            }
+                            continue(st_open + 8u64)
+                        }
+                        if found.is_some() {
+                            break found
+                        }
+                        continue(arr_end + 8u64)
+                    }
+                }
+            }
+        }
+        if open_pos + 5u64 >= n {
+            break Option.None
+        }
+        continue(open_pos + 5u64)
+    }
+}
+
+priv fn extract_project_yml_name(text: str) -> Option<str> {
+    for raw_line in text.lines() {
+        let line = trim_end_byte(raw_line, 13u8)
+        if line.starts_with("name:") {
+            let rest = line[5..line.len()].trim()
+            if !rest.is_empty() {
+                let unq = if (rest.starts_with("\"") && rest.ends_with("\"") && rest.len() >= 2u64)
+                    || (rest.starts_with("'") && rest.ends_with("'") && rest.len() >= 2u64)
+                {
+                    rest[1..(rest.len() - 1u64)].clone()
+                } else {
+                    rest
+                }
+                if !unq.contains("#") && !unq.contains("\"") && !unq.contains("'") {
+                    let trimmed = unq.trim()
+                    if !trimmed.is_empty() {
+                        return Option.Some(trimmed)
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn extract_project_yml_bundle_id(text: str) -> Option<str> {
+    let key = "PRODUCT_BUNDLE_IDENTIFIER:"
+    for raw_line in text.lines() {
+        let line = trim_end_byte(raw_line, 13u8)
+        let pos_opt: Option<u64> = try {
+            Option.Some(line.find(key)?)
+        } catch {
+            NotFound { .. } => Option.None
+        }
+        if pos_opt is .Some(pos) {
+            let i = skip_ws_pos(line, pos + key.len())
+            if i < line.len() {
+                let start = if line.byte(i) == 34u8 || line.byte(i) == 39u8 {
+                    i + 1u64
+                } else {
+                    i
+                }
+                let end = loop (j: u64 = start) {
+                    if j >= line.len() {
+                        break j
+                    }
+                    let b = line.byte(j)
+                    if b == 34u8 || b == 39u8 || b == 35u8 || is_ascii_ws(b) {
+                        break j
+                    }
+                    continue(j + 1u64)
+                }
+                let cand = line[start..end].trim()
+                if !is_unresolved_xcode_macro(cand) {
+                    return Option.Some(cand)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn extract_project_yml_scheme(text: str) -> Option<str> {
+    let lines = text.lines()
+    let n = lines.len()
+    for idx in 0..n {
+        if lines[idx].contains("CFBundleURLSchemes:") {
+            let max_next = if (idx + 7u64) < n { idx + 7u64 } else { n }
+            for j in (idx + 1u64)..max_next {
+                let trimmed = lines[j].trim()
+                if trimmed.starts_with("-") {
+                    let rest = trimmed[1..trimmed.len()].trim()
+                    let unq1 = trim_both_byte(rest, 34u8)
+                    let cand = trim_both_byte(unq1, 39u8)
+                    if !is_unresolved_xcode_macro(cand) {
+                        return Option.Some(cand)
+                    }
+                } else if !trimmed.is_empty() && !trimmed.starts_with("#") {
+                    break
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn extract_pbxproj_bundle_id(text: str) -> Option<str> {
+    let key = "PRODUCT_BUNDLE_IDENTIFIER"
+    let n = text.len()
+    let fallback: Option<str> = Option.None
+    let chosen: Option<str> = loop (pos: u64 = 0u64) {
+        let hit = text.find_from(key, pos) catch {
+            NotFound { .. } => break Option.None
+        }
+        let i = skip_ws_pos(text, hit + key.len())
+        if i < n && text.byte(i) == 61u8 {
+            let j = skip_ws_pos(text, i + 1u64)
+            let start = if j < n && text.byte(j) == 34u8 {
+                j + 1u64
+            } else {
+                j
+            }
+            let end = loop (k: u64 = start) {
+                if k >= n {
+                    break k
+                }
+                let b = text.byte(k)
+                if b == 34u8 || b == 59u8 || b == 10u8 || b == 13u8 {
+                    break k
+                }
+                continue(k + 1u64)
+            }
+            let after_val = if end < n && text.byte(end) == 34u8 {
+                end + 1u64
+            } else {
+                end
+            }
+            let semi = skip_ws_pos(text, after_val)
+            if end > start && semi < n && text.byte(semi) == 59u8 {
+                let cand = text[start..end].trim()
+                if !is_unresolved_xcode_macro(cand) {
+                    if !cand.ends_with("Tests") && !cand.ends_with("UITests") {
+                        break Option.Some(cand)
+                    }
+                    if fallback.is_none() {
+                        fallback = Option.Some(cand)
+                    }
+                }
+            }
+        }
+        continue(hit + key.len())
+    }
+    match chosen {
+        .Some(v) => Option.Some(v),
+        .None => fallback,
+    }
+}
+
+priv fn extract_package_swift_name(text: str) -> Option<str> {
+    let n = text.len()
+    loop (pos: u64 = 0u64) {
+        let hit = text.find_from("name", pos) catch {
+            NotFound { .. } => break Option.None
+        }
+        let i = skip_ws_pos(text, hit + 4u64)
+        if i < n && text.byte(i) == 58u8 {
+            let j = skip_ws_pos(text, i + 1u64)
+            if j < n && text.byte(j) == 34u8 {
+                let start = j + 1u64
+                let end_opt: Option<u64> = try {
+                    Option.Some(text.find_from("\"", start)?)
+                } catch {
+                    NotFound { .. } => Option.None
+                }
+                if end_opt is .Some(end) {
+                    if end > start {
+                        let candidate = text[start..end].trim()
+                        if !candidate.is_empty() {
+                            break Option.Some(candidate)
+                        }
+                    }
+                }
+            }
+        }
+        continue(hit + 4u64)
+    }
+}
+
+priv fn detect_swift_project(root: str) -> Option<SwiftProjectMeta> needs { std.sys.Fs } {
+    let .Some(items) = list_dir_sorted(root) else {
+        return Option.None
+    }
+    let xcworkspace: Option<DirItem> = Option.None
+    let xcodeproj: Option<DirItem> = Option.None
+    let project_yml: Option<DirItem> = Option.None
+    let package_swift: Option<DirItem> = Option.None
+
+    for item in items {
+        if item.name.ends_with(".xcworkspace") && item.is_dir && xcworkspace.is_none() {
+            xcworkspace = Option.Some(item.clone())
+        } else if item.name.ends_with(".xcodeproj") && item.is_dir && xcodeproj.is_none() {
+            xcodeproj = Option.Some(item.clone())
+        } else if item.name == "project.yml" && item.is_file {
+            project_yml = Option.Some(item.clone())
+        } else if item.name == "Package.swift" && item.is_file {
+            package_swift = Option.Some(item.clone())
+        }
+    }
+
+    if xcworkspace.is_none() && xcodeproj.is_none() && project_yml.is_none() && package_swift.is_none() {
+        return Option.None
+    }
+
+    let xcode_project: Option<str> = match xcworkspace {
+        .Some(w) => Option.Some(w.name.clone()),
+        .None => match xcodeproj {
+            .Some(p) => Option.Some(p.name.clone()),
+            .None => match project_yml {
+                .Some(y) => Option.Some(y.name.clone()),
+                .None => match package_swift {
+                    .Some(s) => Option.Some(s.name.clone()),
+                    .None => Option.None,
+                },
+            },
+        },
+    }
+
+    let project_name: Option<str> = match xcworkspace {
+        .Some(w) => Option.Some(split_file_stem_ext(w.name).0),
+        .None => match xcodeproj {
+            .Some(p) => Option.Some(split_file_stem_ext(p.name).0),
+            .None => Option.None,
+        },
+    }
+
+    let bundle_id: Option<str> = Option.None
+    let scheme: Option<str> = Option.None
+
+    // 1. Scan Info.plist files (depth <= 3)
+    let plist_files: Vec<str> = []
+    collect_named_files(root, "Info.plist", 3u64, mut plist_files)
+    for plist in plist_files {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(plist)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        if text_opt is .Some(text) {
+            if bundle_id.is_none() {
+                bundle_id = extract_plist_string(text, "CFBundleIdentifier")
+            }
+            if scheme.is_none() {
+                scheme = extract_plist_url_scheme(text)
+            }
+        }
+    }
+
+    // 2. Parse project.yml (XcodeGen)
+    if project_yml is .Some(pyml) {
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(pyml.path)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+            std.Malformed { .. } => Option.None,
+        }
+        if text_opt is .Some(text) {
+            if project_name.is_none() {
+                project_name = extract_project_yml_name(text)
+            }
+            if bundle_id.is_none() {
+                bundle_id = extract_project_yml_bundle_id(text)
+            }
+            if scheme.is_none() {
+                scheme = extract_project_yml_scheme(text)
+            }
+        }
+    }
+
+    // 3. Parse *.xcodeproj/project.pbxproj
+    if xcodeproj is .Some(proj) {
+        if bundle_id.is_none() {
+            let pbx = std.path.join(proj.path, "project.pbxproj")
+            let text_opt: Option<str> = try {
+                Option.Some(std.sys.Fs.read_text(pbx)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+            if text_opt is .Some(text) {
+                bundle_id = extract_pbxproj_bundle_id(text)
+            }
+        }
+    }
+
+    // 4. Parse Package.swift for name
+    if project_name.is_none() {
+        if package_swift is .Some(pkg) {
+            let text_opt: Option<str> = try {
+                Option.Some(std.sys.Fs.read_text(pkg.path)?)
+            } catch {
+                std.sys.IoError { .. } => Option.None,
+                std.Malformed { .. } => Option.None,
+            }
+            if text_opt is .Some(text) {
+                project_name = extract_package_swift_name(text)
+            }
+        }
+    }
+
+    Option.Some(SwiftProjectMeta {
+        project_name,
+        xcode_project,
+        bundle_id,
+        scheme,
+    })
+}
+
+priv fn collect_swift_screen_files(
+    project_root: str,
+    cur: str,
+    depth: u64,
+    mut out: Vec<(str, str, str, str)>,
+) needs { std.sys.Fs } {
+    if depth > 8u64 {
+        return
+    }
+    let .Some(items) = list_dir_sorted(cur) else {
+        return
+    }
+    for item in items {
+        if item.is_dir {
+            if !is_ignored_swift_dir(item.name) {
+                collect_swift_screen_files(project_root, item.path, depth + 1u64, mut out)
+            }
+        } else if item.is_file
+            && (item.name.ends_with("Screen.swift") || item.name.ends_with("View.swift"))
+            && !item.name.ends_with("Tests.swift")
+            && !item.name.ends_with("Preview.swift")
+            && !item.name.ends_with("Previews.swift")
+            && !item.name.starts_with("Sekans")
+        {
+            let (stem, _) = split_file_stem_ext(item.name)
+            let base = if stem.ends_with("Screen") {
+                stem[0..(stem.len() - 6u64)].clone()
+            } else if stem.ends_with("View") {
+                stem[0..(stem.len() - 4u64)].clone()
+            } else {
+                stem
+            }
+            if !base.is_empty() {
+                let is_root = base == "Content" || base == "Root" || base == "Main" || base == "Home"
+                let route = if is_root {
+                    "/"
+                } else {
+                    "/${camel_to_kebab(base)}"
+                }
+                let title = if base == "Content" || base == "Root" {
+                    "Home"
+                } else {
+                    camel_to_title(base)
+                }
+                let rel_parent = strip_path_prefix(cur, project_root)
+                let parent_leaf: Option<str> = if rel_parent.is_empty() {
+                    Option.None
+                } else {
+                    path_file_name(rel_parent)
+                }
+                let group = match parent_leaf {
+                    .Some(g) if g != "Sources" && g != "Views" && g != "Screens" && g != "UI" && g != "App" => humanize_segment(g),
+                    _ => "Screens",
+                }
+                let rel_file = strip_path_prefix(item.path, project_root)
+                out.push((route, title, group, rel_file))
+            }
+        }
+    }
+}
+
+priv fn scan_swift_screens(root: str, target: str) -> Vec<sekans.types.ScreenConfig> needs { std.sys.Fs } {
+    let found: Vec<(str, str, str, str)> = []
+    collect_swift_screen_files(root, root, 0u64, mut found)
+
+    let seen_paths: Set<str> = Set.new()
+    let unique: Vec<(str, str, str, str)> = []
+    for item in found {
+        if seen_paths.insert(item.0.clone()) {
+            unique.push(item.clone())
+        }
+    }
+    unique.sort_by { a, b => cmp_route_paths(a.0, b.0) }
+    if unique.len() > 60u64 {
+        unique.truncate(60u64)
+    }
+
+    let used_ids: Set<str> = Set.new()
+    let screens: Vec<sekans.types.ScreenConfig> = Vec.with_capacity(unique.len())
+    for item in unique {
+        let (path, title, group, rel_file) = item
+        let slug = sekans.util.slugify(title)
+        let base_id = if slug.is_empty() { "ekran" } else { slug }
+        let id = base_id.clone()
+        let n: u64 = 2u64
+        while !used_ids.insert(id.clone()) {
+            id = "$base_id-$n"
+            n += 1u64
+        }
+        screens.push(sekans.types.ScreenConfig {
+            id,
+            group: group.clone(),
+            title: title.clone(),
+            target: target.clone(),
+            path: path.clone(),
+            files: [rel_file.clone()],
+            checklist: ios_default_checklist(),
+            viewport: Option.Some("mobile"),
+        })
+    }
+    screens
+}
+
+priv fn build_ios_config(
+    project_root: str,
+    meta: SwiftProjectMeta,
+    ios_overrides: sekans.types.IosOverrides,
+) -> sekans.types.SekansConfig needs { std.sys.Fs } {
+    let folder_name = path_file_name(project_root) ?? "Sekans iOS Project"
+    let project_name = match meta.project_name {
+        .Some(n) => n.clone(),
+        .None => folder_name,
+    }
+    let bundle_id = match ios_overrides.bundle_id {
+        .Some(b) => Option.Some(b.clone()),
+        .None => meta.bundle_id.clone(),
+    }
+    let scheme = match ios_overrides.scheme {
+        .Some(s) => Option.Some(s.clone()),
+        .None => meta.scheme.clone(),
+    }
+    let udid = ios_overrides.udid.clone()
+
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    targets.insert(
+        "ios",
+        sekans.types.TargetConfig {
+            kind: sekans.types.TargetKind.Ios,
+            url: "",
+            label: Option.Some("iOS Simulator"),
+            udid,
+            bundle_id,
+            scheme,
+            xcode_project: meta.xcode_project.clone(),
+        },
+    )
+
+    let screens = scan_swift_screens(project_root, "ios")
+    if screens.is_empty() {
+        screens.push(sekans.types.ScreenConfig {
+            id: "home",
+            group: "General",
+            title: "Home",
+            target: "ios",
+            path: "/",
+            checklist: ios_default_checklist(),
+            viewport: Option.Some("mobile"),
+        })
+    }
+
+    sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig {
+            name: project_name,
+            root: ".",
+            state_file: Option.None,
+            capture_response_body: false,
+        },
+        agent: Option.None,
+        forgejo: Option.None,
+        targets,
+        screens,
+    }
+}
+
+priv fn build_discovered_config(
+    project_root: str,
+    url_override: Option<str>,
+    probe_ports: bool,
+    ios_overrides: sekans.types.IosOverrides,
+) -> sekans.types.SekansConfig needs { std.sys.Fs, std.sys.Net } {
+    let has_pkg_json = is_file(std.path.join(project_root, "package.json"))
+    let swift_meta = detect_swift_project(project_root)
+    let ios_forced = ios_overrides.any_set()
+
+    if (ios_forced && url_override.is_none())
+        || ios_overrides.enabled
+        || (swift_meta.is_some() && !has_pkg_json && url_override.is_none())
+    {
+        let meta = swift_meta ?? SwiftProjectMeta {}
+        return build_ios_config(project_root, meta, ios_overrides)
+    }
+
+    let (pkg_name, framework, script_port) = inspect_package_json(project_root)
+    let folder_name = path_file_name(project_root) ?? "Sekans Project"
+    let project_name = pkg_name ?? folder_name
+
+    let target_url = match url_override {
+        .Some(u) => normalize_url_override(u),
+        .None => {
+            let preferred_port = script_port ?? framework.default_port()
+            let chosen_port = if probe_ports {
+                probe_local_dev_port(preferred_port) ?? preferred_port
+            } else {
+                preferred_port
+            }
+            "http://127.0.0.1:$chosen_port"
+        },
+    }
+
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    targets.insert(
+        "app",
+        sekans.types.TargetConfig {
+            kind: sekans.types.TargetKind.Web,
+            url: target_url,
+            label: Option.Some("${framework.label()} (Local)"),
+        },
+    )
+
+    let screens = scan_project_screens(project_root, "app")
+    if screens.is_empty() {
+        screens.push(sekans.types.ScreenConfig {
+            id: "home",
+            group: "General",
+            title: "Home",
+            target: "app",
+            path: "/",
+            checklist: [
+                "Page loads with zero console or network errors",
+                "No horizontal overflow on desktop and mobile (390px)",
+            ],
+        })
+    }
+
+    sekans.types.SekansConfig {
+        project: sekans.types.ProjectConfig {
+            name: project_name,
+            root: ".",
+            state_file: Option.None,
+            capture_response_body: false,
+        },
+        agent: Option.None,
+        forgejo: Option.None,
+        targets,
+        screens,
+    }
+}
+
+pub fn discover_project(
+    cwd: str,
+    url_override: Option<str>,
+    ios_overrides: sekans.types.IosOverrides,
+) -> sekans.types.SekansConfig needs { std.sys.Fs, std.sys.Net } {
+    let project_root = std.sys.Fs.resolve(cwd) catch {
+        std.sys.IoError { .. } => std.path.normalize(cwd)
+    }
+    build_discovered_config(project_root, url_override, true, ios_overrides)
+}
+
+pub fn discover_project_resolved(
+    cwd: str,
+    url_override: Option<str>,
+    probe_ports: bool,
+    ios_overrides: sekans.types.IosOverrides,
+) -> sekans.types.ResolvedConfig needs { std.sys.Fs, std.sys.Net } fails { sekans.util.SekansError } {
+    let project_root = std.sys.Fs.resolve(cwd) catch {
+        std.sys.IoError { .. } => std.path.normalize(cwd)
+    }
+    let raw = build_discovered_config(project_root, url_override, probe_ports, ios_overrides)
+    let state_path = resolve_state_path(project_root, Option.None)?
+    sekans.types.ResolvedConfig {
+        raw,
+        config_path: std.path.join(project_root, "sekans.toml"),
+        project_root,
+        state_path,
+        is_ephemeral: true,
+        ephemeral_screen_ids: Set.new(),
+    }
+}
+
+// =========================================================================
+// Screen mutations & persistence helpers
+// =========================================================================
+
+pub fn save_persisted_config(cfg: sekans.types.ResolvedConfig) needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let to_save = cfg.raw.clone()
+    if !cfg.ephemeral_screen_ids.is_empty() {
+        let kept: Vec<sekans.types.ScreenConfig> = []
+        for s in to_save.screens {
+            if !cfg.ephemeral_screen_ids.contains(s.id) {
+                kept.push(s.clone())
+            }
+        }
+        to_save.screens = kept
+    }
+    let body = serialize_config_toml(to_save)
+    let raw_bytes = std.bytes.of_str(body)
+    sekans.util.write_atomic_file(cfg.config_path, raw_bytes.view_of())?
+}
+
+pub fn save_all_config(mut cfg: sekans.types.ResolvedConfig) needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let body = serialize_config_toml(cfg.raw)
+    let raw_bytes = std.bytes.of_str(body)
+    sekans.util.write_atomic_file(cfg.config_path, raw_bytes.view_of())?
+    cfg.ephemeral_screen_ids.clear()
+    cfg.is_ephemeral = false
+}
+
+priv fn has_screen_id(screens: Vec<sekans.types.ScreenConfig>, id: str) -> bool {
+    for s in screens {
+        if s.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn add_screen(
+    mut cfg: sekans.types.ResolvedConfig,
+    path: str,
+    title: Option<str>,
+    group: Option<str>,
+    target: Option<str>,
+    persist: bool,
+    launch_args: Vec<str>,
+) -> (sekans.types.ScreenConfig, bool) needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let trimmed_path = path.trim()
+    if trimmed_path.is_empty() {
+        fail sekans.util.err("Route path cannot be empty")
+    }
+
+    let resolved_target = match target {
+        .Some(t) if !t.trim().is_empty() => t.trim(),
+        _ => {
+            let keys: Vec<str> = []
+            for k in cfg.raw.targets.keys_view() {
+                keys.push(k.clone())
+            }
+            keys.sort()
+            if keys.is_empty() {
+                "app"
+            } else {
+                keys[0].clone()
+            }
+        },
+    }
+
+    let is_ios_target = match cfg.raw.targets.get_view(resolved_target) {
+        .Some(t) => t.kind == sekans.types.TargetKind.Ios,
+        .None => false,
+    }
+
+    let normalized_path = if !is_ios_target
+        && !trimmed_path.starts_with("/")
+        && !trimmed_path.contains("://")
+        && !trimmed_path.starts_with("-")
+    {
+        "/$trimmed_path"
+    } else {
+        trimmed_path
+    }
+
+    let resolved_title = match title {
+        .Some(t) if !t.trim().is_empty() => t.trim(),
+        _ => title_from_path(normalized_path),
+    }
+
+    let resolved_group = match group {
+        .Some(g) if !g.trim().is_empty() => g.trim(),
+        _ => group_from_path(normalized_path),
+    }
+
+    let slug = sekans.util.slugify(resolved_title)
+    let base_id = if slug.is_empty() { "screen" } else { slug }
+    let candidate = base_id.clone()
+    let suffix: u64 = 2u64
+    while has_screen_id(cfg.raw.screens, candidate) {
+        candidate = "$base_id-$suffix"
+        suffix += 1u64
+    }
+
+    let screen = sekans.types.ScreenConfig {
+        id: candidate,
+        group: resolved_group,
+        title: resolved_title,
+        target: resolved_target,
+        path: normalized_path,
+        launch_args: launch_args.clone(),
+    }
+
+    let staged = cfg.clone()
+    staged.raw.screens.push(screen.clone())
+    if persist {
+        let _ = staged.ephemeral_screen_ids.remove(screen.id)
+        staged.is_ephemeral = false
+        save_persisted_config(staged)?
+    } else {
+        let _ = staged.ephemeral_screen_ids.insert(screen.id.clone())
+    }
+    cfg = staged
+    (screen, cfg.is_ephemeral)
+}
+
+pub fn delete_screen(
+    mut cfg: sekans.types.ResolvedConfig,
+    screen_id: str,
+) -> bool needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let staged = cfg.clone()
+    let before = staged.raw.screens.len()
+    let kept: Vec<sekans.types.ScreenConfig> = []
+    for s in staged.raw.screens {
+        if s.id != screen_id {
+            kept.push(s.clone())
+        }
+    }
+    staged.raw.screens = kept
+    let was_ephemeral = staged.ephemeral_screen_ids.remove(screen_id)
+    let removed = staged.raw.screens.len() < before
+    if removed && !staged.is_ephemeral && !was_ephemeral {
+        save_persisted_config(staged)?
+    }
+    cfg = staged
+    removed
+}
+
+pub fn resolve_thumbnail_path(
+    cfg: sekans.types.ResolvedConfig,
+    screen_id: str,
+) -> Option<str> needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    for s in cfg.raw.screens {
+        if s.id == screen_id {
+            return match s.thumbnail {
+                .Some(rel) => Option.Some(sekans.util.safe_join(cfg.project_root, rel)?),
+                .None => Option.None,
+            }
+        }
+    }
+    Option.None
+}
