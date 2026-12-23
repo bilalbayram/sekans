@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" role="img" aria-label="Sekans">
+  <style>
+    .bg { fill: #09090B; }
+    .mark { fill: #FAFAFA; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #FAFAFA; }
+      .mark { fill: #09090B; }
+    }
+  </style>
+  <rect class="bg" width="36" height="36" rx="9" fill="#09090B"/>
+  <rect class="mark" x="18" y="8.8" width="13" height="13" rx="1.6" transform="rotate(45 18 8.8)" fill="#FAFAFA"/>
+</svg>
