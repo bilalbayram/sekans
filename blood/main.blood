@@ -1,8 +1,660 @@
 namespace sekans
 
+pub const VERSION: str = "0.4.0"
+
+@derive(std.Eq, std.Show)
+pub struct InitArgs {
+    pub url: Option<str> = Option.None,
+    pub ios: bool = false,
+    pub udid: Option<str> = Option.None,
+    pub bundle_id: Option<str> = Option.None,
+    pub scheme: Option<str> = Option.None,
+    pub output: str = "sekans.toml",
+    pub force: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct StudioArgs {
+    pub config: Option<str> = Option.None,
+    pub url: Option<str> = Option.None,
+    pub ios: bool = false,
+    pub udid: Option<str> = Option.None,
+    pub bundle_id: Option<str> = Option.None,
+    pub scheme: Option<str> = Option.None,
+    pub port: u16 = 7777u16,
+    pub trust: bool = false,
+    pub open: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub enum CliAction {
+    RunStudio { args: StudioArgs },
+    RunInit { args: InitArgs },
+    ShowHelp { is_init: bool },
+    ShowVersion,
+    ParseError { message: str },
+}
+
+pub fn root_help_text() -> str {
+    r#"Screen sequence reviewer, live React-Grab & native iOS Simulator studio, and bidirectional MCP workbench
+
+Usage: sekans [OPTIONS] [COMMAND]
+
+Commands:
+  init  Scan the current project and generate sekans.toml with discovered screens
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+  -c, --config <CONFIG>          Path to sekans.toml config (searches project directory or auto-discovers if omitted) [env: SEKANS_CONFIG]
+  -u, --url <URL>                Target app URL or port (zero-config mode, e.g. http://localhost:5173 or 3000) [env: SEKANS_URL]
+      --ios                      Force or auto-discover a native iOS Simulator / device target [env: SEKANS_IOS]
+      --udid <UDID>              iOS Simulator or physical device UDID [env: SEKANS_IOS_UDID]
+      --bundle-id <BUNDLE_ID>    iOS app Bundle ID (e.g. com.acme.app) [env: SEKANS_IOS_BUNDLE_ID]
+      --scheme <SCHEME>          iOS deep link URL scheme (e.g. myapp) [env: SEKANS_IOS_SCHEME]
+  -p, --port <PORT>              Studio UI port (default: 7777; pass 0 for an ephemeral free port) [env: SEKANS_PORT] [default: 7777]
+      --trust                    Trust project-configured outbound agent command and Forgejo export for this session
+      --open                     Automatically open Studio in the default browser on startup
+  -h, --help                     Print help
+  -V, --version                  Print version
+"#
+}
+
+pub fn init_help_text() -> str {
+    r#"Scan the current project and generate sekans.toml with discovered screens
+
+Usage: sekans init [OPTIONS]
+
+Options:
+  -u, --url <URL>              Target app URL or port (auto-detected if omitted)
+      --ios                    Discover as a native iOS / Swift project
+      --udid <UDID>            iOS Simulator or physical device UDID
+      --bundle-id <BUNDLE_ID>  iOS app Bundle ID
+      --scheme <SCHEME>        iOS deep link URL scheme
+  -o, --output <OUTPUT>        Output file path (default: ./sekans.toml) [default: sekans.toml]
+  -f, --force                  Overwrite an existing sekans.toml file
+  -h, --help                   Print help
+"#
+}
+
+priv fn parse_env_bool(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => {
+            let low = sekans.util.to_ascii_lower(v.trim())
+            low == "1" || low == "true" || low == "yes" || low == "on"
+        }
+        .None => false,
+    }
+}
+
+priv fn parse_u16_str(raw: str) -> Option<u16> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Option.None
+    }
+    let v = std.num.parse_u64(trimmed) catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v > 65535u64 {
+        return Option.None
+    }
+    Option.Some(v.to_u16())
+}
+
+priv fn split_long_opt(arg: str) -> (str, Option<str>) {
+    let eq = arg.find("=") catch { NotFound { .. } => return (arg.clone(), Option.None) }
+    (arg[0..eq].clone(), Option.Some(arg[(eq + 1u64)..arg.len()].clone()))
+}
+
+priv fn take_opt_val(args: Vec<str>, idx: u64, inline_val: Option<str>, flag_name: str) -> Result<(str, u64), str> {
+    match inline_val {
+        .Some(v) => Result.Ok((v.clone(), idx + 1u64)),
+        .None => {
+            if idx + 1u64 >= args.len() {
+                Result.Err("error: a value is required for '$flag_name' but none was supplied")
+            } else {
+                Result.Ok((args[idx + 1u64].clone(), idx + 2u64))
+            }
+        }
+    }
+}
+
+priv fn parse_init_args(args: Vec<str>, start_idx: u64) -> CliAction {
+    let out = InitArgs {}
+    loop (i: u64 = start_idx) {
+        if i >= args.len() {
+            break CliAction.RunInit { args: out }
+        }
+        let raw = args[i].clone()
+        if raw == "-h" || raw == "--help" {
+            break CliAction.ShowHelp { is_init: true }
+        }
+        let (flag, inline_val) = split_long_opt(raw)
+        if flag == "--ios" {
+            if inline_val.is_some() {
+                break CliAction.ParseError { message: "error: unexpected value for '--ios'" }
+            }
+            out.ios = true
+            continue(i + 1u64)
+        } else if flag == "-f" || flag == "--force" {
+            if inline_val.is_some() {
+                break CliAction.ParseError { message: "error: unexpected value for '--force'" }
+            }
+            out.force = true
+            continue(i + 1u64)
+        } else if flag == "-u" || flag == "--url" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    out.url = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--udid" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    out.udid = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--bundle-id" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    out.bundle_id = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--scheme" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    out.scheme = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "-o" || flag == "--output" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    out.output = pair.0
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else {
+            break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
+        }
+    }
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliAction needs { std.sys.Env } {
+    // Seed defaults from environment (used only for root studio command, never for `init`)
+    let studio = StudioArgs {
+        config: std.sys.Env.var("SEKANS_CONFIG"),
+        url: std.sys.Env.var("SEKANS_URL"),
+        ios: parse_env_bool(std.sys.Env.var("SEKANS_IOS")),
+        udid: std.sys.Env.var("SEKANS_IOS_UDID"),
+        bundle_id: std.sys.Env.var("SEKANS_IOS_BUNDLE_ID"),
+        scheme: std.sys.Env.var("SEKANS_IOS_SCHEME"),
+        port: 7777u16,
+        trust: false,
+        open: false,
+    }
+    let env_port_err: Option<str> = Option.None
+    if std.sys.Env.var("SEKANS_PORT") is .Some(raw_p) {
+        let trimmed = raw_p.trim()
+        if !trimmed.is_empty() {
+            match parse_u16_str(trimmed) {
+                .Some(p) => studio.port = p,
+                .None => env_port_err = Option.Some("error: invalid value '$raw_p' for 'SEKANS_PORT': invalid port number"),
+            }
+        }
+    }
+    let port_overridden = false
+
+    loop (i: u64 = 0u64) {
+        if i >= args.len() {
+            if !port_overridden {
+                if env_port_err is .Some(msg) {
+                    break CliAction.ParseError { message: msg.clone() }
+                }
+            }
+            break CliAction.RunStudio { args: studio }
+        }
+        let raw = args[i].clone()
+        if raw == "init" {
+            // `sekans init` parses only subcommand args (independent of root options/env)
+            break parse_init_args(args, i + 1u64)
+        }
+        if raw == "help" {
+            if i + 1u64 < args.len() && args[i + 1u64] == "init" {
+                break CliAction.ShowHelp { is_init: true }
+            }
+            break CliAction.ShowHelp { is_init: false }
+        }
+        if raw == "-h" || raw == "--help" {
+            break CliAction.ShowHelp { is_init: false }
+        }
+        if raw == "-V" || raw == "--version" {
+            break CliAction.ShowVersion
+        }
+        let (flag, inline_val) = split_long_opt(raw)
+        if flag == "--ios" {
+            if inline_val.is_some() {
+                break CliAction.ParseError { message: "error: unexpected value for '--ios'" }
+            }
+            studio.ios = true
+            continue(i + 1u64)
+        } else if flag == "--trust" {
+            if inline_val.is_some() {
+                break CliAction.ParseError { message: "error: unexpected value for '--trust'" }
+            }
+            studio.trust = true
+            continue(i + 1u64)
+        } else if flag == "--open" {
+            if inline_val.is_some() {
+                break CliAction.ParseError { message: "error: unexpected value for '--open'" }
+            }
+            studio.open = true
+            continue(i + 1u64)
+        } else if flag == "-c" || flag == "--config" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    studio.config = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "-u" || flag == "--url" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    studio.url = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--udid" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    studio.udid = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--bundle-id" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    studio.bundle_id = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "--scheme" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    studio.scheme = Option.Some(pair.0)
+                    continue(pair.1)
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else if flag == "-p" || flag == "--port" {
+            match take_opt_val(args, i, inline_val, flag) {
+                .Ok(pair) => {
+                    match parse_u16_str(pair.0) {
+                        .Some(p) => {
+                            studio.port = p
+                            port_overridden = true
+                            continue(pair.1)
+                        }
+                        .None => break CliAction.ParseError {
+                            message: "error: invalid value '${pair.0}' for '--port <PORT>': invalid digit or out of range (0..=65535)",
+                        },
+                    }
+                }
+                .Err(msg) => break CliAction.ParseError { message: msg },
+            }
+        } else {
+            break CliAction.ParseError { message: "error: unexpected argument '${args[i]}' found" }
+        }
+    }
+}
+
+priv fn println_out(line: str) needs { std.sys.Stdio } {
+    let s = "$line\n"
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(s).view_of()) catch { std.sys.IoError { .. } => () }
+}
+
+priv fn saturating_add_u16(a: u16, b: u16) -> u16 {
+    let sum = a.to_u64() + b.to_u64()
+    if sum > 65535u64 { 65535u16 } else { sum.to_u16() }
+}
+
+priv fn open_in_browser(url: str) needs { std.sys.Process } {
+    let prog: Option<str> = match std.os.target() {
+        std.os.Os.MacOs => Option.Some("open"),
+        std.os.Os.Linux => Option.Some("xdg-open"),
+        _ => Option.None,
+    }
+    if prog is .Some(bin) {
+        let cmd = std.sys.Command {
+            program: bin,
+            args: [url.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0u64,
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        }
+        let child_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+        match move child_res {
+            .Ok(child) => {
+                match std.sys.IoChild.detach(move child) {
+                    .Ok(_) => (),
+                    .Err(std.sys.IoDetachError { child: c, .. }) => {
+                        let _ = std.sys.IoChild.abort(move c)
+                    }
+                }
+            }
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn send_bound_proxy_or_close(ch: std.sync.Channel<sekans.proxy.BoundProxy>, move bound: sekans.proxy.BoundProxy) needs { std.sys.Net } {
+    match ch.try_send(move bound) {
+        .Ok(_) => (),
+        .Err(std.sync.SendError.Full { item }) => sekans.proxy.close_bound_proxy(move item),
+        .Err(std.sync.SendError.Closed { item }) => sekans.proxy.close_bound_proxy(move item),
+    }
+}
+
+priv fn run_proxy_worker(
+    ch: std.sync.Channel<sekans.proxy.BoundProxy>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Fs, std.tasks.Tasks } {
+    let recv_res: Result<sekans.proxy.BoundProxy, std.sync.ChannelClosed> = try ch.recv()
+    match move recv_res {
+        .Ok(bound) => sekans.proxy.serve_proxy_loop(move bound, stop),
+        .Err(_) => (),
+    }
+}
+
+priv struct IosTargetSummary {
+    name: str,
+    udid: Option<str>,
+    bundle_id: Option<str>,
+    scheme: Option<str>,
+}
+
+priv fn run_init(args: InitArgs, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } {
+    let overrides = sekans.types.IosOverrides {
+        enabled: args.ios,
+        udid: args.udid.clone(),
+        bundle_id: args.bundle_id.clone(),
+        scheme: args.scheme.clone(),
+    }
+    let res: Result<(str, sekans.types.SekansConfig), sekans.util.SekansError> =
+        try sekans.config.write_init_config(cwd, args.output, args.force, args.url, overrides)
+    match res {
+        .Err(sekans.util.SekansError { message }) => {
+            std.sys.Stdio.eprintln("Error: $message")
+            1u8
+        }
+        .Ok(pair) => {
+            let target_path = pair.0
+            let cfg = pair.1
+            println_out("")
+            println_out("  SEKANS INIT · ${cfg.project.name}")
+            println_out("  File    : $target_path")
+            let target_names: Vec<str> = []
+            for k in cfg.targets.keys_view() {
+                target_names.push(k.clone())
+            }
+            target_names.sort()
+            for name in target_names {
+                if cfg.targets.get_view(name) is .Some(t) {
+                    if t.kind == sekans.types.TargetKind.Ios {
+                        let bid = t.bundle_id.clone() ?? "-"
+                        let sch = t.scheme.clone() ?? "-"
+                        println_out("  Target  : $name [iOS] · Bundle: $bid · Scheme: $sch")
+                    } else {
+                        let safe_u = sekans.redact.sanitize_url(t.url)
+                        println_out("  Target  : $name → $safe_u")
+                    }
+                }
+            }
+            println_out("  Screens : ${std.text.show(cfg.screens.len())} discovered")
+            println_out("  Launch  : sekans --open")
+            println_out("")
+            0u8
+        }
+    }
+}
+
+priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    let overrides = sekans.types.IosOverrides {
+        enabled: args.ios,
+        udid: args.udid.clone(),
+        bundle_id: args.bundle_id.clone(),
+        scheme: args.scheme.clone(),
+    }
+    let cfg_res: Result<sekans.types.ResolvedConfig, sekans.util.SekansError> =
+        try sekans.config.load_or_discover(args.config, args.url, overrides, cwd)
+    let cfg = match cfg_res {
+        .Ok(c) => c,
+        .Err(sekans.util.SekansError { message }) => {
+            std.sys.Stdio.eprintln("Error: $message")
+            return 1u8
+        }
+    }
+    let state_res: Result<sekans.types.SekansState, sekans.util.SekansError> =
+        try sekans.state.load_state(cfg.state_path)
+    let saved_state = match state_res {
+        .Ok(s) => s,
+        .Err(sekans.util.SekansError { message }) => {
+            std.sys.Stdio.eprintln("Error: $message")
+            return 1u8
+        }
+    }
+
+    let studio_bind_res: Result<sekans.server.BoundStudio, sekans.util.SekansError> = try sekans.server.bind_studio(args.port)
+    let bound_studio = match move studio_bind_res {
+        .Ok(b) => b,
+        .Err(sekans.util.SekansError { message }) => {
+            std.sys.Stdio.eprintln("Error: $message")
+            return 1u8
+        }
+    }
+    let studio_port = bound_studio.port
+
+    // Sort target names and bind one reverse proxy per web target with nonblank URL
+    let target_names: Vec<str> = []
+    for k in cfg.raw.targets.keys_view() {
+        target_names.push(k.clone())
+    }
+    target_names.sort()
+
+    let next_port: u16 = if args.port == 0u16 {
+        0u16
+    } else {
+        saturating_add_u16(studio_port, 1u16)
+    }
+    let capture_response_body = cfg.raw.project.capture_response_body
+    let proxy_infos: Vec<sekans.types.ProxyInfo> = []
+    let proxy_ch: std.sync.Channel<sekans.proxy.BoundProxy> = std.sync.Channel.new(64u64)
+    let proxy_count: u64 = 0u64
+    let bind_failed: Option<str> = Option.None
+
+    for name in target_names {
+        if cfg.raw.targets.get_view(name) is .Some(target) {
+            if target.kind == sekans.types.TargetKind.Web && !target.url.trim().is_empty() {
+                let assigned: u16 = match target.proxy_port {
+                    .Some(p) => p,
+                    .None => {
+                        if next_port == 0u16 {
+                            0u16
+                        } else {
+                            let p = next_port
+                            next_port = saturating_add_u16(next_port, 1u16)
+                            p
+                        }
+                    }
+                }
+                let pcfg = sekans.proxy.ProxyConfig {
+                    target: name.clone(),
+                    upstream_url: target.url.clone(),
+                    studio_port,
+                    bind_port: assigned,
+                    capture_response_body,
+                }
+                let p_res: Result<sekans.proxy.BoundProxy, sekans.util.SekansError> = try sekans.proxy.bind_proxy(pcfg)
+                match move p_res {
+                    .Ok(bp) => {
+                        proxy_infos.push(bp.info.clone())
+                        send_bound_proxy_or_close(proxy_ch, move bp)
+                        proxy_count += 1u64
+                    }
+                    .Err(sekans.util.SekansError { message }) => {
+                        bind_failed = Option.Some(message)
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if bind_failed is .Some(msg) {
+        sekans.server.close_bound_studio(move bound_studio)
+        std.sync.Channel.close_drain(move proxy_ch) { move bp =>
+            sekans.proxy.close_bound_proxy(move bp)
+        }
+        std.sys.Stdio.eprintln("Error: $msg")
+        return 1u8
+    }
+
+    // Collect iOS target summaries and resolve UDIDs
+    let ios_summaries: Vec<IosTargetSummary> = []
+    for name in target_names {
+        if cfg.raw.targets.get_view(name) is .Some(target) {
+            if target.kind == sekans.types.TargetKind.Ios {
+                let resolved_udid = sekans.ios.resolve_udid(target.udid.clone(), Option.None)
+                ios_summaries.push(IosTargetSummary {
+                    name: name.clone(),
+                    udid: resolved_udid,
+                    bundle_id: target.bundle_id.clone(),
+                    scheme: target.scheme.clone(),
+                })
+            }
+        }
+    }
+
+    let agent_status = sekans.agent.resolve_dispatch_status(cfg, args.trust)
+    let project_name = cfg.raw.project.name.clone()
+    let screen_count = cfg.raw.screens.len()
+    let is_ephemeral = cfg.is_ephemeral
+    let config_display = cfg.config_path.clone()
+
+    let core = sekans.runtime.AppCore.new(move cfg, move saved_state, proxy_infos.clone(), studio_port, args.trust)
+    let shared_core = Shared.new_mutex(move core)
+    defer Shared.release_mutex(move shared_core)
+
+    // Print startup banner matching Rust binary
+    let studio_url = "http://127.0.0.1:${std.text.show(studio_port)}"
+    println_out("")
+    println_out("  SEKANS v$VERSION · $project_name (${std.text.show(screen_count)} screens)")
+    if is_ephemeral {
+        println_out("  Source  : Zero-config auto-discovery (saveable to $config_display)")
+    } else {
+        println_out("  Source  : $config_display")
+    }
+    for pi in proxy_infos {
+        let safe_upstream = sekans.redact.sanitize_url(pi.upstream_url)
+        println_out("  Proxy   : ${pi.target} → ${pi.proxy_url} ⇒ $safe_upstream (HTTP + WS/HMR + SSE)")
+    }
+    let axe_label = if sekans.ios.find_axe_binary().is_some() {
+        "ready"
+    } else {
+        "missing (brew install cameroncooke/axe/axe)"
+    }
+    for item in ios_summaries {
+        let u = item.udid.clone() ?? "auto (waiting for booted simulator)"
+        let b = item.bundle_id.clone() ?? "-"
+        let s = item.scheme.clone() ?? "-"
+        println_out("  iOS     : ${item.name} · UDID: $u · Bundle: $b · Scheme: $s · AXe: $axe_label")
+    }
+    println_out("  Studio  : $studio_url")
+    println_out("  MCP     : $studio_url/mcp")
+    if agent_status.available {
+        println_out("  Agent   : ${agent_status.label} dispatch + Streamable HTTP MCP ready")
+    } else {
+        println_out("  Agent   : Streamable HTTP MCP ready (open Studio → Agent tab to connect any agent)")
+    }
+    println_out("")
+
+    if args.open {
+        open_in_browser(studio_url)
+    }
+
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let proxy_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _i in 0..proxy_count {
+            let t = fork { run_proxy_worker(proxy_ch, stop) }
+            std.Vec.push_linear(mut proxy_tasks, move t)
+        }
+        sekans.server.serve_studio_loop(move bound_studio, shared_core, stop)
+        stop.store(true, .Release)
+        std.Vec.drain_with(move proxy_tasks) { move t =>
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    std.sync.Channel.close_drain(move proxy_ch) { move bp =>
+        sekans.proxy.close_bound_proxy(move bp)
+    }
+    0u8
+}
+
+pub fn run_with_args(args: Vec<str>, cwd: str) -> u8 needs { std.sys.Host, http.Client, std.tasks.Tasks } {
+    match parse_cli(args) {
+        CliAction.ShowVersion => {
+            println_out("sekans $VERSION")
+            0u8
+        }
+        CliAction.ShowHelp { is_init } => {
+            if is_init {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str(init_help_text()).view_of()) catch { std.sys.IoError { .. } => () }
+            } else {
+                let _ = std.sys.Stdio.write_out(std.bytes.of_str(root_help_text()).view_of()) catch { std.sys.IoError { .. } => () }
+            }
+            0u8
+        }
+        CliAction.ParseError { message } => {
+            std.sys.Stdio.eprintln(message)
+            2u8
+        }
+        CliAction.RunInit { args: init_args } => run_init(init_args, cwd),
+        CliAction.RunStudio { args: studio_args } => run_studio(studio_args, cwd),
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let _ = std.sys.Stdio.write_out("sekans (blood experimental)\n") catch { std.sys.IoError { .. } => () }
-        0u8
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let cwd = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "." }
+        let args = std.os.args()
+        run_with_args(args, cwd)
     }
 }

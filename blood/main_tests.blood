@@ -1,0 +1,85 @@
+namespace sekans
+
+test "parse_cli handles version, help, and invalid arguments with exact exit semantics" {
+    provide { std.sys.Env.Test } {
+        assert parse_cli(["--version"]) == CliAction.ShowVersion
+        assert parse_cli(["-V"]) == CliAction.ShowVersion
+        assert parse_cli(["--help"]) == CliAction.ShowHelp { is_init: false }
+        assert parse_cli(["init", "--help"]) == CliAction.ShowHelp { is_init: true }
+        assert parse_cli(["help", "init"]) == CliAction.ShowHelp { is_init: true }
+
+        let bad_port = parse_cli(["--port", "99999"])
+        assert bad_port is CliAction.ParseError { .. }
+
+        let unknown = parse_cli(["--nope"])
+        assert unknown is CliAction.ParseError { .. }
+    }
+}
+
+test "parse_cli honors SEKANS_* env vars for studio but isolates init subcommand" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("SEKANS_URL", "http://127.0.0.1:4173")
+        std.sys.Env.TestControl.set("SEKANS_PORT", "8888")
+        std.sys.Env.TestControl.set("SEKANS_IOS", "true")
+        std.sys.Env.TestControl.set("SEKANS_IOS_BUNDLE_ID", "com.env.app")
+
+        let st = parse_cli(["--trust", "--open"])
+        assert st == CliAction.RunStudio {
+            args: StudioArgs {
+                url: Option.Some("http://127.0.0.1:4173"),
+                ios: true,
+                bundle_id: Option.Some("com.env.app"),
+                port: 8888u16,
+                trust: true,
+                open: true,
+            },
+        }
+
+        // CLI overrides env
+        let ov = parse_cli(["-p", "0", "-u", "3000"])
+        assert ov == CliAction.RunStudio {
+            args: StudioArgs {
+                url: Option.Some("3000"),
+                ios: true,
+                bundle_id: Option.Some("com.env.app"),
+                port: 0u16,
+            },
+        }
+
+        // `init` must NOT inherit env vars or root flags
+        let init_act = parse_cli(["init", "-o", "custom.toml", "--force"])
+        assert init_act == CliAction.RunInit {
+            args: InitArgs {
+                output: "custom.toml",
+                force: true,
+            },
+        }
+    }
+}
+
+test "run_with_args init creates sekans.toml and refuses overwrite without --force" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-main-init-")?
+        defer std.r#test.TempDir.close(move tmp) catch { std.sys.IoError { .. } => () }
+        let dir = tmp.path().clone()
+        std.sys.write_text(std.path.join(dir, "package.json"), "{\"name\":\"demo-app\",\"dependencies\":{\"vite\":\"^5.0.0\"}}")?
+
+        let rc1 = run_with_args(["init", "-u", "5173"], dir)
+        assert rc1 == 0u8
+        assert std.sys.Fs.exists(std.path.join(dir, "sekans.toml"))?
+
+        // Without --force must return exit code 1
+        let rc2 = run_with_args(["init", "-u", "5173"], dir)
+        assert rc2 == 1u8
+
+        // With --force succeeds with exit code 0
+        let rc3 = run_with_args(["init", "-u", "5174", "--force"], dir)
+        assert rc3 == 0u8
+        let written = std.sys.Fs.read_text(std.path.join(dir, "sekans.toml"))?
+        assert written.contains("http://127.0.0.1:5174")
+
+        // Invalid port returns exit code 2
+        let rc4 = run_with_args(["--port", "abc"], dir)
+        assert rc4 == 2u8
+    }
+}

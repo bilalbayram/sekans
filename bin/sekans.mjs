@@ -25,6 +25,9 @@ function resolveBinary() {
   if (isValidCandidate(process.env.SEKANS_BIN)) {
     return process.env.SEKANS_BIN;
   }
+  const bloodBin = join(pkgRoot, "blood", `sekans${ext}`);
+  if (isValidCandidate(bloodBin)) return bloodBin;
+
   const releaseBin = join(pkgRoot, "target", "release", `sekans${ext}`);
   if (isValidCandidate(releaseBin)) return releaseBin;
 
