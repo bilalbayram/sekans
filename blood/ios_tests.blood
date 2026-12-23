@@ -1,0 +1,902 @@
+namespace sekans.ios
+
+priv fn find_node_by_id(nodes: Vec<sekans.types.AxNode>, target_id: str) -> Option<sekans.types.AxNode> {
+    for n in nodes {
+        if n.id == Option.Some(target_id.clone()) {
+            return Option.Some(n.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn find_prop(props: Vec<(str, str)>, key: str) -> Option<str> {
+    for p in props {
+        if p.0 == key {
+            return Option.Some(p.1.clone())
+        }
+    }
+    Option.None
+}
+
+priv fn push_u32_be(mut dst: std.bytes.Bytes, v: u32) {
+    dst.push_u32_be(v)
+}
+
+// 1. Rust test: parses_ax_tree_enriches_source_map_and_hit_tests_smallest_area
+test "parses AX tree enriches source map suppresses editable values and hit-tests smallest area" {
+    let raw = """
+[
+  {
+    "AXRole": "AXApplication",
+    "AXLabel": "DemoApp",
+    "frame": { "x": 0, "y": 0, "width": 393, "height": 852 },
+    "children": [
+      {
+        "AXRole": "AXGroup",
+        "frame": { "x": 16, "y": 100, "width": 361, "height": 120 },
+        "children": [
+          {
+            "AXRole": "AXButton",
+            "AXUniqueId": "checkout.payBtn",
+            "AXLabel": "Ödeme Yap",
+            "frame": { "x": 24, "y": 140, "width": 345, "height": 48 }
+          },
+          {
+            "AXRole": "AXStaticText",
+            "AXUniqueId": "checkout.payLabel",
+            "AXLabel": "Ödeme Yap",
+            "frame": { "x": 120, "y": 152, "width": 120, "height": 24 }
+          },
+          {
+            "AXRole": "AXSecureTextField",
+            "AXUniqueId": "checkout.cvv",
+            "AXLabel": "CVV",
+            "AXValue": "942",
+            "frame": { "x": 24, "y": 195, "width": 120, "height": 32 }
+          },
+          {
+            "AXRole": "AXStaticText",
+            "AXLabel": "https://alice:PRIVATE@service.test/login?code=PRIVATE token=PRIVATE",
+            "frame": { "x": 24, "y": 235, "width": 200, "height": 20 }
+          }
+        ]
+      }
+    ]
+  }
+]
+"""
+    let source_map: Map<str, sekans.types.SourceMapEntry> = Map.new()
+    source_map.insert(
+        "checkout.payBtn",
+        sekans.types.SourceMapEntry {
+            view_name: "PayButton",
+            file: "Features/Checkout/PayButton.swift",
+            line: 42u64,
+            props: [
+                ("style", "primary"),
+                ("password", "PRIVATE"),
+                ("token", "PRIVATE"),
+                ("apiKey", "PRIVATE"),
+                ("sessionId", "PRIVATE"),
+            ],
+        },
+    )
+
+    let nodes = parse_ax_tree(raw, source_map)?
+    assert nodes.len() == 6u64
+
+    // Editable/secure AX values must be suppressed
+    let .Some(cvv) = find_node_by_id(nodes, "checkout.cvv") else { assert false; return }
+    assert cvv.value.is_none()
+
+    // Full-redaction check when full redaction engine is wired in
+    if sekans.redact.redact_text("token=PRIVATE") != "token=PRIVATE" {
+        let secret_node = nodes[5].clone()
+        let lbl = secret_node.label ?? ""
+        assert !lbl.contains("PRIVATE")
+        assert !secret_node.path.contains("PRIVATE")
+    }
+
+    let .Some(btn) = find_node_by_id(nodes, "checkout.payBtn") else { assert false; return }
+    assert btn.source_location == Option.Some("Features/Checkout/PayButton.swift:42")
+    assert btn.component_stack == Option.Some("<PayButton>")
+    let props_str = btn.component_props ?? ""
+    assert props_str.contains("password=\"[REDACTED]\"")
+    assert props_str.contains("token=\"[REDACTED]\"")
+    assert props_str.contains("style=\"primary\"")
+    if sekans.redact.is_sensitive_field_key("apiKey") {
+        assert props_str.contains("apiKey=\"[REDACTED]\"")
+        assert props_str.contains("sessionId=\"[REDACTED]\"")
+    }
+    assert btn.path.contains("AXButton#checkout.payBtn")
+
+    // Nested frame + AXChildren alias support
+    let nested_raw = """
+{
+  "data": {
+    "tree": {
+      "type": "Window",
+      "AXFrame": { "origin": { "x": 10, "y": 20 }, "size": { "width": 300, "height": 500 } },
+      "AXChildren": [
+        { "role": "StaticText", "id": "leaf", "title": "Hello", "AXValue": 42, "frame": { "X": 10, "Y": 20, "Width": 300, "Height": 500 } }
+      ]
+    }
+  }
+}
+"""
+    let nested_nodes = parse_ax_tree(nested_raw, Map.new())?
+    assert nested_nodes.len() == 2u64
+    assert nested_nodes[0].frame == sekans.types.AxFrame { x: 10.0, y: 20.0, width: 300.0, height: 500.0 }
+    assert nested_nodes[1].value == Option.Some("42")
+    // Same area -> deeper node wins tie-breaker!
+    let .Some(tie_hit) = hit_test_nodes(nested_nodes, 50.0, 50.0) else { assert false; return }
+    assert tie_hit.id == Option.Some("leaf")
+
+    // Point inside both button and inner text -> smallest area wins (StaticText)
+    let .Some(hit_text) = hit_test_nodes(nodes, 150.0, 160.0) else { assert false; return }
+    assert hit_text.id == Option.Some("checkout.payLabel")
+
+    // Point inside button but outside text -> PayButton wins
+    let .Some(hit_btn) = hit_test_nodes(nodes, 40.0, 160.0) else { assert false; return }
+    assert hit_btn.id == Option.Some("checkout.payBtn")
+
+    // Point outside all frames -> None for hit_test_nodes, last node for fallback helper
+    assert hit_test_nodes(nodes, 999.0, 999.0).is_none()
+    let .Some(fallback) = hit_test_nodes_with_fallback(nodes, 999.0, 999.0) else { assert false; return }
+    assert fallback.role == "AXStaticText"
+}
+
+// 1b. Rust server test: sanitize_source_entry_preserves_colliding_sanitized_keys_deterministically
+test "sanitize_source_map_entry caps 16 props redacts secrets and disambiguates colliding keys" {
+    // 64-char truncation collisions work identically with Wave 0 stub and full redact engine
+    let prefix = "prop_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 64 chars
+    assert prefix.len() == 64u64
+    let entry = sekans.types.SourceMapEntry {
+        view_name: "DemoView",
+        file: "DemoView.swift",
+        line: 10u64,
+        props: [
+            ("${prefix}A", "first"),
+            ("${prefix}B", "second"),
+            ("${prefix}C", "third"),
+            ("password", "PRIVATE"),
+            ("normal", "ok"),
+        ],
+    }
+    let sanitized = sanitize_source_map_entry(entry)
+    assert sanitized.props.len() == 5u64
+    assert find_prop(sanitized.props, prefix) == Option.Some("first")
+    let trunc60 = sekans.util.take_chars(prefix, 60u64)
+    assert find_prop(sanitized.props, "$trunc60 [2]") == Option.Some("second")
+    assert find_prop(sanitized.props, "$trunc60 [3]") == Option.Some("third")
+    assert find_prop(sanitized.props, "password") == Option.Some("[REDACTED]")
+    assert find_prop(sanitized.props, "normal") == Option.Some("ok")
+
+    // Verify 16-prop cap
+    let many_props: Vec<(str, str)> = []
+    for i in 0..25u64 {
+        many_props.push(("k_$i", "v_$i"))
+    }
+    let capped = sanitize_source_map_entry(sekans.types.SourceMapEntry {
+        view_name: "BigView",
+        file: "Big.swift",
+        line: 1u64,
+        props: many_props,
+    })
+    assert capped.props.len() == 16u64
+
+    // Full URL redaction key collision check when full redact engine is active
+    if sekans.redact.redact_text("https://h/p?code=PRIVATE") == "https://h/p" {
+        let url_entry = sekans.types.SourceMapEntry {
+            view_name: "DemoView",
+            file: "DemoView.swift",
+            line: 10u64,
+            props: [
+                ("https://h/p?code=PRIVATE", "first"),
+                ("https://h/p", "second"),
+                ("api key", "PRIVATE"),
+            ],
+        }
+        let s2 = sanitize_source_map_entry(url_entry)
+        assert s2.props.len() == 3u64
+        assert find_prop(s2.props, "https://h/p") == Option.Some("second")
+        assert find_prop(s2.props, "https://h/p [2]") == Option.Some("first")
+        assert find_prop(s2.props, "api key") == Option.Some("[REDACTED]")
+    }
+}
+
+// 2. Rust test: validates_input_actions_and_rejects_invalid_values
+test "validates input actions coordinates durations buttons keys and validators" {
+    let udid = "A1B2C3D4-E5F6-7890-ABCD-EF1234567890"
+
+    let ok_tap = input_action_to_axe_args(udid, IosInputAction.Tap { x: 196.5, y: 420.0 })?
+    assert ok_tap.args[0] == "tap"
+    assert ok_tap.args[2] == "196.5"
+    assert ok_tap.args[4] == "420.0"
+    assert ok_tap.breadcrumb == "tap (197, 420)" || ok_tap.breadcrumb == "tap (196, 420)"
+
+    // JSON parsing & validation for swipe/drag defaults and duration clamping
+    let swipe = parse_and_validate_input_action("{\"action\":\"swipe\",\"start_x\":10,\"start_y\":20,\"end_x\":100,\"end_y\":200}")?
+    let swipe_cmd = input_action_to_axe_args(udid, swipe)?
+    assert swipe_cmd.args[0] == "swipe"
+    assert swipe_cmd.args[10] == "0.35"
+
+    let drag = parse_and_validate_input_action("{\"action\":\"drag\",\"start_x\":10,\"start_y\":20,\"end_x\":100,\"end_y\":200,\"duration\":99.0}")?
+    let drag_cmd = input_action_to_axe_args(udid, drag)?
+    assert drag_cmd.args[0] == "drag"
+    assert drag_cmd.args[10] == "5.00"
+
+    // NaN / Inf / out-of-bounds rejected
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Tap { x: nan, y: 10.0 })?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Tap { x: inf, y: 10.0 })?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Tap { x: -1.0, y: 10.0 })?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Tap { x: 5001.0, y: 10.0 })?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Swipe { start_x: 0.0, start_y: 0.0, end_x: 10.0, end_y: 10.0, duration: Option.Some(0.0) })?; false } catch { sekans.util.SekansError { .. } => true })
+
+    // Invalid button rejected; valid button accepted
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Button { name: "power; rm -rf /" })?; false } catch { sekans.util.SekansError { .. } => true })
+    let ok_btn = input_action_to_axe_args(udid, IosInputAction.Button { name: " HOME " })?
+    assert ok_btn.args == ["button", "home", "--udid", udid.clone()]
+    assert ok_btn.breadcrumb == "button home"
+
+    // Type passes text over stdin and breadcrumb logs char count only (never content!)
+    let ok_type = input_action_to_axe_args(udid, IosInputAction.Type { text: "--help" })?
+    assert ok_type.args == ["type", "--stdin", "--udid", udid.clone()]
+    assert ok_type.stdin_payload == Option.Some("--help")
+    assert ok_type.breadcrumb == "type (6 chars, redacted)"
+    assert !ok_type.breadcrumb.contains("--help")
+    assert (try { let _ = input_action_to_axe_args(udid, IosInputAction.Type { text: "" })?; false } catch { sekans.util.SekansError { .. } => true })
+
+    // Key action
+    let ok_key = input_action_to_axe_args(udid, IosInputAction.Key { keycode: 40u8 })?
+    assert ok_key.args == ["key", "40", "--udid", udid.clone()]
+    assert ok_key.breadcrumb == "key 40"
+
+    // Validators: UDID, bundle ID, deep link
+    assert is_valid_udid(udid)
+    assert !is_valid_udid("--flag")
+    assert !is_valid_udid("abc def")
+    assert is_valid_bundle_id("com.acme.demo_app-1")
+    assert !is_valid_bundle_id("-bad.bundle")
+    assert !is_valid_bundle_id("com.acme bad")
+    assert is_valid_deep_link("myapp://checkout/123?tab=pay")
+    assert !is_valid_deep_link("myapp://bad space")
+    assert !is_valid_deep_link("123bad://host")
+    assert !is_valid_deep_link("/relative/path")
+
+    // All 12 Dynamic Type values accepted, invalid rejected
+    for i in 0..12u64 {
+        validate_ios_settings(Option.Some("dark"), Option.Some(VALID_TEXT_SIZES[i]), Option.Some("screenshot"))?
+    }
+    assert (try { validate_ios_settings(Option.Some("sepia"), Option.None, Option.None)?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { validate_ios_settings(Option.None, Option.Some("giant"), Option.None)?; false } catch { sekans.util.SekansError { .. } => true })
+    assert (try { validate_ios_settings(Option.None, Option.None, Option.Some("custom"))?; false } catch { sekans.util.SekansError { .. } => true })
+}
+
+// 3. Rust test: raw_mjpeg_frame_parser_and_oom_guard
+test "raw MJPEG frame parser formats chunks clamps params and guards against zero and OOM sizes" {
+    let f1: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 74u8, 80u8, 69u8, 71u8, 49u8, 0xffu8, 0xd9u8]
+    let f2: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8, 0xe0u8, 74u8, 80u8, 69u8, 71u8, 50u8, 50u8, 0xffu8, 0xd9u8]
+    let wire = std.bytes.Bytes.new()
+    push_u32_be(mut wire, f1.len().to_u32())
+    wire.push_bytes(f1.view_of())
+    push_u32_be(mut wire, f2.len().to_u32())
+    wire.push_bytes(f2.view_of())
+
+    let reader = RawFrameReader.new()
+    let frames = reader.feed(wire.view_of())?
+    assert frames.len() == 2u64
+    assert frames[0] == f1
+    assert frames[1] == f2
+    reader.finish_eof()?
+
+    let chunk = build_mjpeg_chunk(frames[0].view_of())
+    let chunk_prefix = std.bytes.of_str("--sekansframe\r\nContent-Type: image/jpeg\r\nContent-Length: 11\r\n\r\n")
+    assert chunk.len() == chunk_prefix.len() + f1.len() + 2u64
+    for i in 0..chunk_prefix.len() {
+        assert chunk[i] == chunk_prefix[i]
+    }
+    assert chunk[chunk.len() - 2u64] == 13u8
+    assert chunk[chunk.len() - 1u64] == 10u8
+
+    // Stream parameter clamping
+    let p_def = clamp_stream_params(Option.None, Option.None, Option.None)
+    assert p_def == StreamParams { fps: 20u8, quality: 75u8, scale: 0.50 }
+    let p_clamp = clamp_stream_params(Option.Some(99u8), Option.Some(0u8), Option.Some(5.0))
+    assert p_clamp == StreamParams { fps: 30u8, quality: 1u8, scale: 1.0 }
+    let p_low = clamp_stream_params(Option.Some(0u8), Option.Some(255u8), Option.Some(0.01))
+    assert p_low == StreamParams { fps: 1u8, quality: 100u8, scale: 0.1 }
+
+    // Zero-length frame rejected
+    let zero_hdr = std.bytes.Bytes.new()
+    push_u32_be(mut zero_hdr, 0u32)
+    let zero_rejected = try {
+        let r0 = RawFrameReader.new()
+        let _ = r0.feed(zero_hdr.view_of())?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert zero_rejected
+
+    // Oversized (> 20 MiB) frame rejected BEFORE allocating payload buffer!
+    let huge_hdr = std.bytes.Bytes.new()
+    push_u32_be(mut huge_hdr, (MAX_MJPEG_FRAME_BYTES + 1u64).to_u32())
+    let huge_rejected = try {
+        let rh = RawFrameReader.new()
+        let _ = rh.feed(huge_hdr.view_of())?
+        false
+    } catch {
+        sekans.util.SekansError { .. } => true
+    }
+    assert huge_rejected
+}
+
+// 4. Rust test: raw_frame_reader_is_cancel_safe_across_timeout_boundaries
+test "RawFrameReader preserves partial header and payload across timeout boundaries" {
+    let frame = std.bytes.of_str("CANCEL_SAFE_JPEG_PAYLOAD_DATA")
+    let hdr = std.bytes.Bytes.new()
+    push_u32_be(mut hdr, frame.len().to_u32())
+    let hdr_bytes = std.bytes.Bytes.into_vec(move hdr)
+
+    let reader = RawFrameReader.new()
+
+    // 1. Only 2 of 4 header bytes arrive before timeout boundary
+    let out1 = reader.feed(hdr_bytes.view_of()[0..2])?
+    assert out1.is_empty()
+    assert reader.header_bytes_buffered() == 2u64
+    // Truncated EOF right now must fail
+    let eof_mid_hdr = try { reader.finish_eof()?; false } catch { sekans.util.SekansError { .. } => true }
+    assert eof_mid_hdr
+
+    // 2. Remaining 2 header bytes + first half of payload arrive before second timeout boundary
+    let mid = frame.len() / 2u64
+    let chunk2 = std.bytes.Bytes.new()
+    chunk2.push_bytes(hdr_bytes.view_of()[2..4])
+    chunk2.push_bytes(frame.view_of()[0..mid])
+    let out2 = reader.feed(chunk2.view_of())?
+    assert out2.is_empty()
+    assert reader.header_bytes_buffered() == 0u64
+    assert reader.payload_bytes_buffered() == mid
+    let eof_mid_body = try { reader.finish_eof()?; false } catch { sekans.util.SekansError { .. } => true }
+    assert eof_mid_body
+
+    // 3. Remaining payload bytes arrive -> exact intact frame recovered!
+    let out3 = reader.feed(frame.view_of()[mid..frame.len()])?
+    assert out3.len() == 1u64
+    assert out3[0] == frame
+
+    // 4. Clean EOF afterwards
+    assert reader.is_idle()
+    reader.finish_eof()?
+}
+
+// 5. Rust test: parses_simctl_ndjson_log_lines_and_device_preference
+test "parses simctl NDJSON log lines filters by bundle ID and prefers iOS simulator over watchOS" {
+    let err_line = """
+{"timestamp":"2026-12-19 15:00:00.000+0300","messageType":"Error","subsystem":"com.acme.demo","category":"network","eventMessage":"Request failed with 500"}
+"""
+    let .Some(parsed) = parse_simctl_log_line(err_line, Option.None) else { assert false; return }
+    assert parsed.kind == "ios_error"
+    assert parsed.message == "Request failed with 500"
+    assert parsed.source == Option.Some("com.acme.demo · network")
+    assert parsed.timestamp == "2026-12-19 15:00:00.000+0300"
+
+    // Bundle ID filter: matching subsystem passes, unrelated subsystem rejected
+    assert parse_simctl_log_line(err_line, Option.Some("com.acme.demo")).is_some()
+    assert parse_simctl_log_line(err_line, Option.Some("com.other.app")).is_none()
+
+    // Fault with processImagePath match
+    let fault_line = """
+{"messageType":"Fault","processImagePath":"/App/DemoApp","eventMessage":"Fatal crash"}
+"""
+    let .Some(fault_parsed) = parse_simctl_log_line(fault_line, Option.Some("com.acme.demoapp")) else { assert false; return }
+    assert fault_parsed.kind == "ios_fault"
+    assert fault_parsed.source == Option.Some("DemoApp")
+
+    // Info lines ignored
+    let info_line = """
+{"messageType":"Info","eventMessage":"ignored"}
+"""
+    assert parse_simctl_log_line(info_line, Option.None).is_none()
+
+    // Full redaction assertion when full redact engine is active
+    let secret_line = """
+{"messageType":"Error","subsystem":"com.acme.demo","eventMessage":"{\\"password\\":\\"sensitive\\"} https://example.test/login?code=exposed Bearer simsecret99"}
+"""
+    let .Some(parsed_secret) = parse_simctl_log_line(secret_line, Option.None) else { assert false; return }
+    if sekans.redact.redact_text("Bearer simsecret99") != "Bearer simsecret99" {
+        assert !parsed_secret.message.contains("sensitive")
+        assert !parsed_secret.message.contains("code=exposed")
+        assert !parsed_secret.message.contains("simsecret99")
+        assert parsed_secret.message.contains("[REDACTED]")
+    }
+
+    let devices: Vec<sekans.types.IosDevice> = [
+        sekans.types.IosDevice {
+            udid: "WATCH-1",
+            name: "Apple Watch Series 10",
+            state: "Booted",
+            runtime: "watchOS 11",
+            platform: "watchOS",
+            is_physical: false,
+        },
+        sekans.types.IosDevice {
+            udid: "IPHONE-PHYS",
+            name: "Desk iPhone 16",
+            state: "Ready",
+            runtime: "iOS 18.2",
+            platform: "iOS",
+            is_physical: true,
+        },
+        sekans.types.IosDevice {
+            udid: "IPHONE-1",
+            name: "iPhone 16 Pro",
+            state: "Booted",
+            runtime: "iOS 18.2",
+            platform: "iOS",
+            is_physical: false,
+        },
+    ]
+    // Simulator preferred over physical device of same platform, iOS over watchOS
+    assert pick_preferred_device(devices) == Option.Some("IPHONE-1")
+    assert build_log_predicate("com.acme.demoapp")? == "subsystem == \"com.acme.demoapp\" OR process ==[c] \"demoapp\""
+}
+
+// 6. Rust test: parses_axe_v2_data_result_envelopes_for_simulators_devices_displays_and_settings
+test "parses AXe v2 data.result envelopes simctl JSON displays settings and rejects didError" {
+    let sims_json = """
+{
+    "command": "list-simulators",
+    "data": {
+        "result": {
+            "simulators": [
+                { "udid": "SIM-BOOTED-1", "name": "iPhone 16 Pro", "state": "Booted", "runtime": "iOS 18.2" },
+                { "udid": "SIM-OFF-2", "name": "iPhone 15", "state": "Shutdown", "runtime": "iOS 17.5" }
+            ]
+        }
+    },
+    "didError": false,
+    "schema": "axe.output.command-result",
+    "schemaVersion": "1"
+}
+"""
+    let sims = parse_axe_simulators_json(sims_json)
+    assert sims.len() == 2u64
+    assert sims[0].udid == "SIM-BOOTED-1"
+    assert is_device_booted(sims[0])
+    assert !is_device_booted(sims[1])
+
+    let phys_json = """
+{
+    "command": "list-devices",
+    "data": {
+        "result": {
+            "devices": [
+                {
+                    "udid": "PHYS-DISCONNECTED",
+                    "name": "Offline iPhone",
+                    "osVersion": "iOS 18.2",
+                    "checks": [
+                        { "id": "deviceNotConnected", "status": "unchecked" },
+                        { "id": "developerMode", "status": "unchecked" }
+                    ]
+                },
+                {
+                    "udid": "PHYS-READY",
+                    "name": "Desk iPhone 16",
+                    "osVersion": "iOS 18.2",
+                    "checks": [
+                        { "id": "deviceNotConnected", "status": "ready" },
+                        { "id": "developerMode", "status": "ready" }
+                    ]
+                },
+                {
+                    "udid": "PHYS-UNREADY",
+                    "name": "Locked iPad",
+                    "osVersion": "iPadOS 18.2",
+                    "checks": [
+                        { "id": "deviceNotConnected", "status": "ready" },
+                        { "id": "developerMode", "status": "failed" }
+                    ]
+                }
+            ]
+        }
+    },
+    "didError": false
+}
+"""
+    let phys = parse_axe_devices_json(phys_json)
+    assert phys.len() == 3u64
+    assert phys[0].state == "Disconnected"
+    assert !is_device_booted(phys[0])
+    assert phys[1].state == "Ready"
+    assert is_device_booted(phys[1])
+    assert phys[2].state == "Unready"
+    assert !is_device_booted(phys[2])
+    assert pick_preferred_device(phys) == Option.Some("PHYS-READY")
+
+    // Merge & deduplicate + sort booted first
+    let merged = merge_and_sort_devices(sims, phys)
+    assert merged.len() == 5u64
+    assert is_device_booted(merged[0])
+    assert is_device_booted(merged[1])
+    assert !is_device_booted(merged[2])
+
+    // simctl devices JSON
+    let simctl_json = """
+{
+    "devices": {
+        "com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
+            { "udid": "S1", "name": "iPhone 16", "state": "Booted", "isAvailable": true },
+            { "udid": "S2", "name": "Old", "state": "Shutdown", "isAvailable": false }
+        ]
+    }
+}
+"""
+    let simctl_devs = parse_simctl_devices_json(simctl_json)
+    assert simctl_devs.len() == 1u64
+    assert simctl_devs[0].udid == "S1"
+    assert simctl_devs[0].runtime == "iOS 18 2"
+
+    // displays with AXe v2.0.4 data.result + isActive + widthPoints/heightPoints
+    let displays_json = """
+{
+    "command": "displays",
+    "data": {
+        "result": {
+            "displays": [
+                { "id": 0, "isActive": false, "widthPoints": 320, "heightPoints": 568 },
+                { "id": 1, "isActive": true, "widthPoints": 402, "heightPoints": 874 }
+            ]
+        }
+    },
+    "didError": false
+}
+"""
+    let .Some(disp) = parse_axe_displays_json(displays_json) else { assert false; return }
+    assert disp == DisplayInfo { width: 402.0, height: 874.0 }
+
+    // settings envelope
+    let settings_json = """
+{
+    "command": "settings show",
+    "data": {
+        "result": {
+            "appearance": "dark",
+            "textSize": "extra-large"
+        }
+    },
+    "didError": false
+}
+"""
+    let .Some(unwrapped) = unwrap_axe_envelope(settings_json) else { assert false; return }
+    assert unwrapped.get("appearance")?.as_str() == Option.Some("dark")
+    assert unwrapped.get("textSize")?.as_str() == Option.Some("extra-large")
+
+    // didError: true must be rejected
+    let err_env = """
+{"didError": true, "data": {"result": {"appearance": "light"}}}
+"""
+    assert unwrap_axe_envelope(err_env).is_none()
+}
+
+// 7. Rust test: bridge_hub_single_client_fallback_is_consistent + full SekansKit protocol + navigation planner
+test "IosBridgeHub single-client fallback protocol handling caps and navigation planner" {
+    let hub = IosBridgeHub.new()
+    hub.register_client("c1")
+    hub.update_hello("c1", Option.Some("com.acme.app.debug"), Option.Some("iPhone"), ["/home"])
+
+    // Single-client fallback matches configured bundle_id without .debug suffix consistently
+    assert hub.is_connected_for(Option.Some("com.acme.app"))
+    assert hub.queue_to_client(Option.Some("com.acme.app"), build_reload_message())
+    let drained = hub.drain_outbox("c1")
+    assert drained.len() == 1u64
+    assert drained[0] == "{\"type\":\"reload\"}"
+
+    // With 2 clients, mismatching bundle_id must NOT fall back
+    hub.register_client("c2")
+    hub.update_hello("c2", Option.Some("com.other.app"), Option.Some("iPad"), [])
+    assert !hub.is_connected_for(Option.Some("com.acme.app"))
+    assert hub.is_connected_for(Option.Some("com.other.app"))
+    hub.unregister_client("c2")
+
+    // Active UDID tracking
+    hub.set_active_udid("ios", "UDID-123")
+    assert hub.get_active_udid("ios") == Option.Some("UDID-123")
+
+    // Handle incoming SekansKit messages
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    targets.insert("ios", sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Ios,
+        bundle_id: Option.Some("com.acme.app.debug"),
+        scheme: Option.Some("acme"),
+    })
+    let now = "2026-12-23T12:00:00Z"
+
+    let hello_msg = """
+{"type":"hello","bundle_id":"com.acme.app.debug","device_name":"iPhone 16 Pro","routes":["/home?secret=1","/checkout"]}
+"""
+    let ev_hello = handle_bridge_message(mut hub, "c1", hello_msg, targets, false, now)
+    assert ev_hello == BridgeEvent.SyncState
+    let clients = hub.connected_clients()
+    assert clients.len() == 1u64
+    assert clients[0].routes == ["/home", "/checkout"]
+
+    let route_msg = """
+{"type":"route_changed","path":"/checkout?token=abc","screen_id":"checkout"}
+"""
+    let ev_route = handle_bridge_message(mut hub, "c1", route_msg, targets, false, now)
+    assert ev_route == BridgeEvent.RouteChanged {
+        target: "ios",
+        path: "/checkout",
+        screen_id: Option.Some("checkout"),
+    }
+
+    let smap_msg = """
+{"type":"source_map","entries":{"btn.pay":{"view_name":"PayBtn","file":"Pay.swift","line":18,"props":{"password":"secret","style":"primary"}}}}
+"""
+    let ev_smap = handle_bridge_message(mut hub, "c1", smap_msg, targets, false, now)
+    assert ev_smap == BridgeEvent.SourceMapUpdated { count: 1u64 }
+    let snap = hub.source_map_snapshot()
+    let .Some(smap_entry) = snap.lookup("btn.pay") else { assert false; return }
+    assert find_prop(smap_entry.props, "password") == Option.Some("[REDACTED]")
+    assert find_prop(smap_entry.props, "style") == Option.Some("primary")
+
+    let net_msg = """
+{"type":"network","method":"POST","url":"https://api.test/pay?key=1","status":500,"duration_ms":42,"error_body":"oops"}
+"""
+    let ev_net = handle_bridge_message(mut hub, "c1", net_msg, targets, true, now)
+    match ev_net {
+        BridgeEvent.Network { entry } => {
+            assert entry.kind == "urlsession"
+            assert entry.url == "https://api.test/pay"
+            assert !entry.ok
+            assert entry.error_body == Option.Some("oops")
+        },
+        _ => assert false,
+    }
+
+    let err_msg = """
+{"type":"error","message":"Unhandled exception","source":"https://app.test/x?k=1"}
+"""
+    let ev_err = handle_bridge_message(mut hub, "c1", err_msg, targets, false, now)
+    match ev_err {
+        BridgeEvent.Error { entry } => {
+            assert entry.kind == "ios_error"
+            assert entry.source == Option.Some("https://app.test/x")
+        },
+        _ => assert false,
+    }
+
+    let crumb_msg = """
+{"type":"breadcrumb","label":"Tapped pay"}
+"""
+    let ev_crumb = handle_bridge_message(mut hub, "c1", crumb_msg, targets, false, now)
+    match ev_crumb {
+        BridgeEvent.Breadcrumb { entry } => {
+            assert entry.kind == "ios"
+            assert entry.label == "Tapped pay"
+        },
+        _ => assert false,
+    }
+
+    let ping_msg = """
+{"type":"ping"}
+"""
+    let ev_ping = handle_bridge_message(mut hub, "c1", ping_msg, targets, false, now)
+    assert ev_ping == BridgeEvent.Reply { json: "{\"type\":\"pong\"}" }
+    let ping_out = hub.drain_outbox("c1")
+    assert ping_out == ["{\"type\":\"pong\"}"]
+
+    // Navigation priority planner
+    let target_cfg = sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Ios,
+        bundle_id: Option.Some("com.acme.app"),
+        scheme: Option.Some("acme"),
+    }
+    let sc_slash = sekans.types.ScreenConfig {
+        id: "checkout",
+        group: "Shop",
+        title: "Checkout",
+        target: "ios",
+        path: "/checkout",
+    }
+    // 1. SekansKit wins when connected
+    let p1 = plan_ios_navigation(target_cfg, Option.Some("SIM-1"), sc_slash, true)?
+    assert p1 == IosNavPlan.SekansKit { payload_json: build_navigate_message("checkout", "/checkout") }
+
+    // 2. Explicit deep link
+    let sc_deep = sekans.types.ScreenConfig {
+        id: "deep",
+        group: "Shop",
+        title: "Deep",
+        target: "ios",
+        path: "myapp://orders/42",
+    }
+    let p2 = plan_ios_navigation(target_cfg, Option.Some("SIM-1"), sc_deep, false)?
+    assert p2 == IosNavPlan.OpenUrl { udid: "SIM-1", url: "myapp://orders/42", via: "openurl" }
+
+    // 3. Target scheme + slash path
+    let p3 = plan_ios_navigation(target_cfg, Option.Some("SIM-1"), sc_slash, false)?
+    assert p3 == IosNavPlan.OpenUrl { udid: "SIM-1", url: "acme://checkout", via: "scheme_openurl" }
+
+    // 4. Launch args / dash path (without scheme)
+    let no_scheme_target = sekans.types.TargetConfig {
+        kind: sekans.types.TargetKind.Ios,
+        bundle_id: Option.Some("com.acme.app"),
+    }
+    let sc_args = sekans.types.ScreenConfig {
+        id: "flag",
+        group: "Debug",
+        title: "Flag",
+        target: "ios",
+        path: "--screen profile",
+    }
+    let p4 = plan_ios_navigation(no_scheme_target, Option.Some("SIM-1"), sc_args, false)?
+    assert p4 == IosNavPlan.Relaunch { udid: "SIM-1", bundle_id: "com.acme.app", launch_args: ["--screen", "profile"] }
+
+    // 5. Fallback bundle launch
+    let p5 = plan_ios_navigation(no_scheme_target, Option.Some("SIM-1"), sc_slash, false)?
+    assert p5 == IosNavPlan.Launch { udid: "SIM-1", bundle_id: "com.acme.app" }
+
+    // 6. Noop when neither scheme nor bundle_id
+    let bare_target = sekans.types.TargetConfig { kind: sekans.types.TargetKind.Ios }
+    let p6 = plan_ios_navigation(bare_target, Option.Some("SIM-1"), sc_slash, false)?
+    assert p6 == IosNavPlan.Noop
+}
+
+test "IosBridgeHub enforces 256-per-message and 2000-total source map caps and inline entries" {
+    let hub = IosBridgeHub.new()
+    hub.register_client("c1")
+    let targets: Map<str, sekans.types.TargetConfig> = Map.new()
+    let now = "2026-12-23T12:00:00Z"
+
+    // Inline single-entry source_map message (id at top level instead of entries map)
+    let inline_msg = """
+{"type":"source_map","id":"inline.btn","view_name":"InlineBtn","file":"Inline.swift","line":7,"props":{"label":"Go"}}
+"""
+    let ev_inline = handle_bridge_message(mut hub, "c1", inline_msg, targets, false, now)
+    assert ev_inline == BridgeEvent.SourceMapUpdated { count: 1u64 }
+    assert hub.source_map.contains("inline.btn")
+
+    // Per-message cap of 256
+    let big_batch: Vec<(str, sekans.types.SourceMapEntry)> = []
+    for i in 0..300u64 {
+        big_batch.push((
+            "batch_$i",
+            sekans.types.SourceMapEntry { view_name: "V", file: "F.swift", line: i, props: [] },
+        ))
+    }
+    let applied = hub.upsert_source_entries(big_batch)
+    assert applied == 256u64
+    assert hub.source_map.len() == 257u64
+
+    // Total cap of 2,000 entries
+    for round in 0..9u64 {
+        let chunk: Vec<(str, sekans.types.SourceMapEntry)> = []
+        for j in 0..250u64 {
+            let idx = round * 250u64 + j
+            chunk.push((
+                "cap_$idx",
+                sekans.types.SourceMapEntry { view_name: "V", file: "F.swift", line: idx, props: [] },
+            ))
+        }
+        let _ = hub.upsert_source_entries(chunk)
+    }
+    assert hub.source_map.len() == 2000u64
+
+    // Updating an existing entry when at 2,000 still succeeds without growing map
+    let updated = hub.upsert_source_entries([
+        ("inline.btn", sekans.types.SourceMapEntry { view_name: "UpdatedBtn", file: "Inline.swift", line: 99u64, props: [] }),
+    ])
+    assert updated == 1u64
+    assert hub.source_map.len() == 2000u64
+    let .Some(cur) = hub.source_map.lookup("inline.btn") else { assert false; return }
+    assert cur.line == 99u64
+}
+
+test "RawFrameReader.read_next_within is cancel-safe across live OS pipe timeouts" {
+    provide { std.sys.Host } {
+        // Emit 4-byte BE length (10 = 0x0000000a) split 2+2 across sleep boundaries,
+        // and 10-byte payload "0123456789" split 4+6 across a sleep boundary.
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "printf '\\000\\000'; sleep 0.08; printf '\\000\\0120123'; sleep 0.08; printf '456789'")
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts)?
+        let reader = RawFrameReader.new()
+
+        let saw_timeout = false
+        let recovered: Option<Vec<u8>> = Option.None
+        let loop_err: Option<sekans.util.SekansError> = Option.None
+        loop (attempts: u64 = 0u64) {
+            if attempts >= 40u64 {
+                break
+            }
+            let ev_res: Result<RawFrameEvent, sekans.util.SekansError> = try reader.read_next_within(mut child, 25_000_000u64)
+            match ev_res {
+                .Err(e) => {
+                    loop_err = Option.Some(e)
+                    break
+                },
+                .Ok(RawFrameEvent.TimedOut) => {
+                    saw_timeout = true
+                    continue(attempts + 1u64)
+                },
+                .Ok(RawFrameEvent.Frame { data }) => {
+                    recovered = Option.Some(data)
+                    break
+                },
+                .Ok(RawFrameEvent.Eof) => break,
+            }
+        }
+        let eof_res: Result<RawFrameEvent, sekans.util.SekansError> = if loop_err.is_none() {
+            try reader.read_next_within(mut child, 2_000_000_000u64)
+        } else {
+            Result.Ok(RawFrameEvent.Eof)
+        }
+        let _ = child.close()?
+        if loop_err is .Some(e) {
+            fail e
+        }
+        assert saw_timeout
+        assert recovered == Option.Some(std.bytes.of_str("0123456789"))
+        assert eof_res? == RawFrameEvent.Eof
+    }
+}
+
+test "JSON encoders produce valid JSON for IosDevice AxNode and ConnectedClientInfo" {
+    let dev = sekans.types.IosDevice {
+        udid: "SIM-1",
+        name: "iPhone 16",
+        state: "Booted",
+        runtime: "iOS 18.2",
+        platform: "iOS",
+        is_physical: false,
+    }
+    let dbuf = std.bytes.Bytes.new()
+    encode_ios_device_json(mut dbuf, dev)
+    let dv = std.json.Value.parse(dbuf.to_str()?)?
+    assert dv.get("udid")?.as_str() == Option.Some("SIM-1")
+    assert dv.get("is_physical")?.as_bool() == Option.Some(false)
+
+    let node = sekans.types.AxNode {
+        id: Option.Some("btn.ok"),
+        role: "AXButton",
+        label: Option.Some("OK"),
+        value: Option.None,
+        frame: sekans.types.AxFrame { x: 10.0, y: 20.0, width: 100.0, height: 44.0 },
+        depth: 2u64,
+        path: "AXApplication › AXButton#btn.ok",
+        source_location: Option.Some("App.swift:12"),
+        component_stack: Option.Some("<OkButton>"),
+        component_props: Option.None,
+    }
+    let nbuf = std.bytes.Bytes.new()
+    encode_ax_node_json(mut nbuf, node)
+    let nv = std.json.Value.parse(nbuf.to_str()?)?
+    assert nv.get("role")?.as_str() == Option.Some("AXButton")
+    assert nv.get("source_location")?.as_str() == Option.Some("App.swift:12")
+    assert nv.get_view("component_props").is_none()
+
+    let cinfo = ConnectedClientInfo {
+        client_id: "c1",
+        bundle_id: Option.Some("com.acme.app"),
+        device_name: Option.Some("iPhone"),
+        routes: ["/home"],
+    }
+    let cbuf = std.bytes.Bytes.new()
+    encode_connected_client_json(mut cbuf, cinfo)
+    let cv = std.json.Value.parse(cbuf.to_str()?)?
+    assert cv.get("client_id")?.as_str() == Option.Some("c1")
+}
+
