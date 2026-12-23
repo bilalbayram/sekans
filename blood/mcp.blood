@@ -1,7 +1,5 @@
 namespace sekans.mcp
 
-// Wave 1.5 stable interface stub; full MCP Streamable HTTP server implemented in Wave 2A.
-
 @derive(std.Eq, std.Show)
 pub struct McpHttpResponse {
     pub status: u16,
@@ -10,23 +8,709 @@ pub struct McpHttpResponse {
     pub allow_header: Option<str> = Option.None,
 }
 
+priv const DEFAULT_PROTOCOL: str = "2025-06-18"
+priv const PROTOCOLS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const BROADCAST_INTERVAL_NS: u64 = 30_000_000_000
+
+priv fn supported(version: str) -> bool {
+    for protocol in PROTOCOLS {
+        if version == protocol { return true }
+    }
+    false
+}
+
+priv fn json_response(status: u16, move body: str) -> McpHttpResponse {
+    McpHttpResponse { status, content_type: .Some("application/json"), body }
+}
+
+priv fn rpc_error(status: u16, id: str, code: i64, message: str) -> McpHttpResponse {
+    json_response(status, """
+        {"jsonrpc":"2.0","id":$id,"error":{"code":$code,"message":${std.json.encode(message)}}}
+        """)
+}
+
+priv fn field(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? std.json.Value.Null
+}
+
+priv fn string_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn bool_field(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn uint_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_u64()
+}
+
 pub fn handle_mcp_http(
-    mut _core: sekans.runtime.AppCore,
+    mut core: sekans.runtime.AppCore,
     method: str,
-    _protocol_header: Option<str>,
-    _body: str,
+    protocol_header: Option<str>,
+    body: str,
 ) -> McpHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if method != "POST" {
-        return McpHttpResponse {
-            status: 405u16,
-            content_type: Option.Some("application/json"),
-            body: "{\"error\":\"Method not allowed\"}",
-            allow_header: Option.Some("POST"),
+        return McpHttpResponse { status: 405, allow_header: .Some("POST") }
+    }
+    if protocol_header is .Some(raw) {
+        for c in raw.chars() {
+            if c != 9 && (c < 32 || c > 126) {
+                return json_response(400, r#"{"error":"Invalid MCP-Protocol-Version header"}"#)
+            }
+        }
+        let version = raw.trim()
+        if !supported(version) {
+            let versions: Vec<str> = []
+            for v in PROTOCOLS { versions.push(v.clone()) }
+            let message = std.json.encode("Unsupported MCP-Protocol-Version: $version")
+            return json_response(400, """
+                {"error":$message,"supported":${std.json.encode(versions)}}
+                """)
         }
     }
-    McpHttpResponse {
-        status: 200u16,
-        content_type: Option.Some("application/json"),
-        body: "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}",
+
+    let req = std.json.Value.parse(body) catch {
+        std.json.Bad { .. } => return rpc_error(400, "null", -32700, "Parse error")
     }
+    // Preserve the JSON type and numeric precision of the caller's id.
+    let id = field(req, "id").encode()
+    if string_field(req, "jsonrpc") != Option.Some("2.0") {
+        return rpc_error(400, id, -32600, "Invalid Request: jsonrpc must be \"2.0\"")
+    }
+    let .Some(rpc_method) = string_field(req, "method") else {
+        return rpc_error(400, id, -32600, "Invalid Request: method must be a string")
+    }
+    if id == "null" {
+        if rpc_method == "notifications/initialized" {
+            record_activity(mut core, .None, true)
+        }
+        return McpHttpResponse { status: 202 }
+    }
+
+    let result = match rpc_method {
+        "initialize" => initialize(mut core, field(req, "params")),
+        "ping" => {
+            record_activity(mut core, .None, false)
+            "{}"
+        },
+        "tools/list" => {
+            record_activity(mut core, .None, false)
+            TOOL_LIST
+        },
+        "tools/call" => {
+            let params = field(req, "params")
+            let name = string_field(params, "name") ?? ""
+            let args = params.get("arguments") ?? std.json.object().finish()
+            record_activity(mut core, .Some(name.clone()), false)
+            let (text, is_error) = match (try call_tool(mut core, name, args)) {
+                .Ok(value) => (std.json.format_pretty(value) ?? "{}", false),
+                .Err(err) => (err.message, true),
+            }
+            """
+                {"content":[{"type":"text","text":${std.json.encode(text)}}],"isError":$is_error}
+                """
+        },
+        _ => return rpc_error(200, id, -32601, "Method not found: $rpc_method"),
+    }
+    json_response(200, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+// JSON client strings use Unicode whitespace. Only name and version metadata
+// permit stripping embedded controls before the protocol's length caps.
+priv fn trim_client_text(raw: str, strip_controls: bool) -> str {
+    let clean = ""
+    let end: u64 = 0
+    for c in raw.chars() {
+        if strip_controls && (c <= 31 || (c >= 127 && c <= 159)) { continue }
+        let space = std.text.is_whitespace(c)
+        if clean.is_empty() && space { continue }
+        clean.push_char(c)
+        if !space { end = clean.len() }
+    }
+    clean[0..end].clone()
+}
+
+priv fn client_meta(info: std.json.Value, key: str, limit: u64) -> Option<str> {
+    let .Some(raw) = string_field(info, key) else { return .None }
+    let clean = trim_client_text(raw, true)
+    if clean.is_empty() { .None } else { .Some(sekans.util.take_chars(clean, limit)) }
+}
+
+priv fn sync_client(mut core: sekans.runtime.AppCore, now: u64) {
+    core.mcp_last_broadcast_ns = now
+    sekans.runtime.publish_event(mut core, .SyncState)
+}
+
+priv fn initialize(mut core: sekans.runtime.AppCore, params: std.json.Value) -> str needs { std.sys.Clock } {
+    let requested = trim_client_text(string_field(params, "protocolVersion") ?? "", false)
+    let version = if supported(requested) { requested } else { DEFAULT_PROTOCOL }
+    let info = field(params, "clientInfo")
+    let now = sekans.util.utc_now_rfc3339()
+    core.mcp_client = .Some(sekans.types.McpClientInfo {
+        name: client_meta(info, "name", 64) ?? "MCP Client",
+        version: client_meta(info, "version", 32),
+        protocol_version: .Some(version.clone()),
+        initialized: true,
+        connected_at: now.clone(),
+        last_seen_at: now,
+    })
+    sync_client(mut core, std.sys.Clock.now())
+    """
+        {"protocolVersion":"$version","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"sekans","version":"0.4.0"}}
+        """
+}
+
+priv fn record_activity(
+    mut core: sekans.runtime.AppCore,
+    tool: Option<str>,
+    initialized: bool,
+) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let seen = sekans.util.utc_now_rfc3339()
+    let last = core.mcp_last_broadcast_ns
+    let notify = now >= last && now - last >= BROADCAST_INTERVAL_NS
+    let client = match std.mem.replace(mut core.mcp_client, .None) {
+        .Some(previous) => previous,
+        .None => {
+            notify = true
+            sekans.types.McpClientInfo {
+                name: "MCP Client",
+                connected_at: seen.clone(),
+                last_seen_at: seen.clone(),
+            }
+        },
+    }
+    if tool.is_some() && client.last_tool != tool {
+        client.last_tool = tool.clone()
+        notify = true
+    }
+    client.initialized = client.initialized || initialized
+    client.last_seen_at = seen
+    core.mcp_client = .Some(move client)
+    if notify { sync_client(mut core, now) }
+}
+
+priv const TOOL_LIST: str = """
+    {"tools":[
+        {
+            "name": "sekans_list_screens",
+            "description": "List all configured or auto-discovered screens in Sekans Studio with review status, checklist progress, open pin count, and source files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "pending", "flagged", "approved"],
+                        "description": "Optional status filter (default: all)"
+                    }
+                }
+            }
+        },
+        {
+            "name": "sekans_list_pins",
+            "description": "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes selector, HTML snippet, React component stack & props, source location, recent breadcrumbs, failed HTTP requests, URL, and note).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen_id": { "type": "string", "description": "Optional filter by screen ID" },
+                    "only_open": { "type": "boolean", "description": "If true (default), return only unresolved pins" }
+                }
+            }
+        },
+        {
+            "name": "sekans_resolve_pin",
+            "description": "Mark a Sekans pin as resolved (or reopen it) and immediately update the live Sekans Studio UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "string", "description": "Pin UUID" },
+                    "resolved": { "type": "boolean", "description": "Default true" }
+                },
+                "required": ["pin_id"]
+            }
+        },
+        {
+            "name": "sekans_navigate",
+            "description": "Remotely steer the open Sekans Studio browser to a specific screen, change viewport (desktop/tablet/mobile), or reload the live app iframe.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen_id": { "type": "string", "description": "Optional screen ID to open in Sekans Studio" },
+                    "viewport": { "type": "string", "enum": ["desktop", "tablet", "mobile"], "description": "Optional viewport mode" },
+                    "reload": { "type": "boolean", "description": "If true, reload the live app iframe" }
+                }
+            }
+        },
+        {
+            "name": "sekans_update_review",
+            "description": "Update a screen's review status (pending/flagged/approved) or toggle a functional test checklist item in Sekans Studio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "screen_id": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "flagged", "approved"] },
+                    "check_index": { "type": "integer" },
+                    "checked": { "type": "boolean" }
+                },
+                "required": ["screen_id"]
+            }
+        },
+        {
+            "name": "sekans_get_errors",
+            "description": "Return recent runtime JS, Promise, console.error, broken asset, and HTTP >= 400 errors captured live from the running app inside Sekans Studio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Max errors to return (default 25)" }
+                }
+            }
+        },
+        {
+            "name": "sekans_get_network",
+            "description": "Return recent fetch and XMLHttpRequest calls captured live from the running app (method, URL, status, latency ms, and error body snippets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "only_errors": { "type": "boolean", "description": "If true, return only failed/4xx/5xx requests (default false)" },
+                    "screen_id": { "type": "string", "description": "Optional filter by screen ID" },
+                    "limit": { "type": "integer", "description": "Max entries to return (default 30)" }
+                }
+            }
+        },
+        {
+            "name": "sekans_get_breadcrumbs",
+            "description": "Return recent user action breadcrumbs (clicks, form inputs, submits, SPA navigations, iOS touch inputs) captured live from the running app.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "description": "Max breadcrumbs to return (default 25)" }
+                }
+            }
+        },
+        {
+            "name": "sekans_ios_devices",
+            "description": "List available and booted iOS Simulators and connected physical iOS devices, plus AXe and SekansKit bridge status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "sekans_ios_inspect",
+            "description": "Inspect a running iOS target: returns logical display size, accessibility tree (enriched with SekansKit Swift file:line if connected), optional hit-test at (x, y), SekansKit status, and optional screenshot capture path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "Optional iOS target name (defaults to first iOS target)" },
+                    "x": { "type": "number", "description": "Optional logical X point coordinate for hit-testing" },
+                    "y": { "type": "number", "description": "Optional logical Y point coordinate for hit-testing" },
+                    "capture_screenshot": { "type": "boolean", "description": "If true, capture a PNG screenshot into .sekans/thumbs/" },
+                    "screen_id": { "type": "string", "description": "Optional screen ID to associate with captured screenshot" }
+                }
+            }
+        }
+    ]}
+    """
+
+priv fn call_tool(
+    mut core: sekans.runtime.AppCore,
+    name: str,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sekans.util.SekansError } {
+    match name {
+        "sekans_list_screens" => list_screens(core, string_field(args, "status") ?? "all"),
+        "sekans_list_pins" => list_pins(core, string_field(args, "screen_id"), bool_field(args, "only_open") ?? true),
+        "sekans_resolve_pin" => {
+            let .Some(id) = string_field(args, "pin_id") else { fail sekans.util.err("pin_id is required") }
+            let resolved = bool_field(args, "resolved") ?? true
+            let pin = sekans.runtime.update_pin_tx(mut core, id, .None, .Some(resolved), true) catch {
+                sekans.util.SekansError { message } => {
+                    if message == "Unknown pin: $id" { fail sekans.util.err("Pin not found: $id") }
+                    fail sekans.util.err("Failed to persist pin update: $message")
+                }
+            }
+            "{\"ok\":true,\"pin\":${sekans.state.pin_to_json(pin)}}"
+        },
+        "sekans_navigate" => navigate(mut core, args)?,
+        "sekans_update_review" => update_review(mut core, args)?,
+        "sekans_get_errors" => recent(
+            "errors", core.telemetry.errors, uint_field(args, "limit") ?? 25,
+            { _ => true }, sekans.runtime.encode_runtime_error_json,
+        ),
+        "sekans_get_network" => {
+            let errors = bool_field(args, "only_errors") ?? false
+            let screen = string_field(args, "screen_id")
+            recent(
+                "requests", core.telemetry.network, uint_field(args, "limit") ?? 30,
+                { n => (!errors || !n.ok) && (screen.is_none() || n.screen_id == screen) },
+                sekans.runtime.encode_network_entry_json,
+            )
+        },
+        "sekans_get_breadcrumbs" => recent(
+            "breadcrumbs", core.telemetry.breadcrumbs, uint_field(args, "limit") ?? 25,
+            { _ => true }, sekans.runtime.encode_breadcrumb_json,
+        ),
+        "sekans_ios_devices" => ios_devices(core),
+        "sekans_ios_inspect" => ios_inspect(core, args)?,
+        _ => fail sekans.util.err("Unknown MCP tool: $name"),
+    }
+}
+
+priv fn list_screens(core: sekans.runtime.AppCore, filter: str) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field("project", core.config.raw.project.name)
+    out.field("project_root", core.config.project_root)
+    out.key("screens")
+    out.begin_array()
+    let total: u64 = 0
+    for screen in core.config.raw.screens {
+        let status = "pending"
+        let done: u64 = 0
+        if core.state.reviews.get_view(screen.id) is .Some(review) {
+            status = review.status.as_str()
+            for (_, checked) in review.checks.entries() {
+                if checked { done += 1 }
+            }
+        }
+        if filter != "all" && filter != status { continue }
+        let open: u64 = 0
+        for pin in core.state.pins {
+            if pin.screen_id == screen.id && !pin.resolved { open += 1 }
+        }
+
+        out.begin_object()
+        out.field("id", screen.id)
+        out.field("group", screen.group)
+        out.field("title", screen.title)
+        out.field("target", screen.target)
+        out.field("path", sekans.redact.sanitize_url(screen.path))
+        out.field("status", status)
+        out.field("open_pins", open)
+        out.field("files", screen.files)
+        out.field("checklist_total", screen.checklist.len())
+        out.field("checklist_done", done)
+        out.end_object()
+        total += 1
+    }
+    out.end_array()
+    out.field("total", total)
+    out.end_object()
+    out.finish()
+}
+
+priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_open: bool) -> str {
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("pins")
+    out.begin_array()
+    let count: u64 = 0
+    for p in core.state.pins {
+        if only_open && p.resolved { continue }
+        if screen_id is .Some(id) && p.screen_id != id { continue }
+        out.begin_object()
+        out.field("id", p.id)
+        out.field("screen_id", p.screen_id)
+        if sekans.runtime.find_screen(core, p.screen_id) is .Some(screen) {
+            out.field("screen_title", screen.title)
+            out.field("screen_files", screen.files)
+        } else {
+            out.field_null("screen_title")
+            out.field_null("screen_files")
+        }
+        out.field("note", p.note)
+        out.field("selector", p.selector)
+        out.field("element_tag", p.element_tag)
+        out.field("element_text", p.element_text)
+        out.field("component_stack", p.component_stack)
+        out.field("component_props", p.component_props)
+        out.field("source_location", p.source_location)
+        out.field("html_snippet", p.html_snippet)
+        out.field("page_url", p.page_url)
+        out.field("viewport", p.viewport)
+        out.field("breadcrumbs", p.breadcrumbs)
+        out.field("failed_requests", p.failed_requests)
+        out.field("resolved", p.resolved)
+        out.field("forgejo_issue_url", p.forgejo_issue_url)
+        out.field("agent_task_id", p.agent_task_id)
+        out.field("created_at", p.created_at)
+        out.end_object()
+        count += 1
+    }
+    out.end_array()
+    out.field("count", count)
+    out.end_object()
+    out.finish()
+}
+
+priv fn update_review(
+    mut core: sekans.runtime.AppCore,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { sekans.util.SekansError } {
+    let .Some(id) = string_field(args, "screen_id") else { fail sekans.util.err("screen_id is required") }
+    let status: Option<sekans.types.ScreenStatus> = .None
+    if string_field(args, "status") is .Some(value) {
+        status = sekans.types.ScreenStatus.from_str(value)
+        if status.is_none() { fail sekans.util.err("Invalid status: $value") }
+    }
+    let .Some(screen) = sekans.runtime.find_screen(core, id) else {
+        fail sekans.util.err("Screen not found: $id")
+    }
+    let index = uint_field(args, "check_index")
+    let checked = bool_field(args, "checked")
+    let size = screen.checklist.len()
+    if index is .Some(i) && i >= size {
+        fail sekans.util.err("Checklist index $i out of range (screen has $size items)")
+    }
+    // MCP validates a supplied index but changes a check only when both fields are present.
+    let review = sekans.runtime.update_review_tx(
+        mut core, id, status, if checked.is_some() { index } else { .None }, checked, true,
+    ) catch {
+        sekans.util.SekansError { message } => fail sekans.util.err("Failed to persist review update: $message")
+    }
+    """
+        {"ok":true,"screen_id":${std.json.encode(id)},"review":${sekans.state.review_to_json(review)}}
+        """
+}
+
+// Filter before counting towards the limit, without cloning the telemetry buffers.
+priv fn recent<T>(
+    key: str,
+    entries: Vec<T>,
+    limit: u64,
+    include: T -> bool,
+    encode: (mut std.bytes.Bytes, T) -> (),
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$key\":[")
+    let count: u64 = 0
+    let index = entries.len()
+    while index > 0 && count < limit {
+        index -= 1
+        if !include(entries[index]) { continue }
+        if count > 0 { out.push_str(",") }
+        encode(mut out, entries[index])
+        count += 1
+    }
+    out.push_str("],\"count\":$count}")
+    out.to_str() ?? "{}"
+}
+
+priv fn navigate(
+    mut core: sekans.runtime.AppCore,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { sekans.util.SekansError } {
+    let screen_id = string_field(args, "screen_id")
+    let viewport = string_field(args, "viewport")
+    let reload = bool_field(args, "reload") ?? false
+    let screen: Option<sekans.types.ScreenConfig> = .None
+    let native: Option<str> = .None
+    let skip_ios_action = false
+
+    if screen_id is .Some(id) {
+        let .Some(sc) = sekans.runtime.find_screen(core, id) else {
+            fail sekans.util.err("Screen not found: $id")
+        }
+        if sekans.runtime.target_kind_for(core, sc.target) == sekans.types.TargetKind.Ios {
+            native = .Some(sc.target.clone())
+            screen = .Some(move sc)
+        }
+    } else {
+        // A reload without a screen is unambiguous only in a single-target iOS project.
+        // In mixed projects suppress Studio's native fallback as well.
+        let has_web = false
+        let count: u64 = 0
+        for (name, target) in core.config.raw.targets.entries() {
+            if target.kind == sekans.types.TargetKind.Ios {
+                count += 1
+                native = .Some(name.clone())
+            } else {
+                has_web = true
+            }
+        }
+        skip_ios_action = has_web && count > 0
+        if has_web || count != 1 { native = .None }
+    }
+
+    let ios = "null"
+    if native is .Some(name) && (reload || screen.is_some()) {
+        if core.config.raw.targets.get_view(name) is .Some(target) {
+            skip_ios_action = true
+            ios = navigate_native(mut core.ios_hub, name, target, screen, reload) catch {
+                sekans.util.SekansError { message } => "{\"ok\":false,\"error\":${std.json.encode(message)}}"
+            }
+        }
+    }
+
+    let result = """
+        {"ok":true,"screen_id":${std.json.encode(screen_id)},"viewport":${std.json.encode(viewport)},"reload":$reload,"ios":$ios}
+        """
+    sekans.runtime.publish_event(mut core, .Navigate { screen_id, viewport, reload, skip_ios_action })
+    result
+}
+
+priv fn native_success(via: str) -> str {
+    "{\"ok\":true,\"via\":${std.json.encode(via)}}"
+}
+
+priv fn navigate_native(
+    mut hub: sekans.ios.IosBridgeHub,
+    name: str,
+    target: sekans.types.TargetConfig,
+    screen: Option<sekans.types.ScreenConfig>,
+    reload: bool,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { sekans.util.SekansError } {
+    if reload && hub.find_client_id(target.bundle_id) is .Some(client) {
+        if screen is .Some(sc) {
+            let _ = hub.queue_to_client_id(client, sekans.ios.build_navigate_message(sc.id, sc.path))
+        }
+        let _ = hub.queue_to_client_id(client, sekans.ios.build_reload_message())
+        return native_success(if screen.is_some() { "sekans_kit_navigate_and_reload" } else { "sekans_kit_reload" })
+    }
+
+    let udid = sekans.ios.resolve_udid(target.udid, hub.get_active_udid(name))
+    if reload && udid is .Some(device) && target.bundle_id is .Some(bundle) {
+        let launch_args: Vec<str> = []
+        if screen is .Some(sc) {
+            launch_args = if sc.launch_args.is_empty() && sc.path.starts_with("-") {
+                std.text.split_whitespace(sc.path)
+            } else {
+                sc.launch_args.clone()
+            }
+        }
+        sekans.ios.relaunch_app(device, bundle, launch_args)?
+        if screen is .Some(sc) {
+            // Only the deep-link part of the regular navigation plan follows a relaunch.
+            let opened = try {
+                let plan = sekans.ios.plan_ios_navigation(target, udid, sc, false)?
+                if plan is .OpenUrl { url, .. } {
+                    sekans.ios.open_deep_link(device, url)?
+                    true
+                } else {
+                    false
+                }
+            } catch {
+                sekans.util.SekansError { message } => {
+                    return "{\"ok\":false,\"via\":\"simctl_relaunch\",\"error\":${std.json.encode(message)}}"
+                }
+            }
+            if opened { return native_success("simctl_relaunch_and_openurl") }
+        }
+        return native_success("simctl_relaunch")
+    }
+    if screen is .Some(sc) {
+        return native_success(sekans.ios.navigate_ios(target, udid, sc, mut hub)?)
+    }
+    "null"
+}
+
+priv fn encode_array<T>(
+    items: Vec<T>,
+    limit: u64,
+    encode: (mut std.bytes.Bytes, T) -> (),
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    for i in 0..std.num.min(items.len(), limit) {
+        if i > 0 { out.push_str(",") }
+        encode(mut out, items[i])
+    }
+    out.push_str("]")
+    out.to_str() ?? "[]"
+}
+
+priv fn ios_devices(core: sekans.runtime.AppCore) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let devices = sekans.ios.list_devices()
+    let clients = core.ios_hub.connected_clients()
+    let device_json = encode_array(devices, devices.len(), sekans.ios.encode_ios_device_json)
+    let client_json = encode_array(clients, clients.len(), sekans.ios.encode_connected_client_json)
+    """
+        {"count":${devices.len()},"devices":$device_json,"axe_available":${sekans.ios.is_axe_available()},
+         "xcrun_available":${sekans.ios.is_xcrun_available()},"sekans_kit_clients":$client_json}
+        """
+}
+
+priv fn screenshot_path(screen_id: Option<str>) -> str needs { std.sys.Clock } {
+    if screen_id is .Some(id) {
+        // The shared slugifier substitutes "screen" for empty slugs. A prefix
+        // lets us distinguish an empty slug from an actual screen named "screen".
+        let slug = sekans.util.slugify("x-$id")
+        if slug.len() > 2 {
+            return ".sekans/thumbs/${slug[2..slug.len()]}.png"
+        }
+    }
+    ".sekans/thumbs/inspect-${std.time.wall_ns() / 1_000_000_000}.png"
+}
+
+priv fn ios_inspect(
+    core: sekans.runtime.AppCore,
+    args: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { sekans.util.SekansError } {
+    let requested = string_field(args, "target")
+    if requested.is_none() {
+        for (key, config) in core.config.raw.targets.entries() {
+            if config.kind == sekans.types.TargetKind.Ios {
+                requested = .Some(key.clone())
+                break
+            }
+        }
+    }
+    let .Some(name) = requested else { fail sekans.util.err("No iOS target configured.") }
+    let .Some(target) = core.config.raw.targets.get_view(name) else {
+        fail sekans.util.err("No iOS target configured.")
+    }
+    let kit = core.ios_hub.is_connected_for(target.bundle_id)
+    let axe = sekans.ios.is_axe_available()
+    let active = core.ios_hub.get_active_udid(name)
+    let .Some(udid) = sekans.ios.resolve_udid(target.udid, active) else {
+        return """
+            {"target":${std.json.encode(name)},"udid":null,"sekans_kit_connected":$kit,"axe_available":$axe,
+             "error":"No booted iOS Simulator or connected device found."}
+            """
+    }
+    let display = sekans.ios.get_display_size(udid)
+    let point: Option<(f64, f64)> = .None
+    if field(args, "x").as_f64() is .Some(x) && field(args, "y").as_f64() is .Some(y) {
+        point = .Some((x, y))
+    }
+    let tree_error: Option<str> = .None
+    let nodes = sekans.ios.describe_ui(udid, point, core.ios_hub.source_map) catch {
+        sekans.util.SekansError { message } => {
+            tree_error = .Some(move message)
+            []
+        }
+    }
+    let hit = "null"
+    if point is .Some(pt) {
+        if sekans.ios.hit_test_nodes_with_fallback(nodes, pt.0, pt.1) is .Some(node) {
+            let buf = std.bytes.Bytes.new()
+            sekans.ios.encode_ax_node_json(mut buf, node)
+            hit = buf.to_str() ?? "null"
+        }
+    }
+    let screenshot: Option<str> = .None
+    let screenshot_error: Option<str> = .None
+    if bool_field(args, "capture_screenshot") ?? false {
+        let rel = screenshot_path(string_field(args, "screen_id"))
+        try {
+            let path = sekans.util.safe_join(core.config.project_root, rel)?
+            sekans.ios.capture_screenshot(udid, path)?
+            screenshot = .Some(move rel)
+        } catch {
+            sekans.util.SekansError { message } => screenshot_error = .Some(move message)
+        }
+    }
+    let items = encode_array(nodes, 120, sekans.ios.encode_ax_node_json)
+    """
+        {"target":${std.json.encode(name)},"udid":${std.json.encode(udid)},
+         "display":{"width":${std.json.encode(display.width)},"height":${std.json.encode(display.height)}},
+         "sekans_kit_connected":$kit,"axe_available":$axe,"node_count":${nodes.len()},"nodes":$items,"hit":$hit,
+         "tree_error":${std.json.encode(tree_error)},"screenshot_path":${std.json.encode(screenshot)},
+         "screenshot_error":${std.json.encode(screenshot_error)}}
+        """
 }
