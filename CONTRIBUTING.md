@@ -9,17 +9,21 @@ Sekans is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** — see [LI
 ## Development Setup
 
 ### Prerequisites
-- **Rust 1.89+** (`edition = "2024"`)
-- **Node.js 18+** (optional, for the `bin/sekans.mjs` wrapper)
+- **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**
+- **Node.js 18+** (for `bin/sekans.mjs`, JS redaction parity, and live E2E suites)
 - **macOS + Xcode 16+ / Swift 6** (only if working on `SekansKit` or iOS Simulator features)
-- **[AXe](https://github.com/cameroncooke/axe)** (`brew install cameroncooke/axe/axe`, optional for live iOS Simulator streaming)
+- **Managed AXe sidecar** (`./scripts/build-axe.sh`, optional for live iOS Simulator streaming on macOS)
 
 ### Running Checks Locally
 
 ```bash
-# Rust lints & unit/integration tests
-cargo clippy --all-targets -- -D warnings
-cargo test
+# Blood typecheck, unit/integration tests, and release build
+(cd blood && blood check && blood test && blood build --release -o sekans)
+
+# CLI wrapper, JS redaction parity, and live E2E suite
+node --check bin/sekans.mjs
+node scripts/test-redact-parity.mjs
+node scripts/test-blood-e2e.mjs
 
 # SekansKit Swift 6 tests (macOS)
 swift test
@@ -29,5 +33,5 @@ swift test
 
 1. Keep PRs focused and small where possible.
 2. Add or update unit/integration tests for behavioral changes.
-3. Ensure `cargo clippy --all-targets -- -D warnings` and `cargo test` pass cleanly.
+3. Ensure `blood check`, `blood test`, `scripts/test-redact-parity.mjs`, and `scripts/test-blood-e2e.mjs` pass cleanly.
 4. Never commit private URLs, tokens, local absolute paths, or client-specific configurations.

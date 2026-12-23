@@ -4,32 +4,20 @@ on:
   push:
     branches: [main]
     paths:
-      - 'src/**'
+      - 'blood/**'
       - 'tests/**'
       - 'examples/**'
-      - 'benches/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - 'clippy.toml'
-      - '.clippy.toml'
+      - 'scripts/test-blood-e2e.mjs'
+      - 'scripts/build-axe.sh'
       - '.github/workflows/ci.yml'
   pull_request:
     branches: [main]
     paths:
-      - 'src/**'
+      - 'blood/**'
       - 'tests/**'
       - 'examples/**'
-      - 'benches/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'build.rs'
-      - '.cargo/**'
-      - 'rust-toolchain*'
-      - 'clippy.toml'
-      - '.clippy.toml'
+      - 'scripts/test-blood-e2e.mjs'
+      - 'scripts/build-axe.sh'
       - '.github/workflows/ci.yml'
   workflow_dispatch:
 
@@ -41,33 +29,39 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CARGO_TERM_COLOR: always
+  BLOOD_VERSION: v0.0.19
+  BLOOD_LINUX_X64_SHA256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
 
 jobs:
-  rust:
-    name: Rust (test & clippy)
+  blood:
+    name: Blood (check, test & live E2E)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Run cargo clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Run cargo test
-        run: cargo test --locked
-
-  msrv:
-    name: Rust MSRV (1.89)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Check MSRV build
-        run: cargo check --locked --all-targets
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        run: |
+          set -euo pipefail
+          install_dir="$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          mkdir -p "$install_dir"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${BLOOD_VERSION#v}-linux-x86_64.tar.gz"
+          echo "${BLOOD_LINUX_X64_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$install_dir"
+          rm -f /tmp/blood.tar.gz
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/blood" --version
+      - name: Check build-axe.sh syntax
+        run: bash -n scripts/build-axe.sh
+      - name: Run blood check
+        working-directory: blood
+        run: blood check
+      - name: Run blood test
+        working-directory: blood
+        run: blood test
+      - name: Build release binary
+        working-directory: blood
+        run: blood build --release -o sekans
+      - name: Run live E2E suite
+        run: node scripts/test-blood-e2e.mjs

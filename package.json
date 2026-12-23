@@ -28,11 +28,11 @@
   "files": [
     "LICENSE",
     "README.md",
-    "Cargo.toml",
-    "Cargo.lock",
     "bin/",
+    "blood/*.blood",
+    "blood/package.lock",
     "examples/",
-    "src/"
+    "scripts/build-axe.sh"
   ],
   "engines": {
     "node": ">=18"

@@ -8,10 +8,10 @@
 
 <br />
 
-**Live screen-sequence review studio, React-Grab & native iOS Simulator inspector, and bidirectional MCP workbench — shipped as a single Rust binary.**
+**Live screen-sequence review studio, React-Grab & native iOS Simulator inspector, and bidirectional MCP workbench — shipped as a single Blood native binary.**
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-111113.svg)](./LICENSE)
-[![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
+[![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-DC2626.svg)](https://github.com/anomalyco/blood)
 [![Swift 6](https://img.shields.io/badge/SekansKit-Swift%206-F05138.svg)](./Package.swift)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB.svg)](#3-connect-your-agent-30-second-onboarding)
 
@@ -29,15 +29,19 @@
 
 ### 1. Install
 
-Requires **Rust 1.89+** (`edition = "2024"`). For native iOS Simulator mode on macOS, also install [AXe](https://github.com/cameroncooke/axe) (`brew install cameroncooke/axe/axe`).
+Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. For native iOS Simulator streaming on macOS, build Sekans's managed AXe sidecar (`./scripts/build-axe.sh`, pinned to [`bilalbayram/AXe`](https://github.com/bilalbayram/AXe) direct-CGImage build) or install [AXe](https://github.com/cameroncooke/axe).
 
 ```bash
 git clone https://github.com/bilalbayram/sekans.git
 cd sekans
-cargo install --path .
+(cd blood && blood build --release -o sekans)
+npm link
+
+# Optional (macOS iOS Simulator): build managed leak-free AXe sidecar
+./scripts/build-axe.sh
 ```
 
-> **Node wrapper:** A thin CLI wrapper ([`bin/sekans.mjs`](./bin/sekans.mjs)) is included (`npm link`); it resolves `sekans` from `PATH` or builds from source via `cargo build --release`.
+> **Node wrapper:** A thin CLI wrapper ([`bin/sekans.mjs`](./bin/sekans.mjs)) is included (`npm link`); it launches `blood/sekans`, falls back to `PATH`, or compiles from source via `blood build --release -o sekans`.
 
 ### 2. Launch
 
@@ -208,7 +212,7 @@ checklist = [
 ```mermaid
 flowchart LR
   Studio["Browser Studio<br/>127.0.0.1:7777"]
-  Server["Sekans Server<br/>Single Rust Binary"]
+  Server["Sekans Server<br/>Single Blood Binary"]
   Web["Web Target Proxy<br/>:7778+ · HTTP · WS/HMR · SSE"]
   iOS["iOS Simulator<br/>AXe MJPEG · AX Tree · SekansKit"]
   Agent["Any MCP Coding Agent<br/>Streamable HTTP · /mcp"]
