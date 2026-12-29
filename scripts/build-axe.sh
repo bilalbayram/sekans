@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and install Sekans's managed AXe sidecar from bilalbayram/AXe
-# (leak-free direct-CGImage stream-video build, PR #118).
+# Build and install Sekans's managed AXe sidecar from upstream cameroncooke/AXe
+# (v2.4.1 includes the leak-free stream-video fix, Mini device geometry fix, and reliable taps).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-AXE_REPO="${SEKANS_AXE_REPO:-https://github.com/bilalbayram/AXe.git}"
-AXE_BRANCH="${SEKANS_AXE_BRANCH:-perf/stream-video-direct-cgimage}"
-AXE_REF="${SEKANS_AXE_REF:-3e6ad07}"
-AXE_BASE_VERSION="${SEKANS_AXE_BASE_VERSION:-v2.3.0}"
+AXE_REPO="${SEKANS_AXE_REPO:-https://github.com/cameroncooke/AXe.git}"
+AXE_BRANCH="${SEKANS_AXE_BRANCH:-main}"
+AXE_REF="${SEKANS_AXE_REF:-v2.4.1}"
+AXE_BASE_VERSION="${SEKANS_AXE_BASE_VERSION:-v2.4.1}"
 DEFAULT_DEST="${XDG_DATA_HOME:-$HOME/.local/share}/sekans/axe"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/sekans/axe-src"
 
@@ -21,7 +21,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Build and install the pinned bilalbayram/AXe sidecar bundle for Sekans (macOS only).
+Build and install the pinned AXe sidecar bundle for Sekans (macOS only; default cameroncooke/AXe v2.4.1).
 
 Options:
   --dest <DIR>  Install bundle into DIR (default: \$XDG_DATA_HOME/sekans/axe or ~/.local/share/sekans/axe)
@@ -91,14 +91,14 @@ else
   git -C "$CACHE_DIR" fetch origin "$AXE_BRANCH"
 fi
 
-# Fetch tags so AXe's build plugin embeds semver (e.g., v2.3.0-1-g3e6ad07) into `axe --version`.
-git -C "$CACHE_DIR" fetch --tags origin
+# Fetch tags so AXe's build plugin embeds semver (e.g., v2.4.1) into `axe --version`.
+git -C "$CACHE_DIR" fetch --tags --force origin
 
 if ! git -C "$CACHE_DIR" cat-file -e "${AXE_REF}^{commit}" 2>/dev/null; then
   git -C "$CACHE_DIR" fetch origin "$AXE_REF"
 fi
 
-git -C "$CACHE_DIR" checkout --force --detach "$AXE_REF"
+git -C "$CACHE_DIR" checkout --force --detach "${AXE_REF}^{commit}"
 RESOLVED_SHA="$(git -C "$CACHE_DIR" rev-parse --short=7 HEAD)"
 DESCRIBE_VER="$(git -C "$CACHE_DIR" describe --tags --match 'v[0-9]*' 2>/dev/null || true)"
 BUILD_AXE_VERSION="${AXE_VERSION:-${DESCRIBE_VER:-${AXE_BASE_VERSION}-sekans-${RESOLVED_SHA}}}"

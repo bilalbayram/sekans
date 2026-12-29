@@ -45,6 +45,42 @@ pub fn find_axe_bin() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Ok(libexec) = std::env::var("SEKANS_LIBEXEC_DIR") {
+        let trimmed = libexec.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("axe").join("axe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed).join("sekans").join("axe").join("axe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let xdg_default = PathBuf::from(trimmed)
+                .join(".local")
+                .join("share")
+                .join("sekans")
+                .join("axe")
+                .join("axe");
+            if xdg_default.is_file() {
+                return Some(xdg_default);
+            }
+            let dot_sekans = PathBuf::from(trimmed).join(".sekans").join("axe").join("axe");
+            if dot_sekans.is_file() {
+                return Some(dot_sekans);
+            }
+        }
+    }
     if let Some(in_path) = find_in_path("axe") {
         return Some(in_path);
     }

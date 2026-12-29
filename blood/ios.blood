@@ -1068,9 +1068,10 @@ pub fn get_display_size(udid: str) -> DisplayInfo needs { std.sys.Env, std.sys.F
 // =========================================================================
 
 /// Recycle long-lived `axe stream-video` children periodically to bound upstream
-/// CoreGraphics/CGImage memory accumulation inside older AXe (< 2.3.0, ~6 MB/frame).
-/// AXe >= 2.3.0 (e.g., `bilalbayram/AXe` direct-CGImage build) uses flat memory and
-/// relaxes recycling to avoid periodic frame-pacing hitches.
+/// CoreGraphics/CGImage memory accumulation inside older AXe (< 2.4.0, ~6 MB/frame).
+/// AXe >= 2.4.0 (upstream v2.4.0+/v2.4.1) and the prior `bilalbayram/AXe` direct-CGImage
+/// fork builds (v2.3.0-1-g3e6ad07 / v2.3.0-sekans-*) use flat memory and relax recycling
+/// to avoid periodic frame-pacing hitches.
 pub const AXE_STREAM_RECYCLE_FRAMES: u64 = 60u64
 pub const AXE_STREAM_RECYCLE_NS: u64 = 15000000000u64
 pub const AXE_STREAM_RECYCLE_FRAMES_MODERN: u64 = 36000u64
@@ -1123,7 +1124,15 @@ pub fn parse_axe_semver(raw: str) -> Option<(u64, u64, u64)> {
 
 pub fn is_leak_free_axe_version(raw: str) -> bool {
     match parse_axe_semver(raw) {
-        .Some((major, minor, _)) => major > 2u64 || (major == 2u64 && minor >= 3u64),
+        .Some((major, minor, _)) => {
+            if major > 2u64 || (major == 2u64 && minor >= 4u64) {
+                true
+            } else if major == 2u64 && minor == 3u64 {
+                raw.contains("3e6ad07") || raw.contains("sekans")
+            } else {
+                false
+            }
+        },
         .None => false,
     }
 }

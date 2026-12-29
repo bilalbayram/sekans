@@ -502,14 +502,16 @@ fn offline_html(target: &str, upstream: &str, err: &str) -> String {
     let safe_err = escape_html_text(&crate::agent::redact_text(err));
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Target offline · {safe_target}</title>
-<style>body{{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;background:#0f172a;color:#e2e8f0;padding:24px}}
-.card{{max-width:520px;background:#1e293b;border:1px solid #334155;border-radius:10px;padding:24px}}
-h1{{margin:0 0 8px;font-size:18px;color:#fff}}p{{margin:0 0 12px;color:#94a3b8;font-size:14px;line-height:1.5}}
-code{{background:#0f172a;padding:2px 6px;border-radius:4px;color:#38bdf8;font-size:12px}}
-.err{{font-family:ui-monospace,monospace;font-size:12px;color:#fca5a5;background:#450a0a;padding:10px;border-radius:6px;overflow-wrap:anywhere}}</style></head>
+<style>body{{margin:0;min-height:100vh;display:grid;place-items:center;font-family:-apple-system,BlinkMacSystemFont,Inter,sans-serif;background:#09090b;color:#f4f4f5;padding:24px;-webkit-font-smoothing:antialiased}}
+.card{{max-width:500px;width:100%;background:#141417;border:1px solid rgba(255,255,255,0.12);border-radius:11px;padding:22px;box-shadow:0 20px 52px rgba(0,0,0,0.55)}}
+h1{{margin:0 0 8px;font-size:16px;font-weight:650;color:#fafafa}}p{{margin:0 0 12px;color:#a1a1aa;font-size:13.5px;line-height:1.5}}
+code{{background:#09090b;border:1px solid rgba(255,255,255,0.08);padding:2px 6px;border-radius:5px;color:#60a5fa;font-size:12px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}
+.err{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;color:#fda4af;background:rgba(225,29,72,0.10);border:1px solid rgba(225,29,72,0.28);padding:10px 11px;border-radius:7px;overflow-wrap:anywhere;margin-bottom:14px}}
+button{{appearance:none;background:#f4f4f5;color:#09090b;border:none;border-radius:6px;padding:7px 14px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}}button:hover{{background:#e4e4e7}}</style></head>
 <body><div class="card"><h1>Target app is currently offline: <code>{safe_target}</code></h1>
-<p>Sekans proxy could not connect to <code>{safe_upstream}</code>. Start your local dev server and click <strong>Reload</strong> in the top bar.</p>
-<div class="err">{safe_err}</div></div></body></html>"#
+<p>Sekans proxy could not connect to <code>{safe_upstream}</code>. Start your local dev server and click <strong>Retry</strong>.</p>
+<div class="err">{safe_err}</div>
+<button type="button" onclick="location.reload()">Retry</button></div></body></html>"#
     )
 }
 
@@ -530,46 +532,90 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
 
   let pickMode = false;
   let hovered = null;
+  let hoveredLabel = "";
   let activePopover = null;
+  let activePopoverKey = "";
   let activeCtxMenu = null;
   let dispatchActionLabel = "Save & Copy";
   let allScreenPins = [];
+  let focusSeq = 0;
+  let pinRaf = 0;
+  let moveRaf = 0;
+  let pendingMove = null;
   const recentBreadcrumbs = [];
   const recentFailedRequests = [];
+  const draftNotes = new Map();
+  const pinNodesById = new Map();
+  const HL = {{ rect: null, snapRaf: 0 }};
+
+  const bridgeStyle = document.createElement("style");
+  bridgeStyle.id = "__sekans_style";
+  bridgeStyle.textContent = `
+    #__sekans_highlight {{
+      position: fixed; left: 0; top: 0; width: 0; height: 0;
+      z-index: 2147483644; pointer-events: none; opacity: 0;
+      contain: layout style;
+      transition: opacity 90ms linear, transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    #__sekans_highlight[data-on="1"] {{ opacity: 1; will-change: transform; }}
+    #__sekans_highlight > i {{
+      position: absolute; left: 0; top: 0; display: block; transform-origin: 0 0;
+      transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    #__sekans_highlight[data-on="1"] > i {{ will-change: transform; }}
+    #__sekans_highlight.snap, #__sekans_highlight.snap > i {{ transition-duration: 0ms !important; }}
+    #__sekans_highlight .h-fill {{ width: 100px; height: 100px; background: rgba(225, 29, 72, 0.08); }}
+    #__sekans_highlight .h-x {{ width: 100px; height: 2px; background: #e11d48; }}
+    #__sekans_highlight .h-y {{ width: 2px; height: 100px; background: #e11d48; }}
+    #__sekans_tip {{
+      position: fixed; left: 0; top: 0; pointer-events: none; z-index: 2147483645;
+      background: rgba(22, 22, 26, 0.95); backdrop-filter: blur(8px);
+      color: #f4f4f5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; padding: 4px 8px; border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+      max-width: 440px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      opacity: 0; transition: opacity 85ms ease, transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    #__sekans_tip[data-on="1"] {{ opacity: 1; }}
+    .__sk_pin_dot {{
+      position: fixed; left: 0; top: 0; width: 22px; height: 22px; padding: 0;
+      border-radius: 999px; background: #e11d48; color: #fff;
+      border: 1.5px solid #fff;
+      box-shadow: 0 0 0 1px rgba(0,0,0,0.45), 0 3px 10px rgba(0,0,0,0.35);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px; font-weight: 700; display: grid; place-items: center;
+      pointer-events: auto; cursor: pointer;
+      transition: background 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
+    }}
+    .__sk_pin_dot.dim {{ opacity: 0.35; }}
+    .__sk_pin_dot.resolved {{ background: #10b981; }}
+    .__sk_pin_dot.exiting {{ opacity: 0; pointer-events: none; }}
+    #__sekans_pulse {{
+      position: fixed; left: 0; top: 0; pointer-events: none; z-index: 2147483646;
+      border: 2px solid #e11d48; background: rgba(225, 29, 72, 0.10);
+      box-shadow: 0 0 0 1px rgba(9, 9, 11, 0.45), 0 0 0 6px rgba(225, 29, 72, 0.18);
+      border-radius: 6px; opacity: 0; display: none;
+      transition: opacity 180ms ease-out;
+    }}
+    @keyframes __sk_sonar {{
+      0% {{ opacity: 0.65; transform: scale(1); }}
+      100% {{ opacity: 0; transform: scale(1.12); }}
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      #__sekans_highlight, #__sekans_highlight > i, #__sekans_tip, .__sk_pin_dot, #__sekans_pulse {{
+        transition-duration: 1ms !important; animation: none !important;
+      }}
+    }}
+  `;
 
   const highlight = document.createElement("div");
   highlight.id = "__sekans_highlight";
-  Object.assign(highlight.style, {{
-    position: "fixed",
-    pointerEvents: "none",
-    zIndex: "2147483644",
-    border: "2px solid #e11d48",
-    background: "rgba(225, 29, 72, 0.09)",
-    borderRadius: "5px",
-    display: "none",
-    transition: "all 50ms ease-out",
-  }});
+  highlight.innerHTML = '<i class="h-fill"></i><i class="h-x"></i><i class="h-x"></i><i class="h-y"></i><i class="h-y"></i>';
+  const [hlFill, hlTop, hlBot, hlLeft, hlRight] = highlight.children;
 
   const tip = document.createElement("div");
   tip.id = "__sekans_tip";
-  Object.assign(tip.style, {{
-    position: "fixed",
-    pointerEvents: "none",
-    zIndex: "2147483645",
-    background: "#0f172a",
-    color: "#f8fafc",
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    fontSize: "11px",
-    padding: "4px 8px",
-    borderRadius: "5px",
-    border: "1px solid #334155",
-    boxShadow: "0 6px 18px rgba(0,0,0,0.4)",
-    display: "none",
-    maxWidth: "460px",
-    whiteSpace: "nowrap",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-  }});
 
   const pinLayer = document.createElement("div");
   pinLayer.id = "__sekans_pins";
@@ -582,20 +628,10 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
 
   const pulseRing = document.createElement("div");
   pulseRing.id = "__sekans_pulse";
-  Object.assign(pulseRing.style, {{
-    position: "fixed",
-    pointerEvents: "none",
-    zIndex: "2147483646",
-    border: "2px solid #f43f5e",
-    background: "rgba(244, 63, 94, 0.14)",
-    boxShadow: "0 0 0 6px rgba(244, 63, 94, 0.25)",
-    borderRadius: "6px",
-    display: "none",
-    transition: "opacity 280ms ease-out",
-  }});
 
   function ensureMounted() {{
     if (!document.body) return;
+    if (!bridgeStyle.isConnected && document.head) document.head.appendChild(bridgeStyle);
     if (!highlight.isConnected) document.body.appendChild(highlight);
     if (!tip.isConnected) document.body.appendChild(tip);
     if (!pinLayer.isConnected) document.body.appendChild(pinLayer);
@@ -605,6 +641,38 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     document.addEventListener("DOMContentLoaded", ensureMounted);
   }} else {{
     ensureMounted();
+  }}
+
+  function paintHighlight(r, immediate = false) {{
+    ensureMounted();
+    const prev = HL.rect;
+    const far = !prev || Math.hypot(r.left - prev.left, r.top - prev.top) > Math.min(window.innerWidth, window.innerHeight) * 0.5;
+    const snap = immediate || far || r.width <= 0 || r.height <= 0;
+    highlight.classList.toggle("snap", snap);
+    highlight.dataset.on = "1";
+    const sx = Math.max(0.01, r.width / 100);
+    const sy = Math.max(0.01, r.height / 100);
+    highlight.style.transform = `translate3d(${{r.left}}px, ${{r.top}}px, 0)`;
+    hlFill.style.transform = `scale(${{sx}}, ${{sy}})`;
+    hlTop.style.transform = `scaleX(${{sx}})`;
+    hlBot.style.transform = `translate3d(0, ${{Math.max(0, r.height - 2)}}px, 0) scaleX(${{sx}})`;
+    hlLeft.style.transform = `scaleY(${{sy}})`;
+    hlRight.style.transform = `translate3d(${{Math.max(0, r.width - 2)}}px, 0, 0) scaleY(${{sy}})`;
+    HL.rect = {{ left: r.left, top: r.top, width: r.width, height: r.height }};
+    if (snap) {{
+      cancelAnimationFrame(HL.snapRaf);
+      HL.snapRaf = requestAnimationFrame(() => requestAnimationFrame(() => highlight.classList.remove("snap")));
+    }}
+  }}
+
+  function hideHighlight() {{
+    delete highlight.dataset.on;
+    delete tip.dataset.on;
+    HL.rect = null;
+    hovered = null;
+    hoveredLabel = "";
+    cancelAnimationFrame(HL.snapRaf);
+    highlight.classList.remove("snap");
   }}
 
   function post(payload) {{
@@ -888,11 +956,18 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     }}
   }}
 
-  function closePopover() {{
+  function closePopover(discardDraft = false) {{
     closeCtxMenu();
     if (activePopover) {{
+      const ta = activePopover.querySelector("#__sk_note");
+      if (!discardDraft && activePopoverKey && ta && ta.value.trim()) {{
+        draftNotes.set(activePopoverKey, ta.value);
+      }} else if (discardDraft && activePopoverKey) {{
+        draftNotes.delete(activePopoverKey);
+      }}
       activePopover.remove();
       activePopover = null;
+      activePopoverKey = "";
     }}
   }}
 
@@ -936,47 +1011,59 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
   }}
 
   function openInlinePopover(rect, info, defaultNote = "") {{
-    closePopover();
+    closePopover(false);
     ensureMounted();
     const pop = document.createElement("div");
     pop.id = "__sekans_popover";
-    const popW = 368;
+    const popW = Math.min(360, window.innerWidth - 20);
     const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left));
-    const preferBelow = rect.bottom + 240 < window.innerHeight;
-    const top = preferBelow ? rect.bottom + 8 : Math.max(10, rect.top - 240);
+    const preferBelow = rect.bottom + 220 < window.innerHeight;
+    const top = preferBelow ? rect.bottom + 8 : Math.max(10, rect.top - 220);
+    const originX = Math.max(16, Math.min(popW - 16, (rect.left + rect.width / 2) - left));
+    const originY = preferBelow ? "0%" : "100%";
     Object.assign(pop.style, {{
       position: "fixed",
       left: left + "px",
       top: top + "px",
       width: popW + "px",
       zIndex: "2147483647",
-      background: "#111113",
-      color: "#fafafa",
-      border: "1px solid rgba(255,255,255,0.14)",
+      background: "rgba(22, 22, 26, 0.96)",
+      backdropFilter: "blur(12px)",
+      color: "#f4f4f5",
+      border: "1px solid rgba(255,255,255,0.16)",
       borderRadius: "10px",
       padding: "10px",
-      boxShadow: "0 20px 56px rgba(0,0,0,0.65)",
+      boxShadow: "0 18px 48px rgba(0,0,0,0.62)",
       fontFamily: "-apple-system, BlinkMacSystemFont, Inter, sans-serif",
       fontSize: "12px",
+      transformOrigin: `${{originX}}px ${{originY}}`,
+      opacity: "0",
+      transform: `translate3d(0, ${{preferBelow ? -4 : 4}}px, 0) scale(0.96)`,
+      transition: "opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 170ms cubic-bezier(0.22, 1, 0.36, 1)",
     }});
 
     const compLine = info.componentStack || `<${{info.tag || "element"}}>`;
     pop.innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px">
-        <div id="__sk_comp" style="font-family:ui-monospace,monospace;font-size:11px;color:#93c5fd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600"></div>
+        <div id="__sk_comp" style="font-family:ui-monospace,monospace;font-size:11px;color:#60a5fa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600"></div>
         <button type="button" id="__sk_close" style="background:transparent;border:none;color:#71717a;cursor:pointer;font-size:14px;padding:0 4px">✕</button>
       </div>
       <div id="__sk_src" style="display:none;font-family:ui-monospace,monospace;font-size:10px;color:#71717a;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis"></div>
       <div id="__sk_props" style="display:none;font-family:ui-monospace,monospace;font-size:10px;color:#a1a1aa;margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
-      <textarea id="__sk_note" spellcheck="false" style="width:100%;box-sizing:border-box;min-height:66px;resize:vertical;background:#09090b;color:#fafafa;border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:8px 9px;font:inherit;outline:none"></textarea>
+      <textarea id="__sk_note" spellcheck="false" style="width:100%;box-sizing:border-box;min-height:64px;resize:vertical;background:#09090b;color:#f4f4f5;border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:8px 9px;font:inherit;outline:none"></textarea>
       <div style="display:flex;gap:6px;margin-top:8px;align-items:center">
-        <button type="button" id="__sk_pin" style="flex:1;background:#222226;color:#fafafa;border:1px solid rgba(255,255,255,0.14);border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11.5px;font-weight:600">Drop Pin</button>
-        <button type="button" id="__sk_agent" style="flex:1;background:#fafafa;color:#09090b;border:1px solid #fafafa;border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11.5px;font-weight:600"></button>
+        <button type="button" id="__sk_pin" style="flex:1;background:#1c1c20;color:#f4f4f5;border:1px solid rgba(255,255,255,0.14);border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11.5px;font-weight:600">Drop Pin</button>
+        <button type="button" id="__sk_agent" style="flex:1;background:#f4f4f5;color:#09090b;border:1px solid #f4f4f5;border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11.5px;font-weight:600"></button>
         <button type="button" id="__sk_copy" title="Copy Grab context" style="background:transparent;color:#a1a1aa;border:1px solid rgba(255,255,255,0.1);border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11px">Copy</button>
       </div>
     `;
     document.body.appendChild(pop);
     activePopover = pop;
+    activePopoverKey = `${{sanitizeUrl(location.pathname)}}|${{info.selector || ""}}`;
+    requestAnimationFrame(() => {{
+      pop.style.opacity = "1";
+      pop.style.transform = "translate3d(0, 0, 0) scale(1)";
+    }});
 
     const compEl = pop.querySelector("#__sk_comp");
     compEl.textContent = compLine;
@@ -995,14 +1082,17 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     ta.placeholder = `Your note… (Enter: Pin · ⌘Enter: ${{dispatchActionLabel}})`;
     const agentBtn = pop.querySelector("#__sk_agent");
     agentBtn.textContent = dispatchActionLabel;
+    const savedDraft = draftNotes.get(activePopoverKey) || "";
     if (defaultNote) ta.value = defaultNote;
+    else if (savedDraft) ta.value = savedDraft;
     const submit = (action) => {{
       const note = (ta.value || "").trim();
       if (!note) {{ ta.focus(); return; }}
+      draftNotes.delete(activePopoverKey);
       post({{ type: "sekans:inline-submit", action, note, ...info }});
-      closePopover();
+      closePopover(true);
     }};
-    pop.querySelector("#__sk_close").onclick = () => closePopover();
+    pop.querySelector("#__sk_close").onclick = () => closePopover(false);
     pop.querySelector("#__sk_pin").onclick = () => submit("pin");
     agentBtn.onclick = () => submit("agent");
     pop.querySelector("#__sk_copy").onclick = async () => {{
@@ -1011,18 +1101,19 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
       try {{
         if (!navigator.clipboard?.writeText) throw new Error("clipboard unavailable");
         await navigator.clipboard.writeText(grabText);
-        copyBtn.textContent = "Copied";
+        copyBtn.textContent = "Copied ✓";
       }} catch (_) {{
         post({{ type: "sekans:copy-request", text: grabText }});
         copyBtn.textContent = "Sent";
       }}
     }};
     ta.addEventListener("keydown", (e) => {{
-      if (e.key === "Escape") {{ e.preventDefault(); closePopover(); }}
+      if (e.isComposing) return;
+      if (e.key === "Escape") {{ e.preventDefault(); closePopover(false); }}
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {{ e.preventDefault(); submit("agent"); }}
       else if (e.key === "Enter" && !e.shiftKey) {{ e.preventDefault(); submit("pin"); }}
     }});
-    setTimeout(() => ta.focus(), 20);
+    requestAnimationFrame(() => ta.focus({{ preventScroll: true }}));
   }}
 
   function openContextMenu(clientX, clientY, el, selectedText) {{
@@ -1041,22 +1132,27 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
       top: top + "px",
       width: menuW + "px",
       zIndex: "2147483647",
-      background: "#111113",
-      color: "#fafafa",
-      border: "1px solid rgba(255,255,255,0.14)",
-      borderRadius: "8px",
+      background: "rgba(22, 22, 26, 0.96)",
+      backdropFilter: "blur(12px)",
+      color: "#f4f4f5",
+      border: "1px solid rgba(255,255,255,0.16)",
+      borderRadius: "9px",
       padding: "4px",
-      boxShadow: "0 16px 40px rgba(0,0,0,0.65)",
+      boxShadow: "0 16px 40px rgba(0,0,0,0.62)",
       fontFamily: "-apple-system, BlinkMacSystemFont, Inter, sans-serif",
       fontSize: "12px",
       display: "flex",
       flexDirection: "column",
       gap: "2px",
+      transformOrigin: "top left",
+      opacity: "0",
+      transform: "scale(0.96) translate3d(0, -3px, 0)",
+      transition: "opacity 120ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1)",
     }});
     const headLabel = (info.componentStack || `<${{info.tag}}>`).slice(0, 34);
     const btnStyle = "text-align:left;background:transparent;color:#e4e4e7;border:none;border-radius:5px;padding:6px 8px;cursor:pointer;font:inherit;display:flex;align-items:center;gap:7px;";
     menu.innerHTML = `
-      <div style="font-family:ui-monospace,monospace;font-size:10px;color:#93c5fd;padding:4px 8px 6px;border-bottom:1px solid rgba(255,255,255,0.08);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${{headLabel.replace(/</g,'&lt;').replace(/>/g,'&gt;')}}</div>
+      <div style="font-family:ui-monospace,monospace;font-size:10px;color:#60a5fa;padding:4px 8px 6px;border-bottom:1px solid rgba(255,255,255,0.08);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${{headLabel.replace(/</g,'&lt;').replace(/>/g,'&gt;')}}</div>
       <button type="button" id="__sk_ctx_pin" style="${{btnStyle}}">Drop Pin / Note</button>
       <button type="button" id="__sk_ctx_copy" style="${{btnStyle}}">Copy Grab Context</button>
       <div style="font-size:10px;color:#71717a;padding:4px 8px 2px;border-top:1px solid rgba(255,255,255,0.08)">Browser menu: Shift + Right-Click</div>
@@ -1067,6 +1163,10 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     }});
     document.body.appendChild(menu);
     activeCtxMenu = menu;
+    requestAnimationFrame(() => {{
+      menu.style.opacity = "1";
+      menu.style.transform = "scale(1) translate3d(0, 0, 0)";
+    }});
 
     menu.querySelector("#__sk_ctx_pin").onclick = () => {{
       closeCtxMenu();
@@ -1099,9 +1199,7 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     ensureMounted();
     document.documentElement.style.cursor = pickMode ? "crosshair" : "";
     if (!pickMode) {{
-      highlight.style.display = "none";
-      tip.style.display = "none";
-      hovered = null;
+      hideHighlight();
     }}
   }}
 
@@ -1115,51 +1213,98 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
     }}
   }}
 
-  function focusPinOnPage(pin) {{
+  function showFocusPulseAt(left, top, width, height, mySeq) {{
+    if (mySeq !== focusSeq) return;
+    Object.assign(pulseRing.style, {{
+      display: "block",
+      opacity: "1",
+      transform: `translate3d(${{Math.max(4, left)}}px, ${{Math.max(4, top)}}px, 0)`,
+      width: Math.max(20, width) + "px",
+      height: Math.max(20, height) + "px",
+    }});
+    setTimeout(() => {{
+      if (mySeq !== focusSeq) return;
+      pulseRing.style.opacity = "0";
+    }}, 900);
+    setTimeout(() => {{
+      if (mySeq !== focusSeq) return;
+      pulseRing.style.display = "none";
+      for (const dot of pinNodesById.values()) dot.classList.remove("dim");
+    }}, 1120);
+  }}
+
+  function waitScrollSettle(target, cb, mySeq) {{
+    let stable = 0;
+    let lastTop = null;
+    const deadline = performance.now() + 450;
+    const tick = () => {{
+      if (mySeq !== focusSeq) return;
+      const r = target.getBoundingClientRect();
+      if (lastTop !== null && Math.abs(r.top - lastTop) < 0.5) stable++;
+      else stable = 0;
+      lastTop = r.top;
+      if (stable >= 2 || performance.now() >= deadline) {{
+        cb(r);
+      }} else {{
+        requestAnimationFrame(tick);
+      }}
+    }};
+    requestAnimationFrame(tick);
+  }}
+
+  function focusPinOnPage(pin, seq = 0) {{
     ensureMounted();
+    const mySeq = seq || ++focusSeq;
+    focusSeq = mySeq;
+    for (const [pid, dot] of pinNodesById.entries()) {{
+      dot.classList.toggle("dim", Boolean(pin?.id && pid !== pin.id));
+    }}
     let target = null;
     if (pin?.selector) {{
       try {{ target = document.querySelector(pin.selector); }} catch (_) {{}}
     }}
     if (target) {{
-      target.scrollIntoView({{ behavior: "smooth", block: "center", inline: "nearest" }});
-      setTimeout(() => {{
-        const r = target.getBoundingClientRect();
-        Object.assign(pulseRing.style, {{
-          display: "block",
-          opacity: "1",
-          left: Math.max(4, r.left - 3) + "px",
-          top: Math.max(4, r.top - 3) + "px",
-          width: Math.max(16, r.width + 6) + "px",
-          height: Math.max(16, r.height + 6) + "px",
-        }});
-        setTimeout(() => {{ pulseRing.style.opacity = "0"; }}, 1100);
-        setTimeout(() => {{ pulseRing.style.display = "none"; }}, 1450);
-      }}, 260);
+      const curR = target.getBoundingClientRect();
+      const inView = curR.top >= 24 && curR.bottom <= window.innerHeight - 24 && curR.left >= 0 && curR.right <= window.innerWidth;
+      if (inView) {{
+        showFocusPulseAt(curR.left - 3, curR.top - 3, curR.width + 6, curR.height + 6, mySeq);
+      }} else {{
+        const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        target.scrollIntoView({{ behavior: reduced ? "auto" : "smooth", block: "center", inline: "nearest" }});
+        waitScrollSettle(target, (r) => {{
+          showFocusPulseAt(r.left - 3, r.top - 3, r.width + 6, r.height + 6, mySeq);
+        }}, mySeq);
+      }}
     }} else if (typeof pin?.x === "number" && typeof pin?.y === "number") {{
       const px = pin.x * window.innerWidth;
       const py = pin.y * window.innerHeight;
-      Object.assign(pulseRing.style, {{
-        display: "block",
-        opacity: "1",
-        left: (px - 18) + "px",
-        top: (py - 18) + "px",
-        width: "36px",
-        height: "36px",
-      }});
-      setTimeout(() => {{ pulseRing.style.opacity = "0"; }}, 1100);
-      setTimeout(() => {{ pulseRing.style.display = "none"; }}, 1450);
+      showFocusPulseAt(px - 18, py - 18, 36, 36, mySeq);
     }}
   }}
 
   function renderPins(pins) {{
     ensureMounted();
     if (Array.isArray(pins)) allScreenPins = pins;
-    pinLayer.innerHTML = "";
     const curPath = normalizePath(location.pathname);
+    const activeIds = new Set();
+
     (allScreenPins || []).forEach((p, idx) => {{
-      if (p.resolved) return;
       if (p.page_url && normalizePath(p.page_url) !== curPath) return;
+      if (p.resolved) {{
+        // Morph previously visible open pin badge to emerald ✓ and fade out smoothly
+        const existing = pinNodesById.get(p.id);
+        if (existing && !existing.dataset.resolving) {{
+          existing.dataset.resolving = "1";
+          existing.classList.add("resolved");
+          existing.textContent = "✓";
+          setTimeout(() => existing.classList.add("exiting"), 560);
+          setTimeout(() => {{
+            existing.remove();
+            if (pinNodesById.get(p.id) === existing) pinNodesById.delete(p.id);
+          }}, 780);
+        }}
+        return;
+      }}
       let px = null;
       let py = null;
       if (p.selector) {{
@@ -1182,76 +1327,81 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
         py = p.y * window.innerHeight;
       }}
       if (px === null || py === null) return;
-      const dot = document.createElement("button");
-      dot.type = "button";
+      activeIds.add(p.id);
+      let dot = pinNodesById.get(p.id);
+      if (!dot) {{
+        dot = document.createElement("button");
+        dot.type = "button";
+        dot.className = "__sk_pin_dot";
+        dot.dataset.sekansPin = p.id;
+        dot.addEventListener("click", (ev) => {{
+          ev.preventDefault();
+          ev.stopPropagation();
+          post({{ type: "sekans:select-pin", pinId: p.id }});
+          focusPinOnPage(p);
+        }});
+        pinLayer.appendChild(dot);
+        pinNodesById.set(p.id, dot);
+      }}
+      delete dot.dataset.resolving;
+      dot.classList.remove("resolved", "exiting");
       dot.textContent = String(idx + 1);
       dot.title = `Pin #${{idx + 1}}`;
-      dot.dataset.sekansPin = p.id;
-      Object.assign(dot.style, {{
-        position: "fixed",
-        left: px + "px",
-        top: py + "px",
-        transform: "translate(-50%, -50%)",
-        width: "22px",
-        height: "22px",
-        padding: "0",
-        borderRadius: "999px",
-        background: "#e11d48",
-        color: "#fff",
-        border: "2px solid #fff",
-        boxShadow: "0 2px 8px rgba(0,0,0,0.35)",
-        fontFamily: "-apple-system, Inter, sans-serif",
-        fontSize: "11px",
-        fontWeight: "700",
-        display: "grid",
-        placeItems: "center",
-        pointerEvents: "auto",
-        cursor: "pointer",
-      }});
-      dot.addEventListener("click", (ev) => {{
-        ev.preventDefault();
-        ev.stopPropagation();
-        post({{ type: "sekans:select-pin", pinId: p.id }});
-        focusPinOnPage(p);
-      }});
-      pinLayer.appendChild(dot);
+      dot.style.transform = `translate3d(${{px - 11}}px, ${{py - 11}}px, 0)`;
     }});
+
+    for (const [pid, dot] of Array.from(pinNodesById.entries())) {{
+      if (!activeIds.has(pid) && !dot.dataset.resolving) {{
+        dot.remove();
+        pinNodesById.delete(pid);
+      }}
+    }}
   }}
 
-  window.addEventListener("scroll", () => {{ if (allScreenPins.length) renderPins(); }}, true);
-  window.addEventListener("resize", () => {{ if (allScreenPins.length) renderPins(); }});
+  function scheduleRenderPins() {{
+    if (pinRaf || !allScreenPins.length) return;
+    pinRaf = requestAnimationFrame(() => {{
+      pinRaf = 0;
+      renderPins();
+      if (pickMode && hovered && hovered.isConnected) {{
+        paintHighlight(hovered.getBoundingClientRect(), true);
+      }}
+    }});
+  }}
+  window.addEventListener("scroll", scheduleRenderPins, true);
+  window.addEventListener("resize", scheduleRenderPins);
 
   document.addEventListener("mousemove", (ev) => {{
     const active = pickMode || ev.altKey;
     if (!active) {{
-      if (!pickMode && highlight.style.display !== "none") {{
-        highlight.style.display = "none";
-        tip.style.display = "none";
-      }}
+      if (!pickMode && highlight.dataset.on === "1") hideHighlight();
       return;
     }}
     if (activePopover && activePopover.contains(ev.target)) return;
-    const el = document.elementFromPoint(ev.clientX, ev.clientY);
-    if (!el || el === highlight || el === tip || el.id?.startsWith("__sekans") || el.dataset?.sekansPin || (activePopover && activePopover.contains(el))) return;
-    hovered = el;
-    const rect = el.getBoundingClientRect();
-    Object.assign(highlight.style, {{
-      display: "block",
-      left: rect.left + "px",
-      top: rect.top + "px",
-      width: rect.width + "px",
-      height: rect.height + "px",
-    }});
-    const rc = inspectReact(el);
-    const sel = cssSelector(el);
-    const label = rc.componentName
-      ? `<${{rc.componentName}}> · ${{el.tagName.toLowerCase()}}${{rc.sourceLocation ? " (" + rc.sourceLocation.split("/").slice(-2).join("/") + ")" : ""}}`
-      : (sel || el.tagName.toLowerCase());
-    tip.textContent = label;
-    Object.assign(tip.style, {{
-      display: "block",
-      left: Math.min(window.innerWidth - 320, Math.max(8, rect.left)) + "px",
-      top: Math.max(8, rect.top - 28) + "px",
+    pendingMove = {{ x: ev.clientX, y: ev.clientY }};
+    if (moveRaf) return;
+    moveRaf = requestAnimationFrame(() => {{
+      moveRaf = 0;
+      if (!pendingMove) return;
+      const {{ x, y }} = pendingMove;
+      pendingMove = null;
+      const el = document.elementFromPoint(x, y);
+      if (!el || el === highlight || el === tip || el.id?.startsWith("__sekans") || el.dataset?.sekansPin || (activePopover && activePopover.contains(el))) return;
+      const rect = el.getBoundingClientRect();
+      paintHighlight(rect, false);
+      if (el !== hovered) {{
+        hovered = el;
+        const rc = inspectReact(el);
+        const sel = cssSelector(el);
+        hoveredLabel = rc.componentName
+          ? `<${{rc.componentName}}> · ${{el.tagName.toLowerCase()}}${{rc.sourceLocation ? " (" + rc.sourceLocation.split("/").slice(-2).join("/") + ")" : ""}}`
+          : (sel || el.tagName.toLowerCase());
+        tip.textContent = hoveredLabel;
+      }}
+      const tx = Math.min(window.innerWidth - 320, Math.max(8, rect.left));
+      const ty = rect.top > 36 ? rect.top - 28 : Math.min(window.innerHeight - 28, rect.bottom + 8);
+      tip.style.transform = `translate3d(${{tx}}px, ${{ty}}px, 0)`;
+      tip.dataset.on = "1";
     }});
   }}, true);
 
@@ -1801,7 +1951,7 @@ pub fn bridge_js(studio_port: u16, capture_response_body: bool) -> String {
       recentFailedRequests.length = 0;
       closePopover();
     }}
-    if (msg.type === "sekans:focus-pin") focusPinOnPage(msg.pin);
+    if (msg.type === "sekans:focus-pin") focusPinOnPage(msg.pin, msg.seq || 0);
     if (msg.type === "sekans:reload") location.reload();
   }});
 
