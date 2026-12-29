@@ -504,17 +504,16 @@
       <div class="sec-label">Agent-Agnostic · 30-Second Setup</div>
       <h2>Connect any MCP coding agent</h2>
       <p class="sec-desc">
-        Sekans serves standard Streamable HTTP MCP on loopback. Point Codex, Cursor, Windsurf, or any MCP client at one URL.
+        Sekans serves standard Streamable HTTP MCP on loopback. Point any MCP client at one URL.
       </p>
       <div class="endpoint-bar">
         <code>http://127.0.0.1:7777/mcp</code>
         <button class="btn-copy" data-copy="http://127.0.0.1:7777/mcp">Copy Endpoint</button>
       </div>
       <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="codex" role="tab" aria-selected="true">Codex CLI</button>
+        <button class="tab active" data-tab="generic" role="tab" aria-selected="true">Generic HTTP MCP</button>
+        <button class="tab" data-tab="codex" role="tab" aria-selected="false">Codex CLI</button>
         <button class="tab" data-tab="cursor" role="tab" aria-selected="false">Cursor</button>
-        <button class="tab" data-tab="windsurf" role="tab" aria-selected="false">Windsurf</button>
-        <button class="tab" data-tab="generic" role="tab" aria-selected="false">Generic HTTP MCP</button>
       </div>
       <div class="code-panel">
         <button class="btn-copy" id="copy-recipe">Copy</button>
@@ -562,15 +561,14 @@ sekans --open</pre>
 
   <script>
     const recipes = {
+      generic: `{\n  "mcpServers": {\n    "sekans": {\n      "type": "http",\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`,
       codex: `codex mcp add sekans --url http://127.0.0.1:7777/mcp`,
-      cursor: `// .cursor/mcp.json\n{\n  "mcpServers": {\n    "sekans": {\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`,
-      windsurf: `// ~/.codeium/windsurf/mcp_config.json\n{\n  "mcpServers": {\n    "sekans": {\n      "serverUrl": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`,
-      generic: `{\n  "mcpServers": {\n    "sekans": {\n      "type": "http",\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`
+      cursor: `// .cursor/mcp.json\n{\n  "mcpServers": {\n    "sekans": {\n      "url": "http://127.0.0.1:7777/mcp"\n    }\n  }\n}`
     };
 
     const recipeEl = document.getElementById('recipe-code');
     const copyRecipeBtn = document.getElementById('copy-recipe');
-    let currentTab = 'codex';
+    let currentTab = 'generic';
 
     function selectTab(key) {
       currentTab = key;

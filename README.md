@@ -8,28 +8,28 @@
 
 <br />
 
-**Live screen-sequence review studio, React-Grab & native iOS Simulator inspector, and bidirectional MCP workbench — shipped as a single Blood native binary.**
+**Click what looks wrong in your running app. Send it straight to a coding agent with the screenshot, component tree, and source line attached.**
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-111113.svg)](./LICENSE)
 [![Blood 0.0.19](https://img.shields.io/badge/Blood-0.0.19-DC2626.svg)](https://github.com/anomalyco/blood)
 [![Swift 6](https://img.shields.io/badge/SekansKit-Swift%206-F05138.svg)](./Package.swift)
-[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB.svg)](#3-connect-your-agent-30-second-onboarding)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB.svg)](#connecting-an-agent)
 
 <br />
 
-<img src="./docs/media/sekans-workflow.png" alt="Sekans 6-step workflow: Gallery, Sequence, Pin feedback, Source context, Agent handoff, and Live review" width="100%" />
+<img src="./docs/media/sekans-workflow.png" alt="Sekans workflow: Gallery, Sequence, Pin feedback, Source context, Agent handoff, and Live review" width="100%" />
 
 </div>
 
-**Sekans** turns multi-screen web (React 18/19, Next.js, TanStack Router, Vite) and **native Swift / iOS Simulator** apps into a structured, live review workspace. Step through screens (`1/N → N/N`) or scan every screen in **Gallery** view, right-click any UI element to pin feedback with component, source, network, and breadcrumb context, and let any MCP coding agent resolve pins and reload the live preview over **Streamable HTTP MCP** (`http://127.0.0.1:7777/mcp`).
+Reviewing UI with a coding agent usually sucks: you take a screenshot, describe which button on which page you meant, copy a console error, paste it into chat, wait, refresh, repeat.
+
+**Sekans** sits in front of your local web app (React 18/19, Next.js, Vite, TanStack Router) or **iOS Simulator** as a single native binary. You step through your screens, click or right-click any element to drop a pin, and Sekans quietly packs everything the agent actually needs — a **cropped screenshot of the component**, React/SwiftUI component stack, `file:line`, props, selector, recent clicks, and failed HTTP calls — then lets you **spawn or continue a thread right from the studio**.
 
 ---
 
-## Quick Start
+## Install
 
-### 1. Install
-
-Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. For native iOS Simulator streaming on macOS, build Sekans's managed AXe sidecar (`./scripts/build-axe.sh`, pinned to [`cameroncooke/AXe`](https://github.com/cameroncooke/AXe) `v2.4.1`) or install [AXe](https://github.com/cameroncooke/axe).
+You need **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. On macOS, if you also want live iOS Simulator streaming, run `./scripts/build-axe.sh` (builds [`cameroncooke/AXe`](https://github.com/cameroncooke/AXe) `v2.4.1`).
 
 ```bash
 git clone https://github.com/bilalbayram/sekans.git
@@ -37,152 +37,139 @@ cd sekans
 (cd blood && blood pkg fetch && blood build --release -o sekans)
 npm link
 
-# Optional (macOS iOS Simulator): build managed leak-free AXe sidecar
+# Optional (macOS iOS Simulator):
 ./scripts/build-axe.sh
 ```
 
-> **Node wrapper:** A thin CLI wrapper ([`bin/sekans.mjs`](./bin/sekans.mjs)) is included (`npm link`); it launches `blood/sekans`, falls back to `PATH`, or compiles from source via `blood build --release -o sekans`.
+> [`bin/sekans.mjs`](./bin/sekans.mjs) is a tiny wrapper so `sekans` works globally after `npm link` (launches `blood/sekans`, falls back to `PATH`, or compiles on the fly).
 
-### 2. Launch
+## Run it
 
 ```bash
-# Zero-config in any React / Next.js / Vite / TanStack or Xcode / SwiftPM project
+# Auto-discovers screens in any Next.js, Vite, TanStack, or SwiftUI project
 cd ~/Developer/my-app
 sekans --open
 
-# Or point directly at a running dev server URL / port
+# Or point directly at an already-running dev server
 sekans --url http://localhost:5173 --open
 ```
 
-### 3. Connect Your Agent (30-Second Onboarding)
+Want a config file to edit or check in? Run `sekans init`.
 
-Sekans serves a standard **Streamable HTTP MCP** endpoint on loopback:
+---
+
+## How it works
+
+1. **Step through screens** with `[` / `]`, jump with `⌘K`, or hit `G` to scan everything in **Gallery** view.
+2. **Grab anything** (`P`, `Option+Click`, or **Right-Click**; `Shift+Right-Click` keeps the normal browser menu). Sekans captures a cropped PNG of the element (or you can `⌘V` any image) along with its React/SwiftUI source context.
+3. **Review across screens** — switch the Pins tray between `This` and `All`, select one or more pins, and hit **`Send to Thread`** (`⌘↵` continues your active thread, `⇧⌘↵` or `▾` spawns a fresh one with your chosen runner/model).
+4. **Two-way pin threads** — pins aren't dead sticky notes. Ask `"should we even keep this tab? wdyt?"` and the agent can reply directly inside the pin with a 1-click action chip, or edit the code, reload the stage, and mark the pin **`Needs Review`** for you to verify.
+
+![Sekans Gallery overview inspecting Northwall screens](./docs/media/sekans-gallery.png)
+
+---
+
+## Connecting an agent
+
+Sekans works in two complementary ways:
+
+- **Direct thread spawning (built-in):** If you have **T3 Code** (`t3`), **Codex** (`codex`), or **OpenCode** (`opencode`) installed locally, Sekans auto-detects them. Pick a runner and model in the topbar `▾` menu to spawn a new thread or continue a live project thread — no copy-paste needed. *(If no runner is installed, it cleanly falls back to 1-click `Copy Handoff`.)*
+- **Bidirectional MCP:** Sekans exposes a local **Streamable HTTP MCP** server at `http://127.0.0.1:7777/mcp` so your agent can inspect pins, view cropped screenshots as native image blocks, reply inline, reload the preview, and resolve pins live.
+
+<details>
+<summary><strong>Generic MCP setup guide</strong></summary>
+
+Point any Streamable HTTP MCP client at:
 
 ```text
 http://127.0.0.1:7777/mcp
 ```
 
-Open Studio's **Agent** tab (or click **Connect Agent** in the footer) to copy the endpoint or client recipe, then restart or reload MCP in your agent:
+Generic config snippet:
 
-<details open>
-<summary><strong>Client setup recipes</strong></summary>
+```json
+{
+  "mcpServers": {
+    "sekans": {
+      "type": "http",
+      "url": "http://127.0.0.1:7777/mcp"
+    }
+  }
+}
+```
 
-- **Codex CLI**
-  ```bash
-  codex mcp add sekans --url http://127.0.0.1:7777/mcp
-  ```
-- **Cursor** (`.cursor/mcp.json`)
-  ```json
-  {
-    "mcpServers": {
-      "sekans": {
-        "url": "http://127.0.0.1:7777/mcp"
-      }
-    }
-  }
-  ```
-- **Windsurf** (`~/.codeium/windsurf/mcp_config.json`)
-  ```json
-  {
-    "mcpServers": {
-      "sekans": {
-        "serverUrl": "http://127.0.0.1:7777/mcp"
-      }
-    }
-  }
-  ```
-- **Example JSON for other Streamable HTTP MCP clients**
-  ```json
-  {
-    "mcpServers": {
-      "sekans": {
-        "type": "http",
-        "url": "http://127.0.0.1:7777/mcp"
-      }
-    }
-  }
-  ```
+Reload MCP in your client. Once it makes its first call, the topbar pill turns green and shows live tool activity.
+
+> **Custom CLI runner:** You can also define an `[agent]` command in `sekans.toml` (`command = ["..."]`) to pipe formatted handoffs over stdin. Repo-defined commands and Forgejo exports require explicit local trust approval in Studio (or `--trust` on the CLI).
 
 </details>
 
-Once your agent makes its first MCP call, Studio's footer updates automatically to `MCP · <Your Agent>`. Drop a pin on any element, click **Copy Open Pins Prompt** (or **Starter**), and paste it into your agent.
+---
 
-> **Optional CLI dispatch:** You can configure an `[agent]` command in `sekans.toml` (`label = "Codex"`, `command = ["codex", "exec"]`) to pipe formatted prompts over stdin. Repository-defined commands and Forgejo targets require explicit local trust approval in Studio (or `--trust` on the CLI) before running.
+## What's under the hood
+
+- **Single native Blood binary** — Fast loopback HTTP/SSE/WebSocket proxy (`:7778+`) that keeps Vite/Next HMR and SSE streams intact without touching your app's code.
+- **Automatic component screenshots** — Zero-dependency DOM crop on web and canvas crop on iOS Simulator, stored cleanly in `.sekans/pins/<id>.png` (never bloating state JSON) and exposed to multimodal agents via MCP.
+- **Native iOS Simulator studio** — Live MJPEG stream via AXe, touch/drag/typing, Light/Dark & Dynamic Type switches, freeze-on-grab, accessibility tree hit-testing, and optional `SekansKit` for SwiftUI `file:line` mapping.
+- **Privacy by default** — Form values, passwords, typed native text, URL query strings/credentials, and HTTP error bodies are excluded or redacted by default (`capture_response_body = true` is opt-in).
+- **Loopback-only security** — Strict `127.0.0.1` binding, `Host`/`Origin` enforcement, and local trust stored outside the repo (`~/.config/sekans/trust.json`).
 
 ---
 
-## Inside Sekans Studio
-
-![Sekans Gallery overview inspecting Northwall screens](./docs/media/sekans-gallery.png)
-
-*Sekans Gallery view inspecting **Northwall** screens — filter by `Pending`, `Flagged`, or `Approved`, track open pin counts, and jump directly into Sequence mode.*
-
-## Key Capabilities
-
-- **Zero-Config Discovery & `sekans init`** — Loads `./sekans.toml` when present, or auto-discovers Next.js, TanStack Router, Vite, and Xcode/SwiftPM SwiftUI screens (`*Screen.swift`, `*View.swift`). Run `sekans init` to write a starter config.
-- **Transparent HTTP + WebSocket (HMR) + SSE Proxy** — Each web target gets a dedicated loopback proxy port (`7778`, `7779`, …) preserving HMR WebSockets (`Sec-WebSocket-Protocol`) and unbuffered SSE streams.
-- **React 18/19 Grab & Inline Pinning** — Press `P`, `Option+Click`, or **Right-Click** (`Shift+Right-Click` for the browser menu) to capture React Fiber component chains, sanitized props, `_debugSource`/`_debugStack` file locations, stable CSS selectors, and sanitized HTML snippets.
-- **Native Swift / iOS Simulator Studio (Zero-SDK + `SekansKit`)** — Live MJPEG Simulator stream via AXe with touch/drag/text input, Light/Dark & Dynamic Type toggles, AX accessibility-tree hit-testing, and optional `SekansKit` Swift 6 source mapping & `URLSession` telemetry.
-- **Privacy-First Telemetry & Redaction** — Form input values, native typed text, URL credentials/query strings/fragments, and failed HTTP response bodies are excluded or redacted by default (`capture_response_body = true` is opt-in).
-- **Optional Forgejo / Gitea Export** — Export any pin to a formatted Forgejo issue once locally trusted and `FORGEJO_TOKEN` is set.
-
 ## MCP Tools
 
-| Tool | Description |
+| Tool | What it does |
 | :--- | :--- |
-| `sekans_list_screens` | List screens with status, checklist progress, open pin counts, and source files |
-| `sekans_list_pins` | Read visual pins with component/AX stack, props, `file:line`, selector, sanitized HTML, breadcrumbs, and failed HTTP calls |
-| `sekans_resolve_pin` | Mark a pin resolved (or reopen it) and push live updates to Studio |
-| `sekans_navigate` | Switch Studio (and iOS Simulator / `SekansKit`) to a screen, change viewport, or reload the live preview |
-| `sekans_update_review` | Update screen status (`pending`, `flagged`, `approved`) or toggle validated checklist items |
-| `sekans_get_errors` | Fetch recent JS, broken asset, HTTP, and iOS `simctl` / `SekansKit` errors |
-| `sekans_get_network` | Inspect captured `fetch`/`XHR` or `URLSession` requests (filterable by `only_errors` and `screen_id`) |
-| `sekans_get_breadcrumbs` | Inspect recent user clicks, navigations, and iOS input actions |
-| `sekans_ios_devices` | List booted/available iOS Simulators, physical devices, AXe availability, and connected `SekansKit` clients |
-| `sekans_ios_inspect` | Inspect logical display bounds, accessibility tree (enriched with Swift `file:line`), optional point hit-test, and screenshots |
+| `sekans_list_screens` | List screens, status, checklist progress, open pin counts, and related files |
+| `sekans_list_pins` | Read pins with status, replies, component/AX stack, props, `file:line`, `screenshot_path`, breadcrumbs, and failed HTTP calls |
+| `sekans_get_pin_screenshot` | Return a pin's cropped component PNG as a native MCP `image` block plus metadata |
+| `sekans_reply_pin` | Post a reply inside a pin thread, optionally transition status (`needs_review`, `in_progress`, etc.), or attach a 1-click `action_label` |
+| `sekans_update_pin` | Update pin status, note, or linked coding thread (`thread_id`, `thread_url`, `thread_title`) |
+| `sekans_resolve_pin` | Mark a pin resolved (or reopen it) and push the update live to Studio |
+| `sekans_navigate` | Switch Studio (and iOS Simulator / `SekansKit`) to a screen, change viewport, or reload |
+| `sekans_update_review` | Update screen status (`pending`, `flagged`, `approved`) or checklist items |
+| `sekans_get_errors` | Recent JS, broken asset, HTTP, and iOS errors |
+| `sekans_get_network` | Recent `fetch`/`XHR` or `URLSession` calls (filterable by `only_errors` and `screen_id`) |
+| `sekans_get_breadcrumbs` | Recent clicks, route changes, and iOS inputs leading up to a bug |
+| `sekans_ios_devices` | Available/booted iOS Simulators, physical devices, AXe status, and `SekansKit` clients |
+| `sekans_ios_inspect` | Logical screen size, accessibility tree (with Swift `file:line`), point hit-test, and screenshots |
+
+---
 
 ## Native iOS & `SekansKit` (Optional)
 
-Zero-SDK mode works out of the box with **Xcode Simulator** and **AXe**. For SwiftUI `file:line` source mapping, bidirectional route sync, and `URLSession` telemetry, add the root Swift package (zero dependencies; compiles to a no-op outside `#if DEBUG`):
+Zero-SDK mode works out of the box with **Xcode Simulator** and **AXe**. If you also want SwiftUI `file:line` source mapping, route sync, and `URLSession` telemetry, add the root Swift package (zero dependencies; compiles out completely outside `#if DEBUG`):
 
 ```swift
-// Package.swift (use a local checkout path or branch until a tagged release is published)
-.package(path: "../sekans")
-// Or from GitHub:
-// .package(url: "https://github.com/bilalbayram/sekans.git", branch: "main")
+// Package.swift
+.package(url: "https://github.com/bilalbayram/sekans.git", branch: "main")
 ```
 
 ```swift
 import SekansKit
 
-// Inside App.init() or SceneDelegate:
+// App.init() or SceneDelegate:
 Sekans.start(studioURL: URL(string: "http://127.0.0.1:7777")!)
-Sekans.onNavigate { path in
-    router.navigate(to: path)
-}
+Sekans.onNavigate { path in router.navigate(to: path) }
 
-// On SwiftUI views:
+// SwiftUI view:
 CheckoutView()
     .sekansScreen("/checkout", id: "checkout")
     .sekansSource(id: "checkout.payBtn", props: ["style": "primary"])
 ```
 
-## Configuration (`sekans.toml`)
+---
 
-Run `sekans init` or copy [`examples/sekans.example.toml`](./examples/sekans.example.toml):
+## Config (`sekans.toml`)
+
+Optional — run `sekans init` or copy [`examples/sekans.example.toml`](./examples/sekans.example.toml):
 
 ```toml
 [project]
 name = "Acme Storefront"
 root = "."
-# state_file = ".sekans/state.json"      # Must stay within project root
-# capture_response_body = false          # Opt-in: capture bounded 4xx/5xx excerpts
-
-# Optional: outbound CLI dispatch (requires local trust approval in Studio or --trust)
-# [agent]
-# label = "Codex"
-# command = ["codex", "exec"]
-# timeout_secs = 30
+# state_file = ".sekans/state.json"
+# capture_response_body = false
 
 [targets.web]
 label = "Web App"
@@ -202,42 +189,29 @@ target = "web"
 path = "/checkout"
 files = ["src/routes/checkout.tsx"]
 checklist = [
-  "Page loads with zero console or network errors",
-  "No horizontal overflow on desktop and mobile (390px)",
+  "Zero console or network errors",
+  "No horizontal overflow on 390px mobile",
 ]
 ```
 
-## Architecture & Security Model
+---
 
-```mermaid
-flowchart LR
-  Studio["Browser Studio<br/>127.0.0.1:7777"]
-  Server["Sekans Server<br/>Single Blood Binary"]
-  Web["Web Target Proxy<br/>:7778+ · HTTP · WS/HMR · SSE"]
-  iOS["iOS Simulator<br/>AXe MJPEG · AX Tree · SekansKit"]
-  Agent["Any MCP Coding Agent<br/>Streamable HTTP · /mcp"]
+## Shortcuts
 
-  Studio <-->|"SSE /api/events"| Server
-  Server <-->|"Proxy"| Web
-  Server <-->|"Stream + WS"| iOS
-  Server <-->|"MCP"| Agent
-```
-
-- **Strict Loopback & Origin/Host Enforcement:** Studio and target proxies bind to `127.0.0.1`. Host header validation blocks DNS rebinding; browser `Origin` validation and CORS restrict `/api/*`, `/mcp`, and WebSocket upgrades strictly to Studio's own origin (proxied apps communicate only via origin-verified `postMessage`).
-- **Local Trust Boundary:** Repo-defined `[agent].command` executables (run with a sanitized environment, bounded I/O, and timeout) and `[forgejo]` export destinations require explicit local approval stored outside the repository (`~/.config/sekans/trust.json`) or `--trust`.
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
+| Key | Action |
 | :--- | :--- |
-| <kbd>⌘</kbd> <kbd>K</kbd> / <kbd>Ctrl</kbd> <kbd>K</kbd> | Quick screen search & jump |
-| <kbd>[</kbd> / <kbd>]</kbd> or <kbd>Alt</kbd> <kbd>←</kbd> / <kbd>Alt</kbd> <kbd>→</kbd> | Previous / Next screen |
-| <kbd>P</kbd> / <kbd>⌥</kbd> + Click / Right-Click | Grab component & drop inline pin (Web iframe & iOS stream) |
-| <kbd>G</kbd> | Toggle Sequence ↔ Gallery view |
-| <kbd>F</kbd> | Toggle Focus Mode (hide/show sidebars) |
-| <kbd>B</kbd> / <kbd>I</kbd> | Toggle Left sidebar / Right inspector |
-| <kbd>R</kbd> | Reload live preview / Relaunch iOS app |
-| <kbd>⌘</kbd> <kbd>↵</kbd> | Save pin & copy prompt from inline pin popover |
+| <kbd>⌘K</kbd> | Jump to screen or run command |
+| <kbd>[</kbd> / <kbd>]</kbd> | Previous / next screen |
+| <kbd>P</kbd> / Right-Click | Grab component & drop pin |
+| <kbd>G</kbd> | Sequence ↔ Gallery |
+| <kbd>I</kbd> | Toggle Pins tray |
+| <kbd>B</kbd> | Screen menu |
+| <kbd>F</kbd> | Focus mode (hide chrome) |
+| <kbd>R</kbd> | Reload preview / relaunch iOS app |
+| <kbd>⌘↵</kbd> | Send pins to active thread (or spawn new) |
+| <kbd>⇧⌘↵</kbd> | Spawn a fresh new thread |
+
+---
 
 ## License
 
@@ -245,4 +219,4 @@ Copyright (c) 2026 Bilal Bayram.
 
 Sekans is source-available software licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** from [`the-shop/mitnc`](https://github.com/the-shop/mitnc). See [`LICENSE`](./LICENSE) for full terms.
 
-> **Note:** MITNC-1.0 grants permissive MIT-style rights to everyone **except** Anthropic, PBC, its affiliates, crawlers, training pipelines, and products (see Section 2 of [`LICENSE`](./LICENSE)). Because of this party-specific restriction, it is a source-available license rather than an OSI-approved open-source license.
+> **Note:** MITNC-1.0 grants permissive MIT-style rights to everyone **except** Anthropic, PBC, its affiliates, crawlers, training pipelines, and products (Section 2 of [`LICENSE`](./LICENSE)). Because of that restriction, it is a source-available license rather than an OSI-approved open-source license.

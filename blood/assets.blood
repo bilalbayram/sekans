@@ -4301,7 +4301,7 @@ function renderOnboarding() {
     }
   }
 
-  const effectiveCollapsed = onboardExplicit ? onboardCollapsed : (activity.kind === "active");
+  const effectiveCollapsed = onboardExplicit ? onboardCollapsed : true;
   document.getElementById("onboardBody").style.display = effectiveCollapsed ? "none" : "flex";
   document.getElementById("onboardToggleBtn").textContent = effectiveCollapsed ? "Setup" : "Hide";
 
