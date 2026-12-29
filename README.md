@@ -29,7 +29,7 @@
 
 ### 1. Install
 
-Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. For native iOS Simulator streaming on macOS, build Sekans's managed AXe sidecar (`./scripts/build-axe.sh`, pinned to [`bilalbayram/AXe`](https://github.com/bilalbayram/AXe) direct-CGImage build) or install [AXe](https://github.com/cameroncooke/axe).
+Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. For native iOS Simulator streaming on macOS, build Sekans's managed AXe sidecar (`./scripts/build-axe.sh`, pinned to [`cameroncooke/AXe`](https://github.com/cameroncooke/AXe) `v2.4.1`) or install [AXe](https://github.com/cameroncooke/axe).
 
 ```bash
 git clone https://github.com/bilalbayram/sekans.git
