@@ -1390,3 +1390,93 @@ fi
         }
     }
 }
+
+test "POST /api/pins with screenshot serves GET /api/pins/:id/screenshot, rejects invalid payloads, and cleans up on DELETE" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-pin-shot-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let shared = Shared.new_mutex(fixture(tmp.path(), 7777))
+        defer Shared.release_mutex(move shared)
+        let watchers = LogWatcherRegistry {}
+
+        // Reject bogus non-PNG payload with 400
+        let bad_req = make_req("POST", "/api/pins", r#"{"screen_id":"home","note":"Bad","screenshot_data_url":"data:image/png;base64,bm90YXBuZw=="}"#)
+        let (bad_route, bad_id) = match_route(bad_req)?
+        let bad_res = buffered(shared, bad_route, bad_id, bad_req, watchers) catch { r => r }
+        assert bad_res.status == 400
+
+        // Valid 1x1 PNG persists and serves via GET /api/pins/:id/screenshot
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let ok_req = make_req("POST", "/api/pins", """
+            {"screen_id":"home","note":"Card clipped","screenshot_data_url":"data:image/png;base64,$png_b64"}
+            """)
+        let (ok_route, ok_id) = match_route(ok_req)?
+        let ok_res = buffered(shared, ok_route, ok_id, ok_req, watchers) catch { r => r }
+        assert ok_res.status == 201
+        let parsed = std.json.Value.parse_bytes(ok_res.body.view_of())?
+        let pin_id = parsed.get("pin")?.get("id")?.as_str() ?? ""
+        assert !pin_id.is_empty()
+        assert parsed.get("pin")?.get("screenshot_path")?.as_str() == Option.Some(".sekans/pins/$pin_id.png")
+
+        let get_req = make_req("GET", "/api/pins/$pin_id/screenshot", "")
+        let (get_route, get_id) = match_route(get_req)?
+        let get_res = buffered(shared, get_route, get_id, get_req, watchers) catch { r => r }
+        assert get_res.status == 200
+        assert get_header(get_res.headers, "Content-Type") == Option.Some("image/png")
+        assert get_res.body.len() >= 8u64 && get_res.body[0] == 0x89u8 && get_res.body[1] == 0x50u8
+
+        // Delete pin removes screenshot and GET returns 404
+        let del_req = make_req("DELETE", "/api/pins/$pin_id", "")
+        let (del_route, del_id) = match_route(del_req)?
+        let del_res = buffered(shared, del_route, del_id, del_req, watchers) catch { r => r }
+        assert del_res.status == 200
+
+        let gone_req = make_req("GET", "/api/pins/$pin_id/screenshot", "")
+        let (gone_route, gone_id) = match_route(gone_req)?
+        let gone_res = buffered(shared, gone_route, gone_id, gone_req, watchers) catch { r => r }
+        assert gone_res.status == 404
+    }
+}
+
+test "POST /api/pins/:id/replies, PATCH status, and cross-screen /api/agent/prompt work end-to-end" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let tmp = std.r#test.TempDir.with_prefix("sekans-pin-thread-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let shared = Shared.new_mutex(fixture(tmp.path(), 7777))
+        defer Shared.release_mutex(move shared)
+        let watchers = LogWatcherRegistry {}
+
+        let p1_req = make_req("POST", "/api/pins", r#"{"screen_id":"home","note":"Home button tight"}"#)
+        let (r1, id1) = match_route(p1_req)?
+        let res1 = buffered(shared, r1, id1, p1_req, watchers) catch { r => r }
+        assert res1.status == 201
+        let pin1_id = std.json.Value.parse_bytes(res1.body.view_of())?.get("pin")?.get("id")?.as_str() ?? ""
+
+        let p2_req = make_req("POST", "/api/pins", r#"{"screen_id":"settings","note":"Settings icon misaligned"}"#)
+        let (r2, id2) = match_route(p2_req)?
+        let res2 = buffered(shared, r2, id2, p2_req, watchers) catch { r => r }
+        assert res2.status == 201
+        let pin2_id = std.json.Value.parse_bytes(res2.body.view_of())?.get("pin")?.get("id")?.as_str() ?? ""
+
+        // Reply on pin 1 and move to needs_review
+        let rep_req = make_req("POST", "/api/pins/$pin1_id/replies", r#"{"body":"Fixed padding","author":"agent","status":"needs_review"}"#)
+        let (rr, rid) = match_route(rep_req)?
+        let rep_res = buffered(shared, rr, rid, rep_req, watchers) catch { r => r }
+        assert rep_res.status == 201
+        let rep_pin = std.json.Value.parse_bytes(rep_res.body.view_of())?.get("pin")?
+        assert rep_pin.get("status")?.as_str() == Option.Some("needs_review")
+        assert rep_pin.get("replies")?.len() == 1
+
+        // Cross-screen batch prompt with screen_id="all"
+        let batch_req = make_req("POST", "/api/agent/prompt", """
+            {"screen_id":"all","pin_ids":[${std.json.encode(pin1_id)},${std.json.encode(pin2_id)}],"thread_mode":"continue"}
+            """)
+        let (br, bid) = match_route(batch_req)?
+        let batch_res = buffered(shared, br, bid, batch_req, watchers) catch { r => r }
+        assert batch_res.status == 200
+        let batch_json = std.json.Value.parse_bytes(batch_res.body.view_of())?
+        assert batch_json.get("pin_count")?.as_u64() == Option.Some(2)
+        let prompt = batch_json.get("prompt")?.as_str() ?? ""
+        assert prompt.contains("Home button tight") && prompt.contains("Settings icon misaligned") && prompt.contains("Fixed padding")
+    }
+}

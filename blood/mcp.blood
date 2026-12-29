@@ -192,6 +192,7 @@ priv fn prepare_mcp(mut core: sekans.runtime.AppCore, req: RpcRequest) -> McpWor
                 match name {
                     "sekans_navigate" => prepare_navigation(mut core, args)?,
                     "sekans_ios_inspect" => McpWork.Inspect { snapshot: prepare_inspection(core, args)? },
+                    "sekans_get_pin_screenshot" => McpWork.Ready { response: pin_screenshot_reply(core, req.id, args)? },
                     _ => McpWork.Ready { response: tool_reply(req.id, call_tool(mut core, name, args)?, false) },
                 }
             } catch {
@@ -299,9 +300,15 @@ priv fn record_activity(
             }
         },
     }
-    if tool.is_some() && client.last_tool != tool {
-        client.last_tool = tool.clone()
-        notify = true
+    if tool is .Some(t) {
+        if client.last_tool != Option.Some(t.clone()) {
+            client.last_tool = Option.Some(t.clone())
+            notify = true
+        }
+        core.mcp_recent_tools.push((t.clone(), seen.clone()))
+        while core.mcp_recent_tools.len() > 6u64 {
+            let _ = try std.Vec.remove(mut core.mcp_recent_tools, 0u64)
+        }
     }
     client.last_seen_at = seen
     core.mcp_client = .Some(move client)
@@ -326,13 +333,56 @@ priv const TOOL_LIST: str = """
         },
         {
             "name": "sekans_list_pins",
-            "description": "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes selector, HTML snippet, React component stack & props, source location, recent breadcrumbs, failed HTTP requests, URL, and note).",
+            "description": "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, selector, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "screen_id": { "type": "string", "description": "Optional filter by screen ID" },
-                    "only_open": { "type": "boolean", "description": "If true (default), return only unresolved pins" }
+                    "only_open": { "type": "boolean", "description": "If true (default), return only unresolved pins" },
+                    "status": { "type": "string", "enum": ["active", "open", "in_progress", "needs_review", "resolved", "all"], "description": "Optional lifecycle status filter (overrides only_open)" }
                 }
+            }
+        },
+        {
+            "name": "sekans_get_pin_screenshot",
+            "description": "Return the captured component screenshot image for a Sekans pin as a native MCP image content block plus pin metadata and local file path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "string", "description": "Pin UUID" }
+                },
+                "required": ["pin_id"]
+            }
+        },
+        {
+            "name": "sekans_reply_pin",
+            "description": "Post a concise reply inside a Sekans pin thread (for answering questions like 'wdyt?', reporting fixes, or proposing a 1-click action) and optionally update pin status (open, in_progress, needs_review, resolved).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "string", "description": "Pin UUID" },
+                    "body": { "type": "string", "description": "Concise reply text (1-3 sentences)" },
+                    "author": { "type": "string", "description": "Optional author label (default: agent)" },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "needs_review", "resolved"], "description": "Optional new pin status" },
+                    "action_label": { "type": "string", "description": "Optional 1-click follow-up action label shown to user (e.g. 'Remove /classification')" }
+                },
+                "required": ["pin_id", "body"]
+            }
+        },
+        {
+            "name": "sekans_update_pin",
+            "description": "Update a Sekans pin lifecycle status (open, in_progress, needs_review, resolved), note, or linked coding thread metadata and immediately update live Studio UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pin_id": { "type": "string", "description": "Pin UUID" },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "needs_review", "resolved"] },
+                    "note": { "type": "string" },
+                    "thread_id": { "type": "string", "description": "Optional linked coding thread ID" },
+                    "thread_url": { "type": "string", "description": "Optional clickable thread URL" },
+                    "thread_title": { "type": "string", "description": "Optional concise thread title" }
+                },
+                "required": ["pin_id"]
             }
         },
         {
@@ -437,7 +487,43 @@ priv fn call_tool(
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sekans.util.SekansError } {
     match name {
         "sekans_list_screens" => list_screens(core, string_field(args, "status") ?? "all"),
-        "sekans_list_pins" => list_pins(core, string_field(args, "screen_id"), bool_field(args, "only_open") ?? true),
+        "sekans_list_pins" => list_pins(core, string_field(args, "screen_id"), bool_field(args, "only_open") ?? true, string_field(args, "status")),
+        "sekans_reply_pin" => {
+            let .Some(id) = string_field(args, "pin_id") else { fail sekans.util.err("pin_id is required") }
+            let .Some(body) = string_field(args, "body") else { fail sekans.util.err("body is required") }
+            let author = string_field(args, "author") ?? "agent"
+            let action_label = string_field(args, "action_label")
+            let next_status: Option<sekans.types.PinStatus> = Option.None
+            if string_field(args, "status") is .Some(raw) {
+                next_status = sekans.types.PinStatus.from_str(raw)
+                if next_status.is_none() { fail sekans.util.err("Invalid pin status: $raw") }
+            }
+            let pin = sekans.runtime.reply_pin_tx(mut core, id, author, body, action_label, next_status, true) catch {
+                sekans.util.SekansError { message } => {
+                    if message == "Unknown pin: $id" { fail sekans.util.err("Pin not found: $id") }
+                    fail sekans.util.err("Failed to persist pin reply: $message")
+                }
+            }
+            "{\"ok\":true,\"pin\":${sekans.state.pin_to_json(pin)}}"
+        },
+        "sekans_update_pin" => {
+            let .Some(id) = string_field(args, "pin_id") else { fail sekans.util.err("pin_id is required") }
+            let next_status: Option<sekans.types.PinStatus> = Option.None
+            if string_field(args, "status") is .Some(raw) {
+                next_status = sekans.types.PinStatus.from_str(raw)
+                if next_status.is_none() { fail sekans.util.err("Invalid pin status: $raw") }
+            }
+            let pin = sekans.runtime.update_pin_full_tx(
+                mut core, id, string_field(args, "note"), next_status, .None,
+                string_field(args, "thread_id"), string_field(args, "thread_url"), string_field(args, "thread_title"), true,
+            ) catch {
+                sekans.util.SekansError { message } => {
+                    if message == "Unknown pin: $id" { fail sekans.util.err("Pin not found: $id") }
+                    fail sekans.util.err("Failed to persist pin update: $message")
+                }
+            }
+            "{\"ok\":true,\"pin\":${sekans.state.pin_to_json(pin)}}"
+        },
         "sekans_resolve_pin" => {
             let .Some(id) = string_field(args, "pin_id") else { fail sekans.util.err("pin_id is required") }
             let resolved = bool_field(args, "resolved") ?? true
@@ -514,14 +600,19 @@ priv fn list_screens(core: sekans.runtime.AppCore, filter: str) -> str {
     out.finish()
 }
 
-priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_open: bool) -> str {
+priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_open: bool, status_filter: Option<str>) -> str {
     let out = std.json.Writer.new()
     out.begin_object()
     out.key("pins")
     out.begin_array()
     let count: u64 = 0
     for p in core.state.pins {
-        if only_open && p.resolved { continue }
+        if status_filter is .Some(sf) {
+            if sf == "active" && p.resolved { continue }
+            if sf != "all" && sf != "active" && p.status.as_str() != sf { continue }
+        } else if only_open && p.resolved {
+            continue
+        }
         if screen_id is .Some(id) && p.screen_id != id { continue }
         out.begin_object()
         out.field("id", p.id)
@@ -534,6 +625,19 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
             out.field_null("screen_files")
         }
         out.field("note", p.note)
+        out.field("status", p.status.as_str())
+        out.key("replies")
+        out.begin_array()
+        for r in p.replies {
+            out.begin_object()
+            out.field("id", r.id)
+            out.field("author", r.author)
+            out.field("body", r.body)
+            out.field("action_label", r.action_label)
+            out.field("created_at", r.created_at)
+            out.end_object()
+        }
+        out.end_array()
         out.field("selector", p.selector)
         out.field("element_tag", p.element_tag)
         out.field("element_text", p.element_text)
@@ -545,9 +649,11 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
         out.field("viewport", p.viewport)
         out.field("breadcrumbs", p.breadcrumbs)
         out.field("failed_requests", p.failed_requests)
+        out.field("screenshot_path", p.screenshot_path)
         out.field("resolved", p.resolved)
         out.field("forgejo_issue_url", p.forgejo_issue_url)
         out.field("agent_task_id", p.agent_task_id)
+        out.field("agent_task_title", p.agent_task_title)
         out.field("created_at", p.created_at)
         out.end_object()
         count += 1
@@ -556,6 +662,50 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
     out.field("count", count)
     out.end_object()
     out.finish()
+}
+
+priv fn pin_screenshot_reply(
+    core: sekans.runtime.AppCore,
+    rpc_id: str,
+    args: std.json.Value,
+) -> McpHttpResponse needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let .Some(pin_id) = string_field(args, "pin_id") else {
+        fail sekans.util.err("pin_id is required")
+    }
+    let found_pin: Option<sekans.types.Pin> = .None
+    for p in core.state.pins {
+        if p.id == pin_id {
+            found_pin = .Some(p.clone())
+            break
+        }
+    }
+    let .Some(pin) = found_pin else {
+        fail sekans.util.err("Pin not found: $pin_id")
+    }
+    let .Some(rel) = pin.screenshot_path else {
+        fail sekans.util.err("Pin $pin_id does not have a screenshot attached")
+    }
+    let abs = sekans.util.safe_join(core.config.project_root, rel)?
+    let bytes = std.sys.Fs.read(abs) catch {
+        std.sys.IoError { .. } => fail sekans.util.err("Pin screenshot file not found on disk: $rel")
+    }
+    let mime = sekans.runtime.pin_screenshot_mime(rel)
+    let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    let meta = std.json.Writer.new()
+    meta.begin_object()
+    meta.field("pin_id", pin.id)
+    meta.field("screen_id", pin.screen_id)
+    meta.field("note", pin.note)
+    meta.field("component_stack", pin.component_stack)
+    meta.field("source_location", pin.source_location)
+    meta.field("screenshot_path", rel)
+    meta.field("mime_type", mime)
+    meta.field("bytes", bytes.len())
+    meta.end_object()
+    let pretty_meta = std.json.format_pretty(meta.finish()) ?? "{}"
+    json_response(200, """
+        {"jsonrpc":"2.0","id":$rpc_id,"result":{"content":[{"type":"text","text":${std.json.encode(pretty_meta)}},{"type":"image","data":${std.json.encode(b64)},"mimeType":${std.json.encode(mime)}}],"isError":false}}
+        """)
 }
 
 priv fn update_review(

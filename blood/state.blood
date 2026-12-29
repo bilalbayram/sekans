@@ -27,6 +27,55 @@ priv fn clean_history(items: Vec<str>, limit: u64) -> Vec<str> {
     out
 }
 
+priv fn clean_screenshot_path(value: Option<str>) -> Option<str> {
+    let .Some(s) = value else { return .None }
+    let trimmed = s.trim()
+    if !trimmed.starts_with(".sekans/pins/") || trimmed.len() > 128u64 {
+        return .None
+    }
+    let leaf = trimmed[".sekans/pins/".len()..trimmed.len()].clone()
+    if leaf.is_empty() || leaf.contains("/") || leaf.contains("\\") || leaf.contains("..") {
+        return .None
+    }
+    let lower = sekans.util.to_ascii_lower(leaf)
+    let ext_ok = lower.ends_with(".png") || lower.ends_with(".webp") || lower.ends_with(".jpg")
+    if !ext_ok {
+        return .None
+    }
+    for i in 0..leaf.len() {
+        let b = leaf.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+priv fn clean_replies(items: Vec<sekans.types.PinReply>) -> Vec<sekans.types.PinReply> needs { std.sys.Random } {
+    let out: Vec<sekans.types.PinReply> = []
+    for item in items {
+        if out.len() == 24 { break }
+        let body = sekans.util.take_chars(sekans.redact.redact_text(item.body.trim()), 600)
+        if body.is_empty() { continue }
+        let raw_author = sekans.util.take_chars(sekans.redact.redact_text(item.author.trim()), 32)
+        let author = if raw_author.is_empty() { "agent" } else { raw_author }
+        let rid = if sekans.util.is_valid_pin_id(item.id) { item.id.clone() } else { sekans.util.uuid_v4() }
+        let action_label = clean_text(item.action_label, 80)
+        out.push(sekans.types.PinReply {
+            id: rid,
+            author,
+            body,
+            action_label,
+            created_at: item.created_at.clone(),
+        })
+    }
+    out
+}
+
 pub fn sanitize_pin(mut pin: sekans.types.Pin) needs { std.sys.Random } {
     if !sekans.util.is_valid_pin_id(pin.id) {
         pin.id = sekans.util.uuid_v4()
@@ -47,6 +96,14 @@ pub fn sanitize_pin(mut pin: sekans.types.Pin) needs { std.sys.Random } {
     pin.agent_task_link = clean_url(pin.agent_task_link)
     pin.breadcrumbs = clean_history(pin.breadcrumbs, 200)
     pin.failed_requests = clean_history(pin.failed_requests, 260)
+    pin.screenshot_path = clean_screenshot_path(pin.screenshot_path)
+    pin.agent_task_title = clean_text(pin.agent_task_title, 120)
+    pin.replies = clean_replies(pin.replies)
+    if pin.resolved && pin.status != sekans.types.PinStatus.Resolved {
+        pin.status = sekans.types.PinStatus.Resolved
+    } else if !pin.resolved && pin.status == sekans.types.PinStatus.Resolved {
+        pin.resolved = true
+    }
 }
 
 pub fn new_pin(input: sekans.types.NewPinInput) -> sekans.types.Pin needs { std.sys.Random, std.sys.Clock } {
@@ -73,6 +130,15 @@ pub fn new_pin(input: sekans.types.NewPinInput) -> sekans.types.Pin needs { std.
     pin
 }
 
+@derive(std.Json)
+priv struct PinReplyJson {
+    id: str,
+    author: str,
+    body: str,
+    @std.Json(default: true) action_label: Option<str>,
+    created_at: str,
+}
+
 // Keep aliases and missing-field defaults local to the on-disk format.
 @derive(std.Json)
 priv struct PinJson {
@@ -92,12 +158,36 @@ priv struct PinJson {
     @std.Json(default: true) viewport: Option<str>,
     @std.Json(default: true) breadcrumbs: Vec<str>,
     @std.Json(default: true) failed_requests: Vec<str>,
+    @std.Json(default: true) screenshot_path: Option<str>,
+    @std.Json(default: true) status: Option<str>,
+    @std.Json(default: true) replies: Vec<PinReplyJson>,
     @std.Json(default: true) resolved: bool,
     @std.Json(default: true) forgejo_issue_url: Option<str>,
     @std.Json(default: true) forgejo_issue_number: Option<u64>,
     @std.Json(default: true, alias: "t3_thread_id") agent_task_id: Option<str>,
     @std.Json(default: true, alias: "t3_thread_link") agent_task_link: Option<str>,
+    @std.Json(default: true) agent_task_title: Option<str>,
     created_at: str,
+}
+
+priv fn encode_reply(r: sekans.types.PinReply) -> PinReplyJson {
+    PinReplyJson {
+        id: r.id.clone(),
+        author: r.author.clone(),
+        body: r.body.clone(),
+        action_label: r.action_label.clone(),
+        created_at: r.created_at.clone(),
+    }
+}
+
+priv fn decode_reply(move r: PinReplyJson) -> sekans.types.PinReply {
+    sekans.types.PinReply {
+        id: r.id,
+        author: r.author,
+        body: r.body,
+        action_label: r.action_label,
+        created_at: r.created_at,
+    }
 }
 
 priv fn encode_pin(x: sekans.types.Pin) -> PinJson {
@@ -118,16 +208,29 @@ priv fn encode_pin(x: sekans.types.Pin) -> PinJson {
         viewport: x.viewport.clone(),
         breadcrumbs: x.breadcrumbs.clone(),
         failed_requests: x.failed_requests.clone(),
-        resolved: x.resolved,
+        screenshot_path: x.screenshot_path.clone(),
+        status: Option.Some(x.status.as_str()),
+        replies: x.replies.map { r => encode_reply(r) },
+        resolved: x.resolved || x.status == sekans.types.PinStatus.Resolved,
         forgejo_issue_url: x.forgejo_issue_url.clone(),
         forgejo_issue_number: x.forgejo_issue_number,
         agent_task_id: x.agent_task_id.clone(),
         agent_task_link: x.agent_task_link.clone(),
+        agent_task_title: x.agent_task_title.clone(),
         created_at: x.created_at.clone(),
     }
 }
 
 priv fn decode_pin(move x: PinJson) -> sekans.types.Pin {
+    let parsed_status = match x.status {
+        .Some(raw) => sekans.types.PinStatus.from_str(raw) ?? (if x.resolved { sekans.types.PinStatus.Resolved } else { sekans.types.PinStatus.Open }),
+        .None => if x.resolved { sekans.types.PinStatus.Resolved } else { sekans.types.PinStatus.Open },
+    }
+    let is_resolved = parsed_status == sekans.types.PinStatus.Resolved
+    let decoded_replies: Vec<sekans.types.PinReply> = []
+    for r in move x.replies {
+        decoded_replies.push(decode_reply(move r))
+    }
     sekans.types.Pin {
         id: x.id,
         screen_id: x.screen_id,
@@ -145,11 +248,15 @@ priv fn decode_pin(move x: PinJson) -> sekans.types.Pin {
         viewport: x.viewport,
         breadcrumbs: x.breadcrumbs,
         failed_requests: x.failed_requests,
-        resolved: x.resolved,
+        screenshot_path: x.screenshot_path,
+        status: parsed_status,
+        replies: decoded_replies,
+        resolved: is_resolved,
         forgejo_issue_url: x.forgejo_issue_url,
         forgejo_issue_number: x.forgejo_issue_number,
         agent_task_id: x.agent_task_id,
         agent_task_link: x.agent_task_link,
+        agent_task_title: x.agent_task_title,
         created_at: x.created_at,
     }
 }
@@ -162,6 +269,8 @@ pub fn pin_to_json(x: sekans.types.Pin) -> str {
 priv struct AgentDispatchRecordJson {
     id: str,
     screen_id: str,
+    @std.Json(default: true) screen_ids: Vec<str>,
+    @std.Json(default: true) pin_ids: Vec<str>,
     @std.Json(alias: "thread_id") task_id: str,
     @std.Json(default: true) link: Option<str>,
     title: str,
@@ -175,6 +284,8 @@ priv fn encode_dispatch(x: sekans.types.AgentDispatchRecord) -> AgentDispatchRec
     AgentDispatchRecordJson {
         id: x.id.clone(),
         screen_id: x.screen_id.clone(),
+        screen_ids: x.screen_ids.clone(),
+        pin_ids: x.pin_ids.clone(),
         task_id: x.task_id.clone(),
         link: x.link.clone(),
         title: x.title.clone(),
@@ -189,6 +300,8 @@ priv fn decode_dispatch(move x: AgentDispatchRecordJson) -> sekans.types.AgentDi
     sekans.types.AgentDispatchRecord {
         id: x.id,
         screen_id: x.screen_id,
+        screen_ids: x.screen_ids,
+        pin_ids: x.pin_ids,
         task_id: x.task_id,
         link: x.link,
         title: x.title,

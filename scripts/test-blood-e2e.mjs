@@ -808,8 +808,11 @@ path = "/checkout"
     await bloodInst.stop();
   }
 
-  assert.equal(bloodOut.toolNames.length, 10);
-  ok(`MCP tools/list exposes all 10 tools`);
+  assert.equal(bloodOut.toolNames.length, 13);
+  assert.ok(bloodOut.toolNames.includes("sekans_get_pin_screenshot"));
+  assert.ok(bloodOut.toolNames.includes("sekans_reply_pin"));
+  assert.ok(bloodOut.toolNames.includes("sekans_update_pin"));
+  ok(`MCP tools/list exposes all 13 tools (incl. screenshot, reply & update)`);
 
   assert.match(bloodOut.agentFp, /^[0-9a-f]{64}$/);
   assert.match(bloodOut.forgejoFp, /^[0-9a-f]{64}$/);

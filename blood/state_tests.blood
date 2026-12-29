@@ -117,7 +117,7 @@ test "complete state round trips checks, timestamps, Unicode and integration met
         element_tag: .Some("button"), element_text: .Some("Click"), html_snippet: .Some("<button>"),
         component_stack: .Some("A > B"), component_props: .Some("v=1"), source_location: .Some("a:1"),
         page_url: .Some("https://site.test/"), breadcrumbs: ["open"], failed_requests: ["500"],
-        resolved: true, forgejo_issue_number: .Some(123), forgejo_issue_url: .Some("https://f.test/123"),
+        status: .Resolved, resolved: true, forgejo_issue_number: .Some(123), forgejo_issue_url: .Some("https://f.test/123"),
         agent_task_id: .Some("cmd-a"), agent_task_link: .Some("https://a.test/run"),
     })
     state.agent_dispatches.push(sekans.types.AgentDispatchRecord {

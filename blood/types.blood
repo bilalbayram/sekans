@@ -150,6 +150,46 @@ pub struct ScreenReview {
     pub updated_at: Option<str> = Option.None,
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub enum PinStatus {
+    Open,
+    InProgress,
+    NeedsReview,
+    Resolved,
+}
+
+pub fn PinStatus.as_str(s: PinStatus) -> str {
+    match s {
+        PinStatus.Open => "open",
+        PinStatus.InProgress => "in_progress",
+        PinStatus.NeedsReview => "needs_review",
+        PinStatus.Resolved => "resolved",
+    }
+}
+
+pub fn PinStatus.from_str(s: str) -> Option<PinStatus> {
+    if s == "open" {
+        Option.Some(PinStatus.Open)
+    } else if s == "in_progress" || s == "working" {
+        Option.Some(PinStatus.InProgress)
+    } else if s == "needs_review" || s == "review" {
+        Option.Some(PinStatus.NeedsReview)
+    } else if s == "resolved" || s == "done" {
+        Option.Some(PinStatus.Resolved)
+    } else {
+        Option.None
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct PinReply {
+    pub id: str,
+    pub author: str,
+    pub body: str,
+    pub action_label: Option<str> = Option.None,
+    pub created_at: str,
+}
+
 @derive(std.Eq, std.Show)
 pub struct NewPinInput {
     pub screen_id: str,
@@ -167,6 +207,7 @@ pub struct NewPinInput {
     pub viewport: Option<str> = Option.None,
     pub breadcrumbs: Vec<str> = [],
     pub failed_requests: Vec<str> = [],
+    pub screenshot_data_url: Option<str> = Option.None,
 }
 
 @derive(std.Eq, std.Show)
@@ -187,11 +228,15 @@ pub struct Pin {
     pub viewport: Option<str> = Option.None,
     pub breadcrumbs: Vec<str> = [],
     pub failed_requests: Vec<str> = [],
+    pub screenshot_path: Option<str> = Option.None,
+    pub status: PinStatus = PinStatus.Open,
+    pub replies: Vec<PinReply> = [],
     pub resolved: bool = false,
     pub forgejo_issue_url: Option<str> = Option.None,
     pub forgejo_issue_number: Option<u64> = Option.None,
     pub agent_task_id: Option<str> = Option.None,
     pub agent_task_link: Option<str> = Option.None,
+    pub agent_task_title: Option<str> = Option.None,
     pub created_at: str,
 }
 
@@ -199,6 +244,8 @@ pub struct Pin {
 pub struct AgentDispatchRecord {
     pub id: str,
     pub screen_id: str,
+    pub screen_ids: Vec<str> = [],
+    pub pin_ids: Vec<str> = [],
     pub task_id: str,
     pub link: Option<str> = Option.None,
     pub title: str,

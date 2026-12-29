@@ -204,8 +204,23 @@ test "tools/list matches all ten Rust tool names, descriptions and input schemas
             ),
             (
                 "sekans_list_pins",
-                "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes selector, HTML snippet, React component stack & props, source location, recent breadcrumbs, failed HTTP requests, URL, and note).",
-                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional filter by screen ID"},"only_open":{"type":"boolean","description":"If true (default), return only unresolved pins"}}}"#,
+                "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, selector, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
+                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional filter by screen ID"},"only_open":{"type":"boolean","description":"If true (default), return only unresolved pins"},"status":{"type":"string","enum":["active","open","in_progress","needs_review","resolved","all"],"description":"Optional lifecycle status filter (overrides only_open)"}}}"#,
+            ),
+            (
+                "sekans_get_pin_screenshot",
+                "Return the captured component screenshot image for a Sekans pin as a native MCP image content block plus pin metadata and local file path.",
+                r#"{"type":"object","properties":{"pin_id":{"type":"string","description":"Pin UUID"}},"required":["pin_id"]}"#,
+            ),
+            (
+                "sekans_reply_pin",
+                "Post a concise reply inside a Sekans pin thread (for answering questions like 'wdyt?', reporting fixes, or proposing a 1-click action) and optionally update pin status (open, in_progress, needs_review, resolved).",
+                r#"{"type":"object","properties":{"pin_id":{"type":"string","description":"Pin UUID"},"body":{"type":"string","description":"Concise reply text (1-3 sentences)"},"author":{"type":"string","description":"Optional author label (default: agent)"},"status":{"type":"string","enum":["open","in_progress","needs_review","resolved"],"description":"Optional new pin status"},"action_label":{"type":"string","description":"Optional 1-click follow-up action label shown to user (e.g. 'Remove /classification')"}},"required":["pin_id","body"]}"#,
+            ),
+            (
+                "sekans_update_pin",
+                "Update a Sekans pin lifecycle status (open, in_progress, needs_review, resolved), note, or linked coding thread metadata and immediately update live Studio UI.",
+                r#"{"type":"object","properties":{"pin_id":{"type":"string","description":"Pin UUID"},"status":{"type":"string","enum":["open","in_progress","needs_review","resolved"]},"note":{"type":"string"},"thread_id":{"type":"string","description":"Optional linked coding thread ID"},"thread_url":{"type":"string","description":"Optional clickable thread URL"},"thread_title":{"type":"string","description":"Optional concise thread title"}},"required":["pin_id"]}"#,
             ),
             (
                 "sekans_resolve_pin",
@@ -291,7 +306,7 @@ test "MCP tools roundtrip, persist pin resolution and broadcast web navigation" 
         )
         sekans.runtime.push_breadcrumb(mut core, "click", "<CtaButton> \"Başla\"", .Some("/"), .Some("home"), .None)
         let list = request(mut core, "tools/list", "{}")?
-        assert list.get("tools")?.len() == 10
+        assert list.get("tools")?.len() == 13
         let net = call(mut core, "sekans_get_network", r#"{"only_errors":true}"#)?
         assert net.get("count")?.as_u64() == Option.Some(1)
         assert net.get("requests")?.at(0)?.get("status")?.as_u64() == Option.Some(500)
@@ -675,5 +690,68 @@ test "notifications record activity and preserve the last initialize state" {
         std.sys.Clock.Test.advance(std.time.seconds(1))
         assert post(mut core, body).status == 202
         assert core.mcp_client is .Some(c) && c.initialized && c.last_seen_at != c.connected_at
+    }
+}
+
+test "pin screenshot is stored, returned via sekans_get_pin_screenshot image block, and removed on delete" {
+    provide { McpHost } {
+        let core = test_core()
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let pin = sekans.runtime.create_pin_tx(mut core, sekans.types.NewPinInput {
+            screen_id: "home",
+            note: "Header alignment off",
+            component_stack: .Some("<Header> › <ActionBar>"),
+            source_location: .Some("src/Header.tsx:18"),
+            screenshot_data_url: .Some("data:image/png;base64,$png_b64"),
+        }, false)?
+        let expected_rel = ".sekans/pins/${pin.id}.png"
+        assert pin.screenshot_path == Option.Some(expected_rel.clone())
+        assert std.sys.Fs.exists("/project/$expected_rel")?
+
+        let listed = call(mut core, "sekans_list_pins", r#"{"only_open":true}"#)?
+        assert listed.get("pins")?.at(0)?.get("screenshot_path")?.as_str() == Option.Some(expected_rel.clone())
+
+        let res = request(mut core, "tools/call", """
+            {"name":"sekans_get_pin_screenshot","arguments":{"pin_id":${std.json.encode(pin.id)}}}
+            """)?
+        assert res.get("isError")?.as_bool() == Option.Some(false)
+        let content = res.get("content")?
+        assert content.len() == 2
+        assert content.at(0)?.get("type")?.as_str() == Option.Some("text")
+        let meta = std.json.Value.parse(content.at(0)?.get("text")?.as_str() ?? "")?
+        assert meta.get("screenshot_path")?.as_str() == Option.Some(expected_rel.clone())
+        assert meta.get("mime_type")?.as_str() == Option.Some("image/png")
+        assert content.at(1)?.get("type")?.as_str() == Option.Some("image")
+        assert content.at(1)?.get("mimeType")?.as_str() == Option.Some("image/png")
+        assert content.at(1)?.get("data")?.as_str() == Option.Some(png_b64)
+
+        assert sekans.runtime.delete_pin_tx(mut core, pin.id, false)?
+        assert !(std.sys.Fs.exists("/project/$expected_rel")?)
+    }
+}
+
+test "sekans_reply_pin and sekans_update_pin drive two-way pin thread lifecycle and status filtering" {
+    provide { McpHost } {
+        let core = test_core()
+        seed_pin(mut core)
+        let upd = call(mut core, "sekans_update_pin", r#"{
+            "pin_id":"p1","status":"in_progress","thread_id":"th-99","thread_url":"https://t3.test/t/99","thread_title":"Polish Header"
+        }"#)?
+        assert upd.get("ok")?.as_bool() == Option.Some(true)
+        assert upd.get("pin")?.get("status")?.as_str() == Option.Some("in_progress")
+        assert upd.get("pin")?.get("agent_task_title")?.as_str() == Option.Some("Polish Header")
+
+        let rep = call(mut core, "sekans_reply_pin", r#"{
+            "pin_id":"p1","body":"Safe to remove /classification — only 2 refs.","action_label":"Remove /classification","status":"needs_review"
+        }"#)?
+        assert rep.get("ok")?.as_bool() == Option.Some(true)
+        assert rep.get("pin")?.get("status")?.as_str() == Option.Some("needs_review")
+        assert rep.get("pin")?.get("replies")?.len() == 1
+        assert rep.get("pin")?.get("replies")?.at(0)?.get("action_label")?.as_str() == Option.Some("Remove /classification")
+
+        let rev_only = call(mut core, "sekans_list_pins", r#"{"status":"needs_review"}"#)?
+        assert rev_only.get("count")?.as_u64() == Option.Some(1)
+        assert rev_only.get("pins")?.at(0)?.get("replies")?.len() == 1
+        assert call(mut core, "sekans_list_pins", r#"{"status":"open"}"#)?.get("count")?.as_u64() == Option.Some(0)
     }
 }

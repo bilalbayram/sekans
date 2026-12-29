@@ -2480,6 +2480,432 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
       overflow-wrap: anywhere;
     }
     .pin-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; padding-top: 2px; }
+    .pin-shot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      height: auto;
+      min-height: 54px;
+      max-height: 124px;
+      padding: 6px;
+      margin-top: 2px;
+      border: 1px solid var(--line-subtle);
+      border-radius: 6px;
+      background: radial-gradient(rgba(255,255,255,0.04) 1px, transparent 1px), var(--bg-app);
+      background-size: 10px 10px;
+      overflow: hidden;
+      cursor: zoom-in;
+      transition: border-color 120ms ease, background 120ms ease;
+    }
+    .pin-shot:hover { border-color: var(--line-strong); }
+    .pin-shot img {
+      display: block;
+      max-width: 100%;
+      max-height: 110px;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 4px;
+    }
+
+    /* Pin -> Thread Redesign: Agent Popover, 4-State Glyphs, Batch Dock, Inline Replies */
+    .agent-popover {
+      top: 46px;
+      right: 10px;
+      width: min(344px, calc(100vw - 20px));
+      padding: 11px;
+      gap: 9px;
+      max-height: min(560px, calc(100vh - 70px));
+      overflow-y: auto;
+      transform-origin: top right;
+      z-index: 860;
+    }
+    .ap-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--bg-app);
+      border: 1px solid var(--line-subtle);
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--ink-2);
+    }
+    .ap-feed-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .ap-feed-tool { color: var(--sem-code); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ap-feed-age { color: var(--ink-3); flex-shrink: 0; font-size: 10px; }
+
+    .screen-group-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      height: auto;
+      padding: 4px 3px 2px;
+      border: none;
+      background: transparent;
+      color: var(--ink-3);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .screen-group-hdr:hover { color: var(--ink-1); }
+    .screen-group-route {
+      font-family: var(--mono);
+      font-size: 10px;
+      text-transform: none;
+      font-weight: 500;
+      color: var(--ink-3);
+      opacity: 0.8;
+    }
+
+    .glyph-slot {
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+    .glyph-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 999px;
+      display: inline-block;
+    }
+    .glyph-dot.st-open { border: 1.5px solid #8a8f98; }
+    .glyph-dot.st-in_progress { background: #6366f1; animation: mcp-pulse 2.2s ease-in-out infinite; }
+    .glyph-dot.st-needs_review { background: #f59e0b; box-shadow: 0 0 0 2.5px rgba(245,158,11,0.22); }
+    .glyph-dot.st-resolved { background: #10b981; }
+    .glyph-chk {
+      display: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 4px;
+      border: 1.5px solid #52525b;
+      align-items: center;
+      justify-content: center;
+      font-size: 9px;
+      color: transparent;
+      background: transparent;
+    }
+    .pin-item:hover .glyph-dot,
+    .tray-has-sel .glyph-dot,
+    .pin-item.pin-selected .glyph-dot { display: none; }
+    .pin-item:hover .glyph-chk,
+    .tray-has-sel .glyph-chk,
+    .pin-item.pin-selected .glyph-chk { display: inline-flex; }
+    .pin-item.pin-selected {
+      border-color: rgba(99, 102, 241, 0.55);
+      background: rgba(99, 102, 241, 0.08);
+    }
+    .pin-item.pin-selected .glyph-chk {
+      background: #6366f1;
+      border-color: #6366f1;
+      color: #fff;
+    }
+    .pin-status-lbl { font-size: 10.5px; color: var(--ink-3); white-space: nowrap; }
+    .pin-status-lbl.st-in_progress { color: #a5b4fc; font-weight: 550; }
+    .pin-status-lbl.st-needs_review { color: #fbbf24; font-weight: 550; }
+    .pin-unread-lbl { font-size: 10.5px; color: #38bdf8; font-weight: 550; }
+    .pin-thread-chip {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: #93c5fd;
+      text-decoration: none;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(59, 130, 246, 0.12);
+      border: 1px solid rgba(59, 130, 246, 0.24);
+      max-width: 112px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pin-thread-chip:hover { background: rgba(59, 130, 246, 0.22); }
+
+    .pin-reply-preview {
+      font-size: 11px;
+      color: var(--ink-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 3px 6px;
+      border-radius: 5px;
+      background: rgba(255,255,255,0.03);
+      border-left: 2px solid rgba(99,102,241,0.55);
+    }
+    .pin-thread {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 6px;
+      margin-top: 2px;
+      border-top: 1px solid var(--line-subtle);
+    }
+    .pin-reply-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .pin-reply {
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-app);
+      border: 1px solid var(--line-subtle);
+      font-size: 11.5px;
+      line-height: 1.42;
+      color: var(--ink-1);
+      white-space: pre-wrap;
+    }
+    .pin-reply-who {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      color: var(--ink-3);
+      margin-bottom: 2px;
+    }
+    .pin-reply-who strong { color: #a5b4fc; font-weight: 600; }
+    .pin-reply-who strong.user { color: var(--ink-1); }
+    .pin-reply-row { display: flex; gap: 5px; }
+    .pin-reply-in {
+      flex: 1;
+      min-width: 0;
+      height: 27px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--line-default);
+      background: var(--bg-app);
+      color: var(--ink-1);
+      font: inherit;
+      font-size: 11.5px;
+      outline: none;
+    }
+    .pin-reply-in:focus { border-color: rgba(99, 102, 241, 0.55); }
+    .pin-verify-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.09);
+      border: 1px solid rgba(245, 158, 11, 0.28);
+      font-size: 10.5px;
+      color: #fde68a;
+    }
+
+    .batch-dock {
+      display: none;
+      position: sticky;
+      bottom: 10px;
+      z-index: 20;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin: auto 10px 10px;
+      height: 40px;
+      padding: 0 8px;
+      border-radius: 10px;
+      background: rgba(24, 24, 30, 0.98);
+      backdrop-filter: blur(12px);
+      border: 1px solid var(--line-strong);
+      box-shadow: 0 10px 28px rgba(0,0,0,0.62);
+      flex-shrink: 0;
+    }
+    .batch-dock.on { display: flex; }
+    .crop-stack { display: flex; align-items: center; }
+    .crop-chip {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      border: 1.5px solid #18181e;
+      background: #23232b;
+      overflow: hidden;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 9px;
+      font-weight: 700;
+      color: var(--ink-1);
+      margin-left: -6px;
+    }
+    .crop-chip:first-child { margin-left: 0; }
+    .crop-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .split-handoff {
+      display: inline-flex;
+      align-items: stretch;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #f4f4f5;
+      color: #09090b;
+    }
+    .split-handoff button {
+      border: none;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 0;
+      background: transparent;
+      color: #09090b;
+      font-size: 11px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+    .split-handoff button:hover { background: #e4e4e7; }
+    .split-handoff .split-caret {
+      padding: 0 6px;
+      border-left: 1px solid rgba(9,9,11,0.18);
+      font-size: 9.5px;
+    }
+    .route-popover {
+      width: 308px;
+      padding: 8px;
+      gap: 6px;
+      z-index: 890;
+      transform-origin: top right;
+    }
+    .route-item-sub { display: block; font-size: 10px; color: var(--ink-3); font-weight: 400; margin-top: 1px; }
+    .route-sec-lbl {
+      font-size: 9.5px;
+      font-weight: 650;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--ink-3);
+      padding: 2px 4px 0;
+    }
+    .runner-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .runner-pill {
+      height: 23px;
+      padding: 0 8px;
+      font-size: 10.5px;
+      font-weight: 550;
+      border-radius: 6px;
+      border: 1px solid var(--line-subtle);
+      background: var(--bg-app);
+      color: var(--ink-2);
+    }
+    .runner-pill.active {
+      background: #f4f4f5;
+      border-color: #f4f4f5;
+      color: #09090b;
+      font-weight: 650;
+    }
+    .route-model-sel {
+      width: 100%;
+      height: 27px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--line-default);
+      background: var(--bg-app);
+      color: var(--ink-1);
+      font: inherit;
+      font-size: 11px;
+      outline: none;
+    }
+    .split-thread {
+      display: inline-flex;
+      align-items: stretch;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #f4f4f5;
+      color: #09090b;
+      height: 26px;
+    }
+    .split-thread button {
+      border: none;
+      border-radius: 0;
+      height: 26px;
+      background: transparent;
+      color: #09090b;
+      font-size: 11.5px;
+      font-weight: 650;
+      padding: 0 9px;
+      gap: 5px;
+    }
+    .split-thread button:hover { background: #e4e4e7; }
+    .split-thread .thread-caret {
+      padding: 0 6px;
+      border-left: 1px solid rgba(9, 9, 11, 0.16);
+    }
+
+    .stage-verify-bar {
+      position: absolute;
+      left: 50%;
+      bottom: 14px;
+      transform: translateX(-50%);
+      z-index: 25;
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 9px;
+      background: rgba(18, 18, 22, 0.96);
+      backdrop-filter: blur(10px);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      box-shadow: 0 12px 32px rgba(0,0,0,0.55);
+      font-size: 11.5px;
+      color: #fef3c7;
+      max-width: calc(100% - 28px);
+    }
+    .stage-verify-bar.on { display: flex; }
+    .shot-preview-row {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 6px;
+      border: 1px solid var(--line-subtle);
+      border-radius: 6px;
+      background: var(--bg-app);
+    }
+    .shot-preview-row.on { display: flex; }
+    .shot-preview-row img {
+      max-width: 116px;
+      max-height: 56px;
+      object-fit: contain;
+      border-radius: 4px;
+      border: 1px solid var(--line-subtle);
+      background: #09090b;
+    }
+    .shot-preview-meta {
+      flex: 1;
+      min-width: 0;
+      font-size: 10.5px;
+      color: var(--ink-3);
+      line-height: 1.35;
+    }
+    .shot-lightbox-img {
+      display: block;
+      max-width: 100%;
+      max-height: 68vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 7px;
+      border: 1px solid var(--line-subtle);
+      background: #09090b;
+      margin: 0 auto;
+    }
 
     .badge {
       display: inline-flex;
@@ -2879,12 +3305,12 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
         <kbd>P</kbd>
       </button>
 
-      <div class="split-approve seq-only">
-        <button class="approve-btn approve-main" id="approveBtn" onclick="approveAndNext()" title="Approve and advance to next screen">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline id="approveChkPath" pathLength="1" points="20 6 9 17 4 12"/></svg>
-          <span>Approve</span>
+      <div class="split-thread seq-only" id="topThreadSplit">
+        <button id="topSendBtn" onclick="runRoutedHandoff('default')" title="Send pins to active thread or start a new thread (⌘↵)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" style="width:12px;height:12px"><path d="M22 2L11 13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          <span id="topSendLabel">Send to Thread</span>
         </button>
-        <button class="approve-btn approve-caret" id="approveCaretBtn" onclick="toggleStatusMenu(this)" title="Set status without advancing">
+        <button class="thread-caret" id="topSendCaretBtn" onclick="toggleRoutePopover(this, 'top')" title="Pick agent runner, model, active thread, or + New Thread">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" style="width:11px;height:11px"><polyline points="6 9 12 15 18 9"/></svg>
         </button>
       </div>
@@ -2905,10 +3331,10 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
         <button id="gmLive" onclick="setGalThumbMode('live')">Live</button>
       </div>
 
-      <!-- Living MCP / Agent Pill (Visible in both Sequence & Gallery) -->
-      <button id="mcpPill" onclick="toggleTrayTab('agent')" title="MCP coding agent status &amp; setup">
+      <!-- Living MCP / Agent Pill (Opens compact topbar popover) -->
+      <button id="mcpPill" onclick="toggleAgentPopover()" title="Agent connection, MCP activity &amp; setup">
         <span class="mcp-dot" id="mcpDot"></span>
-        <span id="mcpPillLabel">Connect Agent</span>
+        <span id="mcpPillLabel">Agent · Copy</span>
       </button>
     </div>
   </header>
@@ -2923,6 +3349,11 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
       <div class="grab-chip" id="pickBanner">
         <span id="pickBannerText"><strong>Grab active</strong> — Click an element to pin</span>
         <button class="sm ghost" id="iosUnfreezeBtn" onclick="togglePick(false)" style="color:#fecdd3;height:20px;padding:0 6px">Esc</button>
+      </div>
+      <div class="stage-verify-bar" id="stageVerifyBar">
+        <span id="stageVerifyText"><strong>Ready to verify</strong></span>
+        <button class="sm primary-btn" id="stageVerifyOkBtn" onclick="verifyStageReviewPin()" style="background:#10b981;border-color:#10b981;color:#052e16;height:22px;padding:0 8px">✓ Looks good</button>
+        <button class="sm" onclick="replyStageReviewPin()" style="height:22px;padding:0 8px">Reply</button>
       </div>
 
       <div class="frame-wrap" id="frameWrap">
@@ -3087,6 +3518,95 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
   <button class="menu-item danger" onclick="runOverflowPinAction('delete')">Delete pin</button>
 </div>
 
+<!-- TOPBAR AGENT PILL POPOVER (ZERO-PLUMBING MCP & THREADS) -->
+<div class="pop-surface agent-popover" id="agentPopover">
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+    <div style="display:flex;align-items:center;gap:6px;min-width:0">
+      <span class="mcp-dot waiting" id="agentConnDot"></span>
+      <strong style="font-size:12px;color:var(--ink-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" id="agentConnText">Waiting for MCP client…</strong>
+    </div>
+    <button class="sm ghost" onclick="closeAgentPopover()" style="height:20px;padding:0 5px">✕</button>
+  </div>
+
+  <div id="agentFeedSec" style="display:none;flex-direction:column;gap:4px">
+    <div style="font-size:10px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-3)">Recent MCP Activity</div>
+    <div class="ap-feed" id="agentFeedList"></div>
+  </div>
+
+  <div id="trustApprovalSec" style="display:none;flex-direction:column;gap:6px">
+    <div style="display:flex;align-items:center;justify-content:space-between">
+      <span style="font-size:11px;font-weight:600;color:var(--sem-warn-ink)">Local Project Trust</span>
+      <span style="font-size:10px;color:var(--ink-3)">Approval required</span>
+    </div>
+    <div id="trustApprovalList" style="display:flex;flex-direction:column;gap:6px"></div>
+  </div>
+
+  <div id="dispatchHistorySec" style="display:none;flex-direction:column;gap:5px">
+    <div style="font-size:10px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-3)">Recent Threads</div>
+    <div id="agentHistory" style="display:flex;flex-direction:column;gap:5px"></div>
+  </div>
+
+  <div style="display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--line-subtle);padding-top:8px">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+      <span style="font-size:11px;font-weight:600;color:var(--ink-2)">MCP Endpoint</span>
+      <div style="display:flex;gap:4px">
+        <button class="sm ghost" onclick="copyStarterPrompt(this)" style="height:20px;font-size:10.5px;padding:0 6px" title="Copy starter prompt">Starter</button>
+        <button class="sm ghost" id="onboardToggleBtn" onclick="toggleOnboarding()" style="height:20px;font-size:10.5px;padding:0 6px">Setup</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:5px;align-items:center">
+      <pre class="code-snip" id="mcpEndpointDisplay" style="flex:1;padding:4px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin:0"></pre>
+      <button class="sm" id="copyMcpBtn" onclick="copyMcpUrl(this)" style="height:25px;padding:0 8px;flex-shrink:0">
+        <span class="copy-ico">
+          <svg class="ico-cp" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <svg class="ico-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="20 6 9 17 4 12"/></svg>
+        </span>
+        <span>Copy</span>
+      </button>
+    </div>
+    <div class="onboard-box" id="onboardBody">
+      <div class="seg" id="onboardClientSeg" style="width:100%">
+        <span class="seg-thumb" aria-hidden="true"></span>
+        <button style="flex:1" id="obClaude" onclick="setOnboardClient('claude')">Claude</button>
+        <button style="flex:1" id="obCodex" class="active" onclick="setOnboardClient('codex')">Codex</button>
+        <button style="flex:1" id="obCursor" onclick="setOnboardClient('cursor')">Cursor</button>
+        <button style="flex:1" id="obJson" onclick="setOnboardClient('json')">JSON</button>
+      </div>
+      <div class="code-snip-bar">
+        <span id="onboardHint">Run in your terminal:</span>
+        <button class="sm" id="copyRecipeBtn" onclick="copyOnboardSnippet(this)" style="height:20px;font-size:10.5px;padding:0 7px">Copy</button>
+      </div>
+      <pre class="code-snip" id="onboardCode" style="margin:0"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- THREAD & MODEL ROUTING SPLIT-BUTTON POPOVER -->
+<div class="pop-surface route-popover" id="routePopover">
+  <div class="route-sec-lbl">Runner</div>
+  <div class="runner-pills" id="routeRunnerPills"></div>
+
+  <div id="routeModelWrap" style="display:none;flex-direction:column;gap:4px">
+    <div class="route-sec-lbl">Model (for New Thread)</div>
+    <select class="route-model-sel" id="routeModelSel" onchange="setSelectedModel(this.value)"></select>
+  </div>
+
+  <div id="routeThreadsWrap" style="display:none;flex-direction:column;gap:2px">
+    <div class="route-sec-lbl">Continue Live Thread</div>
+    <div id="routeLiveThreads" style="display:flex;flex-direction:column;gap:2px"></div>
+  </div>
+
+  <div class="menu-div"></div>
+  <button class="menu-item" id="rmNewThreadBtn" style="height:auto;padding:6px 8px;align-items:flex-start;flex-direction:column" onclick="runRoutedHandoff('new')">
+    <span id="rmNewThreadTitle" style="font-weight:600;color:var(--ink-1)">+ New Thread</span>
+    <span class="route-item-sub" id="rmNewThreadSub">Spawn a fresh thread with selected model (⇧⌘↵)</span>
+  </button>
+  <button class="menu-item" style="height:auto;padding:6px 8px;align-items:flex-start;flex-direction:column" onclick="runRoutedHandoff('copy')">
+    <span style="font-weight:600;color:var(--ink-1)">Copy Structured Handoff</span>
+    <span class="route-item-sub">Grouped Markdown + screenshot paths + MCP hint</span>
+  </button>
+</div>
+
 <!-- iOS INLINE PIN POPOVER -->
 <div class="pop-surface ios-popover" id="iosInlinePopover">
   <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
@@ -3094,7 +3614,12 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
     <button class="sm ghost" onclick="closeIosPopover()" style="height:20px;padding:0 5px">✕</button>
   </div>
   <div id="iosPopMeta" style="font-family:var(--mono);font-size:10px;color:var(--ink-3);overflow-wrap:anywhere"></div>
-  <textarea class="box" id="iosPopNote" spellcheck="false" style="min-height:64px" placeholder="Write a note… (Enter: Pin · ⌘Enter: Save &amp; Copy)"></textarea>
+  <div class="shot-preview-row" id="iosPopShotRow">
+    <img id="iosPopShotImg" alt="Component crop">
+    <div class="shot-preview-meta">Component shot attached<br><span style="opacity:.75">⌘V to replace</span></div>
+    <button type="button" class="sm ghost" onclick="clearIosPopoverShot()" title="Remove screenshot" style="height:22px;padding:0 6px">✕</button>
+  </div>
+  <textarea class="box" id="iosPopNote" spellcheck="false" style="min-height:64px" placeholder="Write a note… (Enter: Pin · ⌘Enter: Save &amp; Copy · ⌘V: image)"></textarea>
   <div style="display:flex;gap:5px">
     <button class="sm" onclick="submitIosPopover('pin')" style="flex:1;height:26px">Save Pin</button>
     <button class="sm primary-btn" id="iosPopAgentBtn" onclick="submitIosPopover('agent')" style="flex:1;height:26px">Save &amp; Copy</button>
@@ -3102,13 +3627,12 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
   </div>
 </div>
 
-<!-- FLOATING RIGHT OVERLAY TRAY (ZERO CANVAS REFLOW) -->
+<!-- FLOATING RIGHT OVERLAY TRAY (2 CLEAN TABS: PINS | ISSUES) -->
 <aside class="tray" id="rightTray" aria-label="Sekans Inspector Tray">
   <div class="tray-head">
     <div class="seg" id="trayTabSeg">
       <span class="seg-thumb" aria-hidden="true"></span>
-      <button id="tabBtnTest" class="active" onclick="setTab('test')">Review</button>
-      <button id="tabBtnAgent" onclick="setTab('agent')">Agent</button>
+      <button id="tabBtnTest" class="active" onclick="setTab('test')">Pins<span class="cnt" id="trayPinsCnt"></span></button>
       <button id="tabBtnErr" onclick="setTab('errors')">Issues<span class="cnt" id="errCount"></span></button>
     </div>
     <button class="icon-btn" onclick="closeTray()" title="Close Tray (Esc)">
@@ -3116,16 +3640,31 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
     </button>
   </div>
 
-  <!-- TAB 1: REVIEW & PINS -->
+  <!-- TAB 1: CROSS-SCREEN PINS & THREADS -->
   <div class="pane active" id="paneTest">
-    <div class="sec" id="reviewMetaSec" style="gap:6px">
-      <div class="sec-h">
+    <div class="sec" id="reviewMetaSec" style="gap:6px;padding-bottom:8px">
+      <div class="sec-h" style="gap:6px">
         <div style="display:flex;align-items:center;gap:6px;min-width:0">
-          <span class="st-dot" id="trayStatusDot"></span>
+          <button type="button" class="sm ghost" id="trayStatusBtn" onclick="toggleStatusMenu(this)" title="Change screen review status" style="height:20px;padding:0 4px;gap:4px">
+            <span class="st-dot" id="trayStatusDot"></span>
+          </button>
           <span id="trayScreenName" style="color:var(--ink-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Screen</span>
           <span class="sec-sub" id="screenTargetBadge"></span>
         </div>
-        <button class="sm primary-btn" id="trayQuickHandoffBtn" onclick="sendOpenPinsToAgent()" style="display:none">Copy Open Pins</button>
+        <div class="seg" id="pinScopeSeg" style="flex-shrink:0">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button id="psThis" class="active" onclick="setPinScope('this')" style="height:19px;font-size:10.5px;padding:0 7px">This</button>
+          <button id="psAll" onclick="setPinScope('all')" style="height:19px;font-size:10.5px;padding:0 7px">All (0)</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <div class="seg" id="pinFilterSeg">
+          <span class="seg-thumb" aria-hidden="true"></span>
+          <button id="pfActive" class="active" onclick="setPinFilter('active')" style="height:19px;font-size:10.5px;padding:0 7px">Active</button>
+          <button id="pfReview" onclick="setPinFilter('review')" style="height:19px;font-size:10.5px;padding:0 7px">Review</button>
+          <button id="pfDone" onclick="setPinFilter('done')" style="height:19px;font-size:10.5px;padding:0 7px">Done</button>
+        </div>
+        <button class="sm primary-btn" id="trayQuickHandoffBtn" onclick="sendScopePinsToAgent()" style="display:none;height:22px;padding:0 8px;font-size:11px">Copy Handoff</button>
       </div>
       <details id="filesDisclosure" style="display:none">
         <summary style="font-size:11px;color:var(--ink-3);cursor:pointer;user-select:none" id="filesSummary">Files (0)</summary>
@@ -3143,23 +3682,33 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
       </details>
     </div>
 
-    <div class="sec" style="border-bottom:none;flex:1">
-      <div class="sec-h">
-        <span>Pins <span class="sec-sub" id="pinCountLabel">0 open</span></span>
-        <div class="seg" id="pinFilterSeg">
-          <span class="seg-thumb" aria-hidden="true"></span>
-          <button id="pfOpen" class="active" onclick="setPinFilter('open')" style="height:18px;font-size:10.5px;padding:0 7px">Open</button>
-          <button id="pfAll" onclick="setPinFilter('all')" style="height:18px;font-size:10.5px;padding:0 7px">All</button>
-        </div>
-      </div>
+    <div class="sec" style="border-bottom:none;flex:1;padding-top:8px">
       <div id="pinList" style="display:flex;flex-direction:column;gap:7px"></div>
+    </div>
+
+    <!-- FLOATING 40px BATCH HANDOFF DOCK (Visible when >=1 pin selected) -->
+    <div class="batch-dock" id="batchDock">
+      <div style="display:flex;align-items:center;gap:7px;min-width:0">
+        <div class="crop-stack" id="dockCropStack"></div>
+        <span style="font-size:11px;font-weight:600;color:var(--ink-1);white-space:nowrap" id="dockCountLabel">0 pins</span>
+        <button class="sm ghost" onclick="clearPinSelection()" title="Clear selection (Esc)" style="height:20px;padding:0 5px">✕</button>
+      </div>
+      <div class="split-handoff">
+        <button id="dockPrimaryBtn" onclick="runRoutedHandoff('default')" title="Hand off selected pins (⌘↵)">Send to Thread</button>
+        <button class="split-caret" id="dockCaretBtn" onclick="toggleRoutePopover(this, 'bottom')" title="Choose runner, model &amp; thread">▾</button>
+      </div>
     </div>
 
     <div class="composer" id="trayComposer">
       <button class="composer-trigger" onclick="openTrayComposer()">+ Add general screen note…</button>
       <div class="composer-expanded">
         <div id="pickedInfo" style="display:none"></div>
-        <textarea class="box" id="pinInput" spellcheck="false" placeholder="Write a screen note… (Enter to save · ⌘Enter to save &amp; copy)"></textarea>
+        <div class="shot-preview-row" id="trayShotRow">
+          <img id="trayShotImg" alt="Attached screenshot">
+          <div class="shot-preview-meta">Screenshot attached<br><span style="opacity:.75">⌘V to replace</span></div>
+          <button type="button" class="sm ghost" onclick="clearTrayComposerShot()" title="Remove screenshot" style="height:22px;padding:0 6px">✕</button>
+        </div>
+        <textarea class="box" id="pinInput" spellcheck="false" placeholder="Write a screen note… (Enter to save · ⌘Enter to save &amp; send · ⌘V image)"></textarea>
         <div style="display:flex;gap:6px">
           <button class="sm ghost" onclick="closeTrayComposer()">Cancel</button>
           <button class="sm" onclick="savePin()" style="flex:1">Save Pin</button>
@@ -3169,89 +3718,7 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
     </div>
   </div>
 
-  <!-- TAB 2: AGENT & MCP ONBOARDING -->
-  <div class="pane" id="paneAgent">
-    <div class="sec" id="onboardSec">
-      <div class="sec-h">
-        <span>MCP Connection</span>
-        <button class="sm ghost" id="onboardToggleBtn" onclick="toggleOnboarding()" style="height:20px;font-size:10.5px;padding:0 6px">Hide</button>
-      </div>
-      <div class="status-pill">
-        <span class="mcp-dot waiting" id="agentConnDot"></span>
-        <span id="agentConnText">Waiting for MCP client…</span>
-      </div>
-      <div class="onboard-box" id="onboardBody">
-        <div class="onboard-lead">Point any MCP coding agent at this loopback endpoint, then reload MCP in your agent.</div>
-        <div style="display:flex;gap:6px;align-items:center">
-          <pre class="code-snip" id="mcpEndpointDisplay" style="flex:1;padding:5px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></pre>
-          <button class="sm primary-btn" id="copyMcpBtn" onclick="copyMcpUrl(this)" style="height:27px;padding:0 9px;flex-shrink:0">
-            <span class="copy-ico">
-              <svg class="ico-cp" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-              <svg class="ico-chk" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="20 6 9 17 4 12"/></svg>
-            </span>
-            <span>Copy URL</span>
-          </button>
-        </div>
-        <details id="clientRecipesDetails">
-          <summary style="font-size:11px;color:var(--ink-3);cursor:pointer;user-select:none">Client setup recipes (Codex, Cursor, Windsurf, JSON)</summary>
-          <div style="display:flex;flex-direction:column;gap:6px;margin-top:7px">
-            <div class="seg" id="onboardClientSeg" style="width:100%">
-              <span class="seg-thumb" aria-hidden="true"></span>
-              <button style="flex:1" id="obCodex" class="active" onclick="setOnboardClient('codex')">Codex</button>
-              <button style="flex:1" id="obCursor" onclick="setOnboardClient('cursor')">Cursor</button>
-              <button style="flex:1" id="obWindsurf" onclick="setOnboardClient('windsurf')">Windsurf</button>
-              <button style="flex:1" id="obJson" onclick="setOnboardClient('json')">JSON</button>
-            </div>
-            <div class="code-snip-bar">
-              <span id="onboardHint">Run in your terminal:</span>
-              <button class="sm" id="copyRecipeBtn" onclick="copyOnboardSnippet(this)" style="height:20px;font-size:10.5px;padding:0 7px">Copy</button>
-            </div>
-            <pre class="code-snip" id="onboardCode"></pre>
-          </div>
-        </details>
-      </div>
-    </div>
-
-    <div class="sec" id="trustApprovalSec" style="display:none;gap:8px">
-      <div class="sec-h">
-        <span style="color:var(--sem-warn-ink)">Local Project Trust</span>
-        <span class="sec-sub">Approval required</span>
-      </div>
-      <div id="trustApprovalList" style="display:flex;flex-direction:column;gap:6px"></div>
-    </div>
-
-    <div class="sec">
-      <div class="sec-h">
-        <span>Screen Handoff</span>
-        <span class="sec-sub" id="agentDispatchMode">MCP</span>
-      </div>
-      <div style="display:flex;gap:6px">
-        <button class="primary-btn" id="openPinsAgentBtn" onclick="sendOpenPinsToAgent()" style="flex:1">Copy Open Pins Prompt</button>
-        <button class="sm" onclick="copyStarterPrompt(this)" title="Copy concise MCP starter prompt">Starter</button>
-      </div>
-      <details id="customTaskDetails" style="margin-top:4px">
-        <summary style="font-size:11px;color:var(--ink-3);cursor:pointer;user-select:none">Custom instructions &amp; context</summary>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
-          <textarea class="box" id="agentPrompt" spellcheck="false" placeholder="Describe a custom fix for this screen…"></textarea>
-          <label class="chk-row">
-            <input type="checkbox" id="includeContext" checked>
-            <span>Include open pins and screen errors</span>
-          </label>
-          <div style="display:flex;gap:6px">
-            <button class="primary-btn" id="runAgentBtn" onclick="runScreenAgentAction()" style="flex:1">Copy Prompt</button>
-            <button class="sm" id="copyCustomFallbackBtn" onclick="runScreenAgentAction({ forceCopy: true })" style="display:none">Copy</button>
-          </div>
-        </div>
-      </details>
-    </div>
-
-    <div class="sec" id="dispatchHistorySec" style="display:none;border-bottom:none;flex:1">
-      <div class="sec-h"><span>Dispatched Tasks</span></div>
-      <div id="agentHistory" style="display:flex;flex-direction:column;gap:7px"></div>
-    </div>
-  </div>
-
-  <!-- TAB 3: RUNTIME ERRORS, NETWORK & BREADCRUMBS -->
+  <!-- TAB 2: RUNTIME ERRORS, NETWORK & BREADCRUMBS -->
   <div class="pane" id="paneErrors">
     <div class="sec" style="gap:8px">
       <div class="seg" id="telTabSeg" style="width:100%">
@@ -3276,6 +3743,23 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
   <div class="cmd-box" role="dialog" aria-modal="true" aria-label="Command Palette">
     <input class="cmd-in" id="cmdInput" placeholder="Jump to screen or run command…" oninput="renderCmd()" onkeydown="cmdKey(event)">
     <div class="cmd-list" id="cmdList"></div>
+  </div>
+</div>
+
+<!-- COMPONENT SCREENSHOT LIGHTBOX -->
+<div class="cmd-bg" id="shotLightboxBg" onclick="if(event.target===this)closeShotLightbox()">
+  <div class="cmd-box" style="width:min(760px,92vw);padding:14px;gap:10px" role="dialog" aria-modal="true" aria-label="Component Screenshot">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+      <div style="min-width:0">
+        <div id="shotLightboxTitle" style="font-family:var(--mono);font-size:12px;color:var(--sem-code);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Component Screenshot</div>
+        <div id="shotLightboxSub" style="font-size:11.5px;color:var(--ink-2);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+        <a class="btn sm ghost" id="shotLightboxOpen" href="#" target="_blank" rel="noopener noreferrer" style="display:inline-flex;align-items:center;text-decoration:none;height:24px;padding:0 8px;border:1px solid var(--line-subtle);border-radius:6px;font-size:11px;color:var(--ink-2)">Open ↗</a>
+        <button class="sm ghost" onclick="closeShotLightbox()" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <img id="shotLightboxImg" class="shot-lightbox-img" alt="Captured component screenshot">
   </div>
 </div>
 
@@ -3328,7 +3812,7 @@ pub const STUDIO_HTML_TEMPLATE: str = r###"<!doctype html>
 <div class="toasts" id="toasts"></div>
 
 <script>
-const ALLOWED_ONBOARD_CLIENTS = ["codex", "cursor", "windsurf", "json"];
+const ALLOWED_ONBOARD_CLIENTS = ["claude", "codex", "cursor", "json"];
 const MCP_STALE_MS = 5 * 60 * 1000;
 const prefersReducedMotion = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -3353,7 +3837,16 @@ let pickedEl = null;
 let galFilter = "all";
 let galTargetFilter = "all";
 let galThumbMode = "thumb";
-let pinFilter = "open";
+let pinScope = "this"; // "this" | "all"
+let pinFilter = "active"; // "active" | "review" | "done"
+let selectedPinIds = new Set();
+let expandedPinId = null;
+let unreadReplyPinIds = new Set();
+let stageReviewPinId = null;
+let liveThreads = [];
+let liveModels = [];
+let selectedRunner = safeStorageGet("sekans_runner") || "";
+let selectedModelKey = safeStorageGet("sekans_model") || "";
 let telTab = "errors";
 let activeTrayTab = "test";
 let trayOpen = false;
@@ -3561,18 +4054,68 @@ function restoreFocus() {
   prevFocusEl = null;
 }
 
-/* ================= MCP / AGENT STATE ================= */
+/* ================= MCP / AGENT STATE & NATIVE RUNNERS ================= */
 function getMcpUrl() {
   return DATA?.agent?.mcp_url || (location.origin + "/mcp");
 }
+function getAvailableRunners() {
+  const list = [];
+  if (DATA?.agent?.dispatch?.available) {
+    list.push({ id: "custom", label: DATA.agent.dispatch.label || "Custom CLI", supports_threads: false, supports_models: false });
+  }
+  for (const r of (DATA?.agent?.runners || [])) {
+    list.push(r);
+  }
+  return list;
+}
+function getActiveRunner() {
+  const runners = getAvailableRunners();
+  if (selectedRunner === "copy") return "copy";
+  if (selectedRunner && runners.some(r => r.id === selectedRunner)) return selectedRunner;
+  return runners.length ? runners[0].id : "copy";
+}
+function getActiveRunnerObj() {
+  const id = getActiveRunner();
+  return getAvailableRunners().find(r => r.id === id) || null;
+}
+function setSelectedRunner(id) {
+  selectedRunner = id;
+  safeStorageSet("sekans_runner", id);
+  renderOnboarding();
+  renderRoutePopoverContent();
+}
+function setSelectedModel(val) {
+  selectedModelKey = val;
+  safeStorageSet("sekans_model", val);
+  renderRoutePopoverContent();
+}
+function parseSelectedModel() {
+  if (!selectedModelKey || !selectedModelKey.includes("::")) return { provider: null, model: null };
+  const idx = selectedModelKey.indexOf("::");
+  return { provider: selectedModelKey.slice(0, idx), model: selectedModelKey.slice(idx + 2) };
+}
 function hasAgentDispatch() {
-  return !!DATA?.agent?.dispatch?.available;
+  return getActiveRunner() !== "copy";
 }
 function getAgentDispatchLabel() {
-  return DATA?.agent?.dispatch?.label || "Agent";
+  const obj = getActiveRunnerObj();
+  if (!obj) return "Copy";
+  if (obj.id === "t3") return "T3";
+  return obj.label;
 }
 function getBridgeDispatchLabel() {
-  return "Save & Copy";
+  return hasAgentDispatch() ? `Send to ${getAgentDispatchLabel()}` : "Save & Copy";
+}
+async function refreshLiveThreads() {
+  try {
+    const r = await fetch("/api/agent/threads");
+    if (!r.ok) return;
+    const j = await r.json();
+    liveThreads = Array.isArray(j.threads) ? j.threads : [];
+    liveModels = Array.isArray(j.models) ? j.models : [];
+    renderRoutePopoverContent();
+    renderOnboarding();
+  } catch (_) {}
 }
 function hasPendingTrust() {
   const d = DATA?.agent?.dispatch;
@@ -3582,11 +4125,38 @@ function hasPendingTrust() {
 
 function getOnboardSpec(client) {
   const url = getMcpUrl();
+  if (client === "claude") return { hint: "Run in your terminal:", code: `claude mcp add --transport http sekans ${url}` };
   if (client === "codex") return { hint: "Run in your terminal:", code: `codex mcp add sekans --url ${url}` };
   if (client === "cursor") return { hint: "Add to .cursor/mcp.json:", code: JSON.stringify({ mcpServers: { sekans: { url } } }, null, 2) };
-  if (client === "windsurf") return { hint: "Add to ~/.codeium/windsurf/mcp_config.json:", code: JSON.stringify({ mcpServers: { sekans: { serverUrl: url } } }, null, 2) };
-  if (client === "json") return { hint: "Example JSON for compatible MCP clients:", code: JSON.stringify({ mcpServers: { sekans: { type: "http", url } } }, null, 2) };
+  if (client === "json") return { hint: "MCP client config JSON:", code: JSON.stringify({ mcpServers: { sekans: { type: "http", url } } }, null, 2) };
   return { hint: "Universal Streamable HTTP MCP endpoint:", code: url };
+}
+
+function pinStatusOf(p) {
+  if (!p) return "open";
+  if (p.resolved) return "resolved";
+  const st = String(p.status || "open").toLowerCase();
+  if (st === "in_progress" || st === "needs_review" || st === "resolved") return st;
+  return "open";
+}
+
+function getMostRecentThread() {
+  if (getActiveRunner() === "t3" && liveThreads.length > 0) {
+    const active = liveThreads.find(t => !t.settled);
+    if (active) {
+      return { task_id: active.id, title: active.title || active.id, link: active.link || null, status: active.status };
+    }
+  }
+  const dispatches = DATA?.state?.agent_dispatches || [];
+  if (dispatches.length > 0) {
+    const last = dispatches[dispatches.length - 1];
+    return { task_id: last.task_id, title: last.title || last.task_id, link: last.link || null };
+  }
+  const linked = (DATA?.state?.pins || []).slice().reverse().find(p => p.agent_task_id);
+  if (linked) {
+    return { task_id: linked.agent_task_id, title: linked.agent_task_title || linked.agent_task_id, link: linked.agent_task_link || null };
+  }
+  return null;
 }
 
 function getMcpActivityState() {
@@ -3702,21 +4272,40 @@ function renderOnboarding() {
     connText.textContent = `${client.name} · last seen ${age}`;
     pillLabel.textContent = `${client.name} (idle)`;
   } else {
-    mcpDot.className = "mcp-dot waiting";
-    connDot.className = "mcp-dot waiting";
-    connText.textContent = "Waiting for first MCP call";
-    pillLabel.textContent = trustPending ? "Trust Required" : "Connect Agent";
+    const runnerObj = getActiveRunnerObj();
+    mcpDot.className = trustPending ? "mcp-dot waiting" : (runnerObj ? "mcp-dot live" : "mcp-dot");
+    connDot.className = runnerObj ? "mcp-dot live" : "mcp-dot waiting";
+    connText.textContent = runnerObj ? `${runnerObj.label} ready · MCP listening` : "Copy mode · waiting for MCP";
+    pillLabel.textContent = trustPending ? "Trust Required" : (runnerObj ? runnerObj.label : "Agent · Copy");
     mcpWasLive = false;
   }
 
   const endpointEl = document.getElementById("mcpEndpointDisplay");
   if (endpointEl) endpointEl.textContent = getMcpUrl();
 
+  // Render live recent MCP activity feed inside Agent Popover
+  const recentTools = (DATA?.agent?.recent_tools || []).slice(-5).reverse();
+  const feedSec = document.getElementById("agentFeedSec");
+  const feedList = document.getElementById("agentFeedList");
+  if (feedSec && feedList) {
+    if (recentTools.length > 0) {
+      feedSec.style.display = "flex";
+      feedList.innerHTML = recentTools.map(rt => {
+        const ts = Date.parse(rt.at);
+        const age = Number.isFinite(ts) ? formatAgeLabel(Math.max(0, Date.now() - ts)) : "";
+        return `<div class="ap-feed-row"><span class="ap-feed-tool">✓ ${esc(rt.tool)}</span><span class="ap-feed-age">${esc(age)}</span></div>`;
+      }).join("");
+    } else {
+      feedSec.style.display = "none";
+      feedList.innerHTML = "";
+    }
+  }
+
   const effectiveCollapsed = onboardExplicit ? onboardCollapsed : (activity.kind === "active");
   document.getElementById("onboardBody").style.display = effectiveCollapsed ? "none" : "flex";
   document.getElementById("onboardToggleBtn").textContent = effectiveCollapsed ? "Setup" : "Hide";
 
-  [["codex", "obCodex"], ["cursor", "obCursor"], ["windsurf", "obWindsurf"], ["json", "obJson"]]
+  [["claude", "obClaude"], ["codex", "obCodex"], ["cursor", "obCursor"], ["json", "obJson"]]
     .forEach(([k, id]) => document.getElementById(id)?.classList.toggle("active", k === onboardClient));
   syncSeg("onboardClientSeg");
 
@@ -3726,22 +4315,49 @@ function renderOnboarding() {
 
   renderTrustApprovals();
 
-  const actionLabel = hasAgentDispatch() ? `Send to ${dispatch.label}` : "Save & Copy";
-  document.getElementById("iosPopAgentBtn").textContent = actionLabel;
-  document.getElementById("iosPopNote").placeholder = `Write a note… (Enter: Pin · ⌘Enter: ${actionLabel})`;
-  document.getElementById("composerAgentBtn").textContent = actionLabel;
-  document.getElementById("agentDispatchMode").textContent = dispatch.available ? dispatch.label : "MCP";
-  document.getElementById("runAgentBtn").textContent = dispatch.available ? `Send to ${dispatch.label}` : "Copy Prompt";
-  document.getElementById("openPinsAgentBtn").textContent = dispatch.available ? `Send Open Pins (${dispatch.label})` : "Copy Open Pins Prompt";
-  document.getElementById("trayQuickHandoffBtn").textContent = dispatch.available ? `Send (${dispatch.label})` : "Copy Open Pins";
-  const fallbackBtn = document.getElementById("copyCustomFallbackBtn");
-  if (fallbackBtn) fallbackBtn.style.display = dispatch.available ? "inline-flex" : "none";
-  document.getElementById("fixErrorsBtn").textContent = dispatch.available ? `Send to ${dispatch.label}` : "Copy Errors Prompt";
+  const runnerLabel = getAgentDispatchLabel();
+  const activePinCnt = (DATA?.state?.pins || []).filter(p => !p.resolved).length;
+  const topSendLbl = document.getElementById("topSendLabel");
+  if (topSendLbl) {
+    if (!hasAgentDispatch()) {
+      topSendLbl.textContent = activePinCnt > 0 ? `Copy (${activePinCnt})` : "Copy Handoff";
+    } else {
+      topSendLbl.textContent = activePinCnt > 0 ? `Send to ${runnerLabel} (${activePinCnt})` : `New ${runnerLabel} Thread`;
+    }
+  }
+  const actionLabel = hasAgentDispatch() ? `Send to ${runnerLabel}` : "Save & Copy";
+  const iosBtn = document.getElementById("iosPopAgentBtn");
+  if (iosBtn) iosBtn.textContent = actionLabel;
+  const iosNote = document.getElementById("iosPopNote");
+  if (iosNote) iosNote.placeholder = `Write a note… (Enter: Pin · ⌘Enter: ${actionLabel} · ⌘V: image)`;
+  const compBtn = document.getElementById("composerAgentBtn");
+  if (compBtn) compBtn.textContent = actionLabel;
+  const quickBtn = document.getElementById("trayQuickHandoffBtn");
+  if (quickBtn) quickBtn.textContent = hasAgentDispatch() ? `Send to ${runnerLabel}` : "Copy Handoff";
+  const fixErrBtn = document.getElementById("fixErrorsBtn");
+  if (fixErrBtn) fixErrBtn.textContent = hasAgentDispatch() ? `Send to ${runnerLabel}` : "Copy Errors Prompt";
 
-  const s = curScreen();
-  const screenDispatches = s ? (DATA?.state?.agent_dispatches || []).filter(r => r.screen_id === s.id) : [];
-  document.getElementById("dispatchHistorySec").style.display = screenDispatches.length > 0 ? "flex" : "none";
+  // Recent threads inside Agent Popover
+  const dispatches = (DATA?.state?.agent_dispatches || []).slice(-5).reverse();
+  const hSec = document.getElementById("dispatchHistorySec");
+  const hBox = document.getElementById("agentHistory");
+  if (hSec && hBox) {
+    hSec.style.display = dispatches.length > 0 ? "flex" : "none";
+    hBox.innerHTML = dispatches.map(r => {
+      const linkHtml = (r.link && isSafeHttpUrl(r.link))
+        ? `<a class="pin-thread-chip" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
+        : `<span class="badge ok">${esc(r.adapter || "Sent")}</span>`;
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:6px;background:var(--bg-app);border:1px solid var(--line-subtle)">
+        <div style="min-width:0">
+          <div style="font-size:11px;font-weight:600;color:var(--ink-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title)}</div>
+          <div style="font-size:10px;color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${Number(r.pin_count) || 0} pins · ${esc(r.prompt)}</div>
+        </div>
+        ${linkHtml}
+      </div>`;
+    }).join("");
+  }
 
+  syncBatchDock();
   postToFrame({ type: "sekans:bridge-config", dispatchActionLabel: getBridgeDispatchLabel() });
 }
 
@@ -3822,6 +4438,23 @@ async function refreshBootstrap({ notifyNewClient = false, detectAgentResolves =
 
   if (detectAgentResolves && prevOpenPins.size > 0) {
     const newlyResolved = (DATA.state.pins || []).filter(p => p.resolved && prevOpenPins.has(p.id));
+    const newlyReview = (DATA.state.pins || []).filter(p => {
+      const prev = prevOpenPins.get(p.id);
+      return prev && pinStatusOf(prev) !== "needs_review" && pinStatusOf(p) === "needs_review";
+    });
+    const newlyReplied = (DATA.state.pins || []).filter(p => {
+      const prev = prevOpenPins.get(p.id);
+      if (!prev) return false;
+      const prevLen = (prev.replies || []).length;
+      const nextLen = (p.replies || []).length;
+      if (nextLen > prevLen) {
+        const last = p.replies[nextLen - 1];
+        return last && last.author !== "user";
+      }
+      return false;
+    });
+    newlyReplied.forEach(p => unreadReplyPinIds.add(p.id));
+
     if (newlyResolved.length > 0) {
       pulseMcpWorking(900);
       const label = newlyResolved.length === 1
@@ -3834,6 +4467,20 @@ async function refreshBootstrap({ notifyNewClient = false, detectAgentResolves =
         },
       });
       announceSr(label);
+    } else if (newlyReview.length > 0) {
+      pulseMcpWorking(900);
+      const p0 = newlyReview[0];
+      toast(newlyReview.length === 1 ? "Pin ready to verify" : `${newlyReview.length} pins ready to verify`, "ok", {
+        actionLabel: "Inspect",
+        onAction: () => selectPinCardInInspector(p0.id),
+      });
+    } else if (newlyReplied.length > 0) {
+      pulseMcpWorking(700);
+      const p0 = newlyReplied[0];
+      toast("Agent replied on a pin", "", {
+        actionLabel: "View",
+        onAction: () => selectPinCardInInspector(p0.id),
+      });
     }
   }
 
@@ -3856,23 +4503,58 @@ function bindDelegatedEvents() {
   const pList = document.getElementById("pinList");
   if (pList) {
     pList.addEventListener("click", (ev) => {
+      const groupBtn = ev.target?.closest?.("button[data-jump-screen]");
+      if (groupBtn) {
+        ev.stopPropagation();
+        const sid = groupBtn.dataset.jumpScreen;
+        const idx = (DATA?.screens || []).findIndex(sc => sc.id === sid);
+        if (idx >= 0) selectScreen(idx);
+        return;
+      }
       const actionBtn = ev.target?.closest?.("button[data-pin-action]");
       if (actionBtn) {
         ev.stopPropagation();
         const action = actionBtn.dataset.pinAction;
         const pid = actionBtn.dataset.pinId || "";
-        if (action === "toggle-resolved") togglePinResolved(pid, actionBtn.dataset.nextResolved === "1");
+        if (action === "toggle-select") togglePinSelect(pid);
+        else if (action === "toggle-resolved") togglePinResolved(pid, actionBtn.dataset.nextResolved === "1");
+        else if (action === "verify-ok") setPinStatus(pid, "resolved");
+        else if (action === "verify-reply") openPinThreadReply(pid);
+        else if (action === "apply-suggestion") applyPinSuggestion(pid, actionBtn.dataset.actionLabel || "");
+        else if (action === "send-reply") submitInlinePinReply(pid);
         else if (action === "dispatch") runAgentAction({ pinIds: [pid], prompt: "" });
         else if (action === "copy-prompt") copyPinAgentPrompt(pid, actionBtn);
         else if (action === "overflow") openPinOverflowMenu(pid, actionBtn);
         else if (action === "toggle-details") togglePinDetails(pid);
+        else if (action === "view-shot") openShotLightbox(pid);
         else if (action === "cancel-edit") cancelEditPin();
         else if (action === "save-edit") saveEditPin(pid);
         return;
       }
-      if (ev.target?.closest?.("button,a,textarea")) return;
+      if (ev.target?.closest?.("button,a,textarea,input")) return;
       const card = ev.target?.closest?.("[data-pin-card]");
-      if (card && card.dataset.pinId) focusPin(card.dataset.pinId);
+      if (card && card.dataset.pinId) {
+        const pid = card.dataset.pinId;
+        togglePinThread(pid);
+        const pinObj = (DATA?.state?.pins || []).find(x => x.id === pid);
+        if (pinObj && curScreen()?.id !== pinObj.screen_id) {
+          const sidx = (DATA?.screens || []).findIndex(sc => sc.id === pinObj.screen_id);
+          if (sidx >= 0) selectScreen(sidx);
+        }
+        focusPin(pid);
+      }
+    });
+    pList.addEventListener("keydown", (ev) => {
+      const inp = ev.target?.closest?.("input[data-pin-reply-input]");
+      if (!inp) return;
+      if (ev.isComposing) return;
+      if (ev.key === "Enter" && !ev.shiftKey) {
+        ev.preventDefault();
+        submitInlinePinReply(inp.dataset.pinReplyInput || "");
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        inp.blur();
+      }
     });
   }
 
@@ -3902,6 +4584,14 @@ function bindDelegatedEvents() {
       else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); savePinAndAgent(); }
       else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); savePin(); }
     });
+    pinInp.addEventListener("paste", async (e) => {
+      const dataUrl = await readPastedImageDataUrl(e);
+      if (dataUrl) {
+        e.preventDefault();
+        setTrayComposerShot(dataUrl);
+        toast("Screenshot attached", "ok");
+      }
+    });
   }
 
   // Dismiss floating popovers on outside click (Tray & iOS Palette stay open intentionally)
@@ -3909,8 +4599,10 @@ function bindDelegatedEvents() {
     const t = ev.target;
     if (!t.closest?.("#screenMenu,#btnScreenMenu")) closeScreenMenu();
     if (!t.closest?.("#vpPopover,#btnTargetTrigger")) closeVpPopover();
-    if (!t.closest?.("#statusMenu,#approveCaretBtn,.g-status-btn")) closeStatusMenu();
+    if (!t.closest?.("#statusMenu,#trayStatusBtn,.g-status-btn")) closeStatusMenu();
     if (!t.closest?.("#pinOverflowMenu,[data-pin-action='overflow']")) closePinOverflowMenu();
+    if (!t.closest?.("#agentPopover,#mcpPill")) closeAgentPopover();
+    if (!t.closest?.("#routePopover,#dockCaretBtn,#topSendCaretBtn")) closeRoutePopover();
   });
 }
 
@@ -3918,6 +4610,7 @@ async function init() {
   bindDelegatedEvents();
   setStageMat(stageMat, false);
   await refreshBootstrap();
+  refreshLiveThreads();
   bindIosStageEvents();
   connectStudioEvents();
   if (DATA.screens.length > 0) selectScreen(0);
@@ -4109,20 +4802,137 @@ function runOverflowPinAction(action) {
   else if (action === "delete") deletePin(pid);
 }
 
+function toggleAgentPopover(force) {
+  const el = document.getElementById("agentPopover");
+  if (!el) return;
+  const next = typeof force === "boolean" ? force : !el.classList.contains("open");
+  if (next) {
+    closeScreenMenu();
+    closeVpPopover();
+    closeStatusMenu();
+    closeRoutePopover();
+    el.classList.add("open");
+    document.getElementById("mcpPill")?.classList.add("on");
+    requestAnimationFrame(() => syncSeg("onboardClientSeg"));
+  } else {
+    el.classList.remove("open");
+    document.getElementById("mcpPill")?.classList.remove("on");
+  }
+}
+function closeAgentPopover() {
+  document.getElementById("agentPopover")?.classList.remove("open");
+  document.getElementById("mcpPill")?.classList.remove("on");
+}
+
+function renderRoutePopoverContent() {
+  const pillsEl = document.getElementById("routeRunnerPills");
+  if (!pillsEl) return;
+  const activeId = getActiveRunner();
+  const runners = getAvailableRunners();
+  pillsEl.innerHTML = runners.map(r =>
+    `<button type="button" class="runner-pill ${activeId === r.id ? "active" : ""}" onclick="setSelectedRunner('${esc(r.id)}')">${esc(r.label)}</button>`
+  ).join("") + `<button type="button" class="runner-pill ${activeId === "copy" ? "active" : ""}" onclick="setSelectedRunner('copy')">Copy only</button>`;
+
+  const runnerObj = getActiveRunnerObj();
+  const modelWrap = document.getElementById("routeModelWrap");
+  const modelSel = document.getElementById("routeModelSel");
+  if (modelWrap && modelSel) {
+    if (runnerObj && runnerObj.supports_models && runnerObj.id === "t3") {
+      modelWrap.style.display = "flex";
+      const opts = [`<option value="">Project Default (T3)</option>`];
+      for (const m of liveModels) {
+        const val = `${m.provider}::${m.model}`;
+        opts.push(`<option value="${esc(val)}" ${selectedModelKey === val ? "selected" : ""}>${esc(m.label)}</option>`);
+      }
+      modelSel.innerHTML = opts.join("");
+    } else {
+      modelWrap.style.display = "none";
+    }
+  }
+
+  const threadsWrap = document.getElementById("routeThreadsWrap");
+  const threadsList = document.getElementById("routeLiveThreads");
+  if (threadsWrap && threadsList) {
+    const shown = activeId === "t3" ? liveThreads.slice(0, 4) : [];
+    if (shown.length > 0) {
+      threadsWrap.style.display = "flex";
+      threadsList.innerHTML = shown.map(t => {
+        const dotCls = t.status === "running" ? "mcp-dot live" : "mcp-dot";
+        const sub = [t.model || "", t.settled ? "settled" : (t.status || "active")].filter(Boolean).join(" · ");
+        return `<button type="button" class="menu-item" style="height:auto;padding:5px 7px;justify-content:space-between;gap:6px" onclick="runRoutedHandoff('continue', '${esc(t.id)}')">
+          <span style="min-width:0;text-align:left;overflow:hidden">
+            <span style="display:block;font-weight:600;color:var(--ink-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.title)}</span>
+            <span class="route-item-sub">${esc(sub)}</span>
+          </span>
+          <span class="${dotCls}" style="flex-shrink:0"></span>
+        </button>`;
+      }).join("");
+    } else {
+      threadsWrap.style.display = "none";
+      threadsList.innerHTML = "";
+    }
+  }
+
+  const newTitle = document.getElementById("rmNewThreadTitle");
+  const newSub = document.getElementById("rmNewThreadSub");
+  if (newTitle && newSub) {
+    if (runnerObj) {
+      newTitle.textContent = `+ New ${runnerObj.label} Thread`;
+      const m = parseSelectedModel();
+      newSub.textContent = m.model ? `Model: ${m.model} (⇧⌘↵)` : `Start fresh thread in ${runnerObj.label} (⇧⌘↵)`;
+    } else {
+      newTitle.textContent = "No runner installed — Copy Handoff";
+      newSub.textContent = "Install t3, claude, codex, or opencode to spawn threads";
+    }
+  }
+}
+
+function toggleRoutePopover(anchorEl, placement = "bottom") {
+  const el = document.getElementById("routePopover");
+  if (!el) return;
+  if (el.classList.contains("open")) { closeRoutePopover(); return; }
+  closeAgentPopover();
+  closeScreenMenu();
+  closeVpPopover();
+  closeStatusMenu();
+  renderRoutePopoverContent();
+  refreshLiveThreads();
+  const r = anchorEl.getBoundingClientRect();
+  const popW = 308;
+  el.style.left = Math.max(10, Math.min(window.innerWidth - popW - 10, r.right - popW)) + "px";
+  if (placement === "top") {
+    el.style.top = Math.min(window.innerHeight - 260, r.bottom + 6) + "px";
+    el.style.transformOrigin = "top right";
+  } else {
+    el.style.top = Math.max(10, r.top - 290) + "px";
+    el.style.transformOrigin = "bottom right";
+  }
+  el.classList.add("open");
+}
+function closeRoutePopover() {
+  document.getElementById("routePopover")?.classList.remove("open");
+}
+
 function openTray(tab = null) {
   trayOpen = true;
   document.getElementById("rightTray").classList.add("open");
+  if (tab === "agent") {
+    toggleAgentPopover(true);
+    return;
+  }
   if (tab) setTab(tab);
-  else requestAnimationFrame(() => { syncSeg("trayTabSeg"); syncSeg("pinFilterSeg"); syncSeg("telTabSeg"); });
+  else requestAnimationFrame(() => { syncSeg("trayTabSeg"); syncSeg("pinScopeSeg"); syncSeg("pinFilterSeg"); syncSeg("telTabSeg"); });
   updateTrayTriggers();
 }
 function closeTray() {
   trayOpen = false;
   document.getElementById("rightTray").classList.remove("open");
   closePinOverflowMenu();
+  closeRoutePopover();
   updateTrayTriggers();
 }
 function toggleTrayTab(tab) {
+  if (tab === "agent") { toggleAgentPopover(); return; }
   if (trayOpen && activeTrayTab === tab) {
     closeTray();
   } else {
@@ -4131,21 +4941,20 @@ function toggleTrayTab(tab) {
 }
 function updateTrayTriggers() {
   document.getElementById("btnTrayPins")?.classList.toggle("on", trayOpen && activeTrayTab === "test");
-  document.getElementById("mcpPill")?.classList.toggle("on", trayOpen && activeTrayTab === "agent");
   document.getElementById("btnTrayIssues")?.classList.toggle("on", trayOpen && activeTrayTab === "errors");
 }
 
 function setTab(tab) {
+  if (tab === "agent") { toggleAgentPopover(true); return; }
   activeTrayTab = tab;
-  [["test", "tabBtnTest", "paneTest"], ["agent", "tabBtnAgent", "paneAgent"], ["errors", "tabBtnErr", "paneErrors"]]
+  [["test", "tabBtnTest", "paneTest"], ["errors", "tabBtnErr", "paneErrors"]]
     .forEach(([k, b, p]) => {
-      document.getElementById(b).classList.toggle("active", k === tab);
-      document.getElementById(p).classList.toggle("active", k === tab);
+      document.getElementById(b)?.classList.toggle("active", k === tab);
+      document.getElementById(p)?.classList.toggle("active", k === tab);
     });
   requestAnimationFrame(() => {
     syncSeg("trayTabSeg");
-    if (tab === "test") syncSeg("pinFilterSeg");
-    if (tab === "agent") syncSeg("onboardClientSeg");
+    if (tab === "test") { syncSeg("pinScopeSeg"); syncSeg("pinFilterSeg"); }
     if (tab === "errors") syncSeg("telTabSeg");
   });
   updateTrayTriggers();
@@ -4554,6 +5363,8 @@ function syncFramePins() {
     const minimalPins = getPins(s.id).map(p => ({
       id: p.id,
       resolved: !!p.resolved,
+      status: pinStatusOf(p),
+      has_unread: unreadReplyPinIds.has(p.id),
       page_url: p.page_url || null,
       selector: p.selector || null,
       x: typeof p.x === "number" ? p.x : null,
@@ -5019,6 +5830,145 @@ async function relaunchIosApp() {
   startIosStream(true);
 }
 
+function readPastedImageDataUrl(ev) {
+  return new Promise((resolve) => {
+    const items = ev.clipboardData?.items;
+    if (!items) { resolve(null); return; }
+    let imgFile = null;
+    for (const item of items) {
+      if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+        imgFile = item.getAsFile();
+        break;
+      }
+    }
+    if (!imgFile) { resolve(null); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = typeof reader.result === "string" ? reader.result : null;
+      if (!raw) { resolve(null); return; }
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 1200;
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+        const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+        const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        const ctx = c.getContext("2d");
+        if (!ctx) { resolve(raw); return; }
+        ctx.drawImage(img, 0, 0, w, h);
+        let out = c.toDataURL("image/png");
+        if (out.length > 900000) out = c.toDataURL("image/jpeg", 0.88);
+        resolve(out);
+      };
+      img.onerror = () => resolve(null);
+      img.src = raw;
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(imgFile);
+  });
+}
+
+let trayComposerShot = null;
+function setTrayComposerShot(dataUrl) {
+  trayComposerShot = dataUrl || null;
+  const row = document.getElementById("trayShotRow");
+  const img = document.getElementById("trayShotImg");
+  if (!row || !img) return;
+  if (trayComposerShot) {
+    img.src = trayComposerShot;
+    row.classList.add("on");
+  } else {
+    img.removeAttribute("src");
+    row.classList.remove("on");
+  }
+}
+function clearTrayComposerShot() {
+  setTrayComposerShot(null);
+  if (pickedEl) pickedEl.screenshotDataUrl = null;
+}
+
+function openShotLightbox(pinId) {
+  const p = (DATA?.state?.pins || []).find(x => x.id === pinId);
+  if (!p || !p.screenshot_path) return;
+  prevFocusEl = document.activeElement;
+  const url = `/api/pins/${encodeURIComponent(p.id)}/screenshot`;
+  document.getElementById("shotLightboxTitle").textContent = p.component_stack || p.selector || "Component Screenshot";
+  document.getElementById("shotLightboxSub").textContent = p.note || p.source_location || "";
+  document.getElementById("shotLightboxImg").src = url;
+  document.getElementById("shotLightboxOpen").href = url;
+  document.getElementById("shotLightboxBg").classList.add("open");
+}
+function closeShotLightbox() {
+  const bg = document.getElementById("shotLightboxBg");
+  if (!bg || !bg.classList.contains("open")) return;
+  bg.classList.remove("open");
+  restoreFocus();
+}
+
+function captureIosComponentCrop(node, pt) {
+  try {
+    const frozen = document.getElementById("iosFrozenCanvas");
+    const stream = document.getElementById("iosStream");
+    const src = (frozen && frozen.width > 0 && frozen.height > 0)
+      ? frozen
+      : (stream && stream.naturalWidth > 0 && stream.naturalHeight > 0 ? stream : null);
+    if (!src) return null;
+    const srcW = src.width || src.naturalWidth;
+    const srcH = src.height || src.naturalHeight;
+    const dispW = Math.max(1, iosDisplay.width || 393);
+    const dispH = Math.max(1, iosDisplay.height || 852);
+    const sxRatio = srcW / dispW;
+    const syRatio = srcH / dispH;
+    const pad = 20;
+    let lx, ly, lw, lh;
+    if (node && node.frame && node.frame.width > 2 && node.frame.height > 2) {
+      lx = Math.max(0, node.frame.x - pad);
+      ly = Math.max(0, node.frame.y - pad);
+      lw = Math.min(dispW - lx, node.frame.width + pad * 2);
+      lh = Math.min(dispH - ly, node.frame.height + pad * 2);
+    } else {
+      lw = Math.min(dispW, 180);
+      lh = Math.min(dispH, 140);
+      lx = Math.max(0, Math.min(dispW - lw, (pt?.x ?? dispW / 2) - lw / 2));
+      ly = Math.max(0, Math.min(dispH - lh, (pt?.y ?? dispH / 2) - lh / 2));
+    }
+    const sx = Math.max(0, Math.floor(lx * sxRatio));
+    const sy = Math.max(0, Math.floor(ly * syRatio));
+    const sw = Math.max(4, Math.min(srcW - sx, Math.ceil(lw * sxRatio)));
+    const sh = Math.max(4, Math.min(srcH - sy, Math.ceil(lh * syRatio)));
+    const scale = Math.min(1, 960 / Math.max(sw, sh));
+    const outW = Math.max(1, Math.round(sw * scale));
+    const outH = Math.max(1, Math.round(sh * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, outW, outH);
+    let dataUrl = canvas.toDataURL("image/png");
+    if (dataUrl.length > 900000) dataUrl = canvas.toDataURL("image/jpeg", 0.88);
+    return dataUrl;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setIosPopoverShot(dataUrl) {
+  if (iosPopoverContext) iosPopoverContext.screenshotDataUrl = dataUrl || null;
+  const row = document.getElementById("iosPopShotRow");
+  const img = document.getElementById("iosPopShotImg");
+  if (!row || !img) return;
+  if (dataUrl) {
+    img.src = dataUrl;
+    row.classList.add("on");
+  } else {
+    img.removeAttribute("src");
+    row.classList.remove("on");
+  }
+}
+function clearIosPopoverShot() { setIosPopoverShot(null); }
+
 function buildIosPickedPayload(node, pt) {
   const s = curScreen();
   const selector = node?.id ? `#${node.id}` : (node?.path || `point(${Math.round(pt.x)}, ${Math.round(pt.y)})`);
@@ -5071,6 +6021,9 @@ function openIosPopover(node, pt, clientX, clientY) {
     iosPopoverContext.text ? `"${iosPopoverContext.text.slice(0, 48)}"` : "",
   ].filter(Boolean);
   document.getElementById("iosPopMeta").textContent = metaParts.join(" · ");
+
+  const shot = captureIosComponentCrop(node, pt);
+  setIosPopoverShot(shot);
 
   const ta = document.getElementById("iosPopNote");
   ta.value = iosDraftByKey.get(getIosDraftKey(iosPopoverContext)) || "";
@@ -5217,6 +6170,14 @@ function bindIosStageEvents() {
     else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); submitIosPopover("agent"); }
     else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitIosPopover("pin"); }
   });
+  popNote.addEventListener("paste", async (e) => {
+    const dataUrl = await readPastedImageDataUrl(e);
+    if (dataUrl) {
+      e.preventDefault();
+      setIosPopoverShot(dataUrl);
+      toast("Screenshot replaced", "ok");
+    }
+  });
 
   let hoverRaf = 0;
   overlay.addEventListener("pointermove", (ev) => {
@@ -5348,11 +6309,16 @@ function bindIosStageEvents() {
 }
 
 function selectPinCardInInspector(pinId) {
-  openTray("test");
-  if (pinFilter === "open") {
-    const targetPin = (DATA?.state?.pins || []).find(p => p.id === pinId);
-    if (targetPin?.resolved) setPinFilter("all");
+  const targetPin = (DATA?.state?.pins || []).find(p => p.id === pinId);
+  if (targetPin && curScreen()?.id !== targetPin.screen_id) {
+    setPinScope("all");
   }
+  if (targetPin?.resolved) setPinFilter("done");
+  else if (pinFilter === "done") setPinFilter("active");
+  expandedPinId = pinId;
+  unreadReplyPinIds.delete(pinId);
+  openTray("test");
+  renderInspector();
   setTimeout(() => {
     const card = document.getElementById("pinCard-" + pinId);
     if (card) {
@@ -5402,15 +6368,15 @@ function approveAndNext() {
   const btn = document.getElementById("approveBtn");
   const chk = document.getElementById("approveChkPath");
   const dot = document.getElementById("topDot");
-  btn.classList.add("flash");
-  dot.classList.add("pop");
+  btn?.classList.add("flash");
+  dot?.classList.add("pop");
   if (!prefersReducedMotion() && chk) {
     chk.animate(
       [{ strokeDasharray: 1, strokeDashoffset: 1 }, { strokeDasharray: 1, strokeDashoffset: 0 }],
       { duration: 180, easing: "cubic-bezier(0.16, 1, 0.3, 1)" }
     );
   }
-  setTimeout(() => { btn.classList.remove("flash"); dot.classList.remove("pop"); }, 180);
+  setTimeout(() => { btn?.classList.remove("flash"); dot?.classList.remove("pop"); }, 180);
 
   changeStatus("approved", s.id);
 
@@ -5445,12 +6411,212 @@ async function toggleCheck(idx, checked) {
   renderInspector();
 }
 
+function setPinScope(sc) {
+  pinScope = sc === "all" ? "all" : "this";
+  document.getElementById("psThis")?.classList.toggle("active", pinScope === "this");
+  document.getElementById("psAll")?.classList.toggle("active", pinScope === "all");
+  syncSeg("pinScopeSeg");
+  renderInspector();
+}
+
 function setPinFilter(f) {
+  if (f === "open") f = "active";
+  if (f === "all") f = "done";
   pinFilter = f;
-  document.getElementById("pfOpen").classList.toggle("active", f === "open");
-  document.getElementById("pfAll").classList.toggle("active", f === "all");
+  document.getElementById("pfActive")?.classList.toggle("active", f === "active");
+  document.getElementById("pfReview")?.classList.toggle("active", f === "review");
+  document.getElementById("pfDone")?.classList.toggle("active", f === "done");
   syncSeg("pinFilterSeg");
   renderInspector();
+}
+
+function togglePinSelect(pinId) {
+  if (selectedPinIds.has(pinId)) selectedPinIds.delete(pinId);
+  else selectedPinIds.add(pinId);
+  syncBatchDock();
+  renderInspector();
+}
+function clearPinSelection() {
+  selectedPinIds.clear();
+  closeRoutePopover();
+  syncBatchDock();
+  renderInspector();
+}
+function togglePinThread(pinId) {
+  expandedPinId = expandedPinId === pinId ? null : pinId;
+  unreadReplyPinIds.delete(pinId);
+  renderInspector();
+  syncFramePins();
+}
+function openPinThreadReply(pinId) {
+  expandedPinId = pinId;
+  unreadReplyPinIds.delete(pinId);
+  renderInspector();
+  setTimeout(() => {
+    const inp = document.querySelector(`input[data-pin-reply-input="${CSS.escape(pinId)}"]`);
+    inp?.focus({ preventScroll: true });
+  }, 30);
+}
+
+function syncBatchDock() {
+  const dock = document.getElementById("batchDock");
+  const tray = document.getElementById("rightTray");
+  const composer = document.getElementById("trayComposer");
+  if (!dock || !tray) return;
+  const validIds = new Set((DATA?.state?.pins || []).map(p => p.id));
+  for (const id of Array.from(selectedPinIds)) {
+    if (!validIds.has(id)) selectedPinIds.delete(id);
+  }
+  const n = selectedPinIds.size;
+  tray.classList.toggle("tray-has-sel", n > 0);
+  dock.classList.toggle("on", n > 0);
+  if (composer) composer.style.display = n > 0 ? "none" : "";
+  if (n === 0) return;
+
+  document.getElementById("dockCountLabel").textContent = n === 1 ? "1 pin" : `${n} pins`;
+  const stack = document.getElementById("dockCropStack");
+  const selPins = Array.from(selectedPinIds)
+    .map(id => (DATA?.state?.pins || []).find(p => p.id === id))
+    .filter(Boolean);
+  const shown = selPins.slice(0, 3);
+  const overflow = selPins.length - shown.length;
+  stack.innerHTML = shown.map((p, i) => {
+    if (p.screenshot_path) {
+      return `<span class="crop-chip" title="${esc(p.note)}"><img src="/api/pins/${encodeURIComponent(p.id)}/screenshot" alt=""></span>`;
+    }
+    return `<span class="crop-chip" title="${esc(p.note)}">#${i + 1}</span>`;
+  }).join("") + (overflow > 0 ? `<span class="crop-chip">+${overflow}</span>` : "");
+
+  const primaryBtn = document.getElementById("dockPrimaryBtn");
+  if (primaryBtn) {
+    primaryBtn.textContent = hasAgentDispatch() ? `Send to ${getAgentDispatchLabel()}` : "Copy Handoff";
+  }
+}
+
+async function runRoutedHandoff(mode = "default", explicitThreadId = null) {
+  closeRoutePopover();
+  const sel = Array.from(selectedPinIds);
+  const activeAll = (DATA?.state?.pins || []).filter(p => !p.resolved);
+  const scopedActive = getScopedVisiblePins().filter(p => !p.resolved);
+  const targetIds = sel.length > 0
+    ? sel
+    : (scopedActive.length > 0 ? scopedActive.map(p => p.id) : activeAll.map(p => p.id));
+
+  const pickedThread = explicitThreadId
+    ? liveThreads.find(t => t.id === explicitThreadId) || { id: explicitThreadId, title: explicitThreadId, link: null }
+    : null;
+  const recent = pickedThread
+    ? { task_id: pickedThread.id, title: pickedThread.title, link: pickedThread.link }
+    : getMostRecentThread();
+
+  const effectiveMode = mode === "default" ? (recent ? "continue" : "new") : mode;
+  const forceCopy = effectiveMode === "copy" || !hasAgentDispatch();
+  const threadMode = effectiveMode === "continue" ? "continue" : (effectiveMode === "new" ? "new" : null);
+  const targetThreadId = effectiveMode === "continue" && recent ? recent.task_id : null;
+  const targetThreadLink = effectiveMode === "continue" && recent ? recent.link : null;
+  const targetThreadTitle = effectiveMode === "continue" && recent ? recent.title : null;
+
+  const multiScreen = new Set(
+    targetIds.map(id => (DATA?.state?.pins || []).find(p => p.id === id)?.screen_id).filter(Boolean)
+  ).size > 1;
+  const s = curScreen();
+  const defaultPrompt = targetIds.length > 0
+    ? (effectiveMode === "continue" && recent
+        ? `Continue thread "${recent.title}" and address these ${targetIds.length} Sekans pins.`
+        : `Address these ${targetIds.length} Sekans pins and reply or mark needs_review via Sekans MCP.`)
+    : `Inspect screen "${s?.title || "current"}" (${s?.path || "/"}) via Sekans MCP and help review it.`;
+
+  const ok = await runAgentAction({
+    screenIdOverride: multiScreen || (sel.length === 0 && scopedActive.length === 0 && activeAll.length > 0) || pinScope === "all" ? "all" : s?.id,
+    pinIds: targetIds,
+    includeOpenPins: false,
+    prompt: defaultPrompt,
+    forceCopy,
+    threadMode,
+    targetThreadId,
+    targetThreadLink,
+    targetThreadTitle,
+  });
+  if (ok) clearPinSelection();
+}
+
+async function setPinStatus(id, status) {
+  try {
+    const r = await fetch(`/api/pins/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j?.pin) {
+      toast("Failed to update pin: " + (j?.error || r.status), "err");
+      return;
+    }
+    const idx = DATA.state.pins.findIndex(p => p.id === id);
+    if (idx >= 0) DATA.state.pins[idx] = j.pin;
+    renderAll();
+    if (status === "resolved") {
+      toast("Pin verified & resolved", "ok", { actionLabel: "Undo", onAction: () => setPinStatus(id, "needs_review") });
+    }
+  } catch (err) {
+    toast("Failed to update pin: " + String(err), "err");
+  }
+}
+
+async function submitInlinePinReply(pinId, explicitBody = null, extra = {}) {
+  const inp = document.querySelector(`input[data-pin-reply-input="${CSS.escape(pinId)}"]`);
+  const body = (explicitBody ?? inp?.value ?? "").trim();
+  if (!body) { inp?.focus(); return; }
+  try {
+    const r = await fetch(`/api/pins/${pinId}/replies`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body, author: "user", ...extra }),
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j?.pin) {
+      toast("Failed to send reply: " + (j?.error || r.status), "err");
+      return;
+    }
+    const idx = DATA.state.pins.findIndex(p => p.id === pinId);
+    if (idx >= 0) DATA.state.pins[idx] = j.pin;
+    if (inp && explicitBody === null) inp.value = "";
+    unreadReplyPinIds.delete(pinId);
+    renderAll();
+    toast("Reply added to pin thread", "ok");
+  } catch (err) {
+    toast("Reply error: " + String(err), "err");
+  }
+}
+
+async function applyPinSuggestion(pinId, actionLabel) {
+  await submitInlinePinReply(pinId, `Go ahead and apply: ${actionLabel}`, { status: "in_progress" });
+  const recent = getMostRecentThread();
+  await runAgentAction({
+    screenIdOverride: (DATA?.state?.pins || []).find(p => p.id === pinId)?.screen_id || "all",
+    pinIds: [pinId],
+    prompt: `Go ahead and apply: ${actionLabel}`,
+    threadMode: recent ? "continue" : "new",
+    targetThreadId: recent?.task_id || null,
+  });
+}
+
+function verifyStageReviewPin() {
+  if (stageReviewPinId) setPinStatus(stageReviewPinId, "resolved");
+}
+function replyStageReviewPin() {
+  if (!stageReviewPinId) return;
+  openTray("test");
+  openPinThreadReply(stageReviewPinId);
+}
+
+function getScopedVisiblePins() {
+  const s = curScreen();
+  const all = DATA?.state?.pins || [];
+  const scoped = pinScope === "all" ? all : (s ? all.filter(p => p.screen_id === s.id) : []);
+  if (pinFilter === "done") return scoped.filter(p => pinStatusOf(p) === "resolved");
+  if (pinFilter === "review") return scoped.filter(p => pinStatusOf(p) === "needs_review");
+  return scoped.filter(p => pinStatusOf(p) !== "resolved");
 }
 
 function togglePinDetails(pinId) {
@@ -5623,45 +6789,87 @@ function renderInspector() {
     pInfo.innerHTML = "";
   }
 
-  const allPins = getPins(s.id);
-  const openCount = allPins.filter(p => !p.resolved).length;
-  const visiblePins = pinFilter === "open" ? allPins.filter(p => !p.resolved) : allPins;
-  document.getElementById("pinCountLabel").textContent = `${openCount} open`;
-  const quickBtn = document.getElementById("trayQuickHandoffBtn");
-  if (quickBtn) quickBtn.style.display = openCount > 0 ? "inline-flex" : "none";
+  const allProjectPins = DATA?.state?.pins || [];
+  const allActiveCount = allProjectPins.filter(p => !p.resolved).length;
+  const screenPins = getPins(s.id);
+  const screenReviewPins = screenPins.filter(p => pinStatusOf(p) === "needs_review");
 
-  const pList = document.getElementById("pinList");
-  if (!visiblePins.length) {
-    pList.innerHTML = allPins.length
-      ? `<div class="empty">All caught up. Switch to <strong>All</strong> to view ${allPins.length} resolved pin${allPins.length === 1 ? "" : "s"}.</div>`
-      : `<div class="empty">No pins yet.<br>Press <kbd>P</kbd> or <strong>Right-Click</strong> any element on the stage.</div>`;
-  } else {
-    pList.innerHTML = visiblePins.map((p) => {
-      const idx = allPins.indexOf(p);
-      const isEditing = editingPinId === p.id;
-      const detailsOpen = pinDetailsOpen.has(p.id);
-      const shortSrc = p.source_location ? p.source_location.split("/").slice(-2).join("/") : "";
-      const primaryMeta = p.component_stack || p.selector || "";
-      const hasExtra = Boolean(p.selector || p.component_props || p.source_location);
-      const forgejoLink = (p.forgejo_issue_url && isSafeHttpUrl(p.forgejo_issue_url))
-        ? `<a class="issue-a" href="${esc(p.forgejo_issue_url)}" target="_blank" rel="noopener noreferrer">#${Number(p.forgejo_issue_number) || ""} ↗</a>`
-        : "";
-      return `
+  // Floating verify micro-bar on stage when current screen has a needs_review pin
+  const svBar = document.getElementById("stageVerifyBar");
+  if (svBar) {
+    if (screenReviewPins.length > 0 && mode === "sequence") {
+      const rp = screenReviewPins[0];
+      stageReviewPinId = rp.id;
+      const rIdx = screenPins.indexOf(rp) + 1;
+      document.getElementById("stageVerifyText").innerHTML = `<strong>#${rIdx}</strong> Ready to verify — ${esc(rp.note.slice(0, 42))}${rp.note.length > 42 ? "…" : ""}`;
+      svBar.classList.add("on");
+    } else {
+      stageReviewPinId = null;
+      svBar.classList.remove("on");
+    }
+  }
+
+  const psAllBtn = document.getElementById("psAll");
+  if (psAllBtn) psAllBtn.textContent = `All (${allActiveCount})`;
+  const trayPinsCnt = document.getElementById("trayPinsCnt");
+  if (trayPinsCnt) trayPinsCnt.textContent = allActiveCount > 0 ? ` ${allActiveCount}` : "";
+
+  const scopedBase = pinScope === "all" ? allProjectPins : screenPins;
+  const reviewCnt = scopedBase.filter(p => pinStatusOf(p) === "needs_review").length;
+  const pfRev = document.getElementById("pfReview");
+  if (pfRev) pfRev.textContent = reviewCnt > 0 ? `Review (${reviewCnt})` : "Review";
+
+  const visiblePins = getScopedVisiblePins();
+  const quickBtn = document.getElementById("trayQuickHandoffBtn");
+  if (quickBtn) {
+    const activeInScope = scopedBase.filter(p => !p.resolved).length;
+    quickBtn.style.display = activeInScope > 0 && selectedPinIds.size === 0 ? "inline-flex" : "none";
+  }
+
+  const statusOrder = { needs_review: 0, in_progress: 1, open: 2, resolved: 3 };
+  const renderPinCard = (p, displayNum) => {
+    const st = pinStatusOf(p);
+    const isEditing = editingPinId === p.id;
+    const isSelected = selectedPinIds.has(p.id);
+    const isExpanded = expandedPinId === p.id;
+    const detailsOpen = pinDetailsOpen.has(p.id);
+    const replies = Array.isArray(p.replies) ? p.replies : [];
+    const lastReply = replies.length ? replies[replies.length - 1] : null;
+    const isUnread = unreadReplyPinIds.has(p.id);
+    const shortSrc = p.source_location ? p.source_location.split("/").slice(-2).join("/") : "";
+    const primaryMeta = p.component_stack || p.selector || "";
+    const hasExtra = Boolean(p.selector || p.component_props || p.source_location);
+    const statusText = st === "needs_review" ? "Needs review"
+      : st === "in_progress" ? "Working…"
+      : st === "resolved" ? "Resolved"
+      : "";
+    const threadChip = (p.agent_task_link && isSafeHttpUrl(p.agent_task_link))
+      ? `<a class="pin-thread-chip" href="${esc(p.agent_task_link)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" title="${esc(p.agent_task_title || p.agent_task_id || "Open Thread")}">${esc((p.agent_task_title || "Thread").replace(/^Sekans · /, "").slice(0, 16))} ↗</a>`
+      : (p.agent_task_id ? `<span class="badge ok">${esc((p.agent_task_title || "In Thread").replace(/^Sekans · /, "").slice(0, 14))}</span>` : "");
+    const forgejoLink = (p.forgejo_issue_url && isSafeHttpUrl(p.forgejo_issue_url))
+      ? `<a class="issue-a" href="${esc(p.forgejo_issue_url)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">#${Number(p.forgejo_issue_number) || ""} ↗</a>`
+      : "";
+
+    return `
       <div class="pin-wrap" id="pinWrap-${esc(p.id)}"><div>
-        <div class="pin-item ${p.resolved ? "resolved" : ""}" id="pinCard-${esc(p.id)}" data-pin-card="1" data-pin-id="${esc(p.id)}">
+        <div class="pin-item ${p.resolved ? "resolved" : ""} ${isSelected ? "pin-selected" : ""}" id="pinCard-${esc(p.id)}" data-pin-card="1" data-pin-id="${esc(p.id)}">
           <div class="pin-head">
             <div style="display:flex;align-items:center;gap:6px;min-width:0">
-              <span class="pin-idx">${p.resolved ? "✓" : idx + 1}</span>
-              <span style="font-size:10.5px;color:var(--ink-3)">${esc(p.viewport || "desktop")}</span>
+              <button type="button" class="glyph-slot" data-pin-action="toggle-select" data-pin-id="${esc(p.id)}" title="Select pin for batch handoff">
+                <span class="glyph-dot st-${st}"></span>
+                <span class="glyph-chk">✓</span>
+              </button>
+              <span class="pin-idx" style="width:auto;min-width:16px;padding:0 4px;background:transparent;color:var(--ink-3);font-size:10.5px">#${displayNum}</span>
+              ${statusText ? `<span class="pin-status-lbl st-${st}">${statusText}</span>` : ""}
+              ${isUnread ? `<span class="pin-unread-lbl">● ${replies.length}</span>` : (replies.length && !isExpanded ? `<span class="pin-status-lbl">↳ ${replies.length}</span>` : "")}
+              ${threadChip}
               ${forgejoLink}
             </div>
             <div class="pin-actions">
               <button class="sm ghost" data-pin-action="toggle-resolved" data-pin-id="${esc(p.id)}" data-next-resolved="${p.resolved ? "0" : "1"}" title="${p.resolved ? "Reopen pin" : "Resolve pin"}">${p.resolved ? "↺" : "✓"}</button>
               ${hasAgentDispatch()
-                ? (p.agent_task_id
-                    ? `<span class="badge ok">Sent</span>`
-                    : `<button class="sm ghost" data-pin-action="dispatch" data-pin-id="${esc(p.id)}" title="Send to ${esc(getAgentDispatchLabel())}">Send</button>`)
-                : `<button class="sm ghost" data-pin-action="copy-prompt" data-pin-id="${esc(p.id)}" title="Copy agent prompt">Copy</button>`}
+                ? `<button class="sm ghost" data-pin-action="dispatch" data-pin-id="${esc(p.id)}" title="Send to ${esc(getAgentDispatchLabel())}">Send</button>`
+                : `<button class="sm ghost" data-pin-action="copy-prompt" data-pin-id="${esc(p.id)}" title="Copy handoff prompt">Copy</button>`}
               <button class="sm ghost" data-pin-action="overflow" data-pin-id="${esc(p.id)}" title="More actions">⋯</button>
             </div>
           </div>
@@ -5672,6 +6880,42 @@ function renderInspector() {
                  <button class="sm primary-btn" data-pin-action="save-edit" data-pin-id="${esc(p.id)}">Save</button>
                </div>`
             : `<div class="pin-txt">${esc(p.note)}</div>`}
+          ${p.screenshot_path ? `
+            <button type="button" class="pin-shot" data-pin-action="view-shot" data-pin-id="${esc(p.id)}" title="Click to inspect component screenshot">
+              <img src="/api/pins/${encodeURIComponent(p.id)}/screenshot" alt="Component screenshot" loading="lazy">
+            </button>` : ""}
+          ${!isExpanded && lastReply ? `
+            <div class="pin-reply-preview"><strong>${esc(lastReply.author === "user" ? "You" : lastReply.author)}:</strong> ${esc(lastReply.body)}</div>` : ""}
+          ${st === "needs_review" ? `
+            <div class="pin-verify-bar">
+              <span>Ready to verify</span>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="sm primary-btn" data-pin-action="verify-ok" data-pin-id="${esc(p.id)}" style="background:#10b981;border-color:#10b981;color:#052e16;height:21px;padding:0 7px">✓ Verify</button>
+                <button type="button" class="sm" data-pin-action="verify-reply" data-pin-id="${esc(p.id)}" style="height:21px;padding:0 7px">Reply</button>
+              </div>
+            </div>` : ""}
+          ${isExpanded ? `
+            <div class="pin-thread">
+              ${replies.length ? `
+                <div class="pin-reply-list">
+                  ${replies.map(r => `
+                    <div class="pin-reply">
+                      <div class="pin-reply-who">
+                        <strong class="${r.author === "user" ? "user" : ""}">${esc(r.author === "user" ? "You" : r.author)}</strong>
+                        <span>${esc(formatAgeLabel(Math.max(0, Date.now() - Date.parse(r.created_at || ""))))}</span>
+                      </div>
+                      <div>${esc(r.body)}</div>
+                    </div>`).join("")}
+                </div>` : ""}
+              ${lastReply && lastReply.author !== "user" && lastReply.action_label ? `
+                <div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <button type="button" class="sm primary-btn" data-pin-action="apply-suggestion" data-pin-id="${esc(p.id)}" data-action-label="${esc(lastReply.action_label)}" style="height:24px;padding:0 9px">Apply: ${esc(lastReply.action_label)}</button>
+                </div>` : ""}
+              <div class="pin-reply-row">
+                <input type="text" class="pin-reply-in" data-pin-reply-input="${esc(p.id)}" placeholder="Reply to thread… (Enter)">
+                <button type="button" class="sm" data-pin-action="send-reply" data-pin-id="${esc(p.id)}" style="height:27px;padding:0 8px">Send</button>
+              </div>
+            </div>` : ""}
           ${primaryMeta ? `
             <div class="pin-target-line">
               <span class="comp">${esc(p.component_stack || p.selector)}</span>
@@ -5691,33 +6935,42 @@ function renderInspector() {
             </div>` : ""}
         </div>
       </div></div>`;
-    }).join("");
+  };
+
+  const pList = document.getElementById("pinList");
+  if (!visiblePins.length) {
+    const emptyMsg = pinFilter === "review"
+      ? `No pins waiting for review.`
+      : pinFilter === "done"
+        ? `No resolved pins yet.`
+        : (allActiveCount > 0 && pinScope === "this")
+          ? `No open pins on this screen.<br><button class="sm" style="margin-top:8px" onclick="setPinScope('all')">View ${allActiveCount} pin${allActiveCount === 1 ? "" : "s"} across all screens</button>`
+          : `No pins yet.<br>Press <kbd>P</kbd> or <strong>Right-Click</strong> any element on the stage.`;
+    pList.innerHTML = `<div class="empty">${emptyMsg}</div>`;
+  } else if (pinScope === "all") {
+    const groups = new Map();
+    for (const p of visiblePins) {
+      if (!groups.has(p.screen_id)) groups.set(p.screen_id, []);
+      groups.get(p.screen_id).push(p);
+    }
+    let html = "";
+    for (const [sid, list] of groups.entries()) {
+      const sc = (DATA?.screens || []).find(x => x.id === sid);
+      const sorted = list.slice().sort((a, b) => (statusOrder[pinStatusOf(a)] ?? 2) - (statusOrder[pinStatusOf(b)] ?? 2));
+      html += `<button type="button" class="screen-group-hdr" data-jump-screen="${esc(sid)}" title="Jump stage to ${esc(sc?.title || sid)}">
+        <span>${esc(sc?.title || sid)}${sid === s.id ? " · current" : " ↗"}</span>
+        <span class="screen-group-route">${esc(sanitizeDisplayPath(sc?.path || ""))} · ${sorted.length}</span>
+      </button>`;
+      const allForSc = getPins(sid);
+      html += sorted.map(p => renderPinCard(p, allForSc.indexOf(p) + 1)).join("");
+    }
+    pList.innerHTML = html;
+  } else {
+    const sorted = visiblePins.slice().sort((a, b) => (statusOrder[pinStatusOf(a)] ?? 2) - (statusOrder[pinStatusOf(b)] ?? 2));
+    pList.innerHTML = sorted.map(p => renderPinCard(p, screenPins.indexOf(p) + 1)).join("");
   }
 
-  const dispatches = (DATA.state.agent_dispatches || []).filter(r => r.screen_id === s.id).slice().reverse();
-  const hSec = document.getElementById("dispatchHistorySec");
-  if (hSec) hSec.style.display = dispatches.length > 0 ? "flex" : "none";
-  const hBox = document.getElementById("agentHistory");
-  if (hBox) {
-    hBox.innerHTML = dispatches.map(r => {
-      const linkHtml = (r.link && isSafeHttpUrl(r.link))
-        ? `<a class="issue-a" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">Open ↗</a>`
-        : `<span class="badge ok">${esc(r.adapter || "Sent")}</span>`;
-      return `
-      <div class="pin-item" style="cursor:default">
-        <div class="pin-head">
-          <span style="font-size:11.5px;font-weight:600;color:var(--ink-1);overflow:hidden;text-overflow:ellipsis">${esc(r.title)}</span>
-          ${linkHtml}
-        </div>
-        <div class="pin-txt" style="color:var(--ink-2)">${esc(r.prompt)}</div>
-        <div class="pin-target-line">${Number(r.pin_count) || 0} pin · ${esc(r.task_id)}</div>
-      </div>`;
-    }).join("");
-  }
-
-  const openPinsBtn = document.getElementById("openPinsAgentBtn");
-  if (openPinsBtn) openPinsBtn.disabled = openCount === 0;
-
+  syncBatchDock();
   renderErrors();
   syncFramePins();
 }
@@ -5748,6 +7001,7 @@ async function savePin(overrideNote = null, overridePicked = null) {
         viewport,
         breadcrumbs: el?.breadcrumbs ?? getScreenItems(breadcrumbs, s.id, true).slice(-8).map(b => `[${b.kind}] ${b.label}`),
         failed_requests: el?.failedRequests ?? getScreenItems(networkLog, s.id, true).filter(n => !n.ok).slice(-5).map(n => `HTTP ${Number.isFinite(Number(n.status)) ? n.status : "ERR"} ${n.method} ${n.url}`),
+        screenshot_data_url: el?.screenshotDataUrl ?? (!overrideNote ? trayComposerShot : null) ?? null,
       }),
     });
     const j = await r.json();
@@ -5761,6 +7015,7 @@ async function savePin(overrideNote = null, overridePicked = null) {
     }
     if (!overrideNote) {
       input.value = "";
+      setTrayComposerShot(null);
       closeTrayComposer();
     }
     pickedEl = null;
@@ -5785,63 +7040,91 @@ async function savePinAndAgent() {
   await runAgentAction({ pinIds: [pin.id], prompt: pin.note });
 }
 
-async function copyFormattedPrompt({ pinIds = [], includeOpenPins = false, prompt = "", consoleErrors = [], triggerBtn = null } = {}) {
+async function copyFormattedPrompt({ screenIdOverride = null, pinIds = [], includeOpenPins = false, prompt = "", consoleErrors = [], threadMode = null, targetThreadId = null, triggerBtn = null } = {}) {
   const s = curScreen();
-  if (!s) return false;
+  const screen_id = screenIdOverride ?? (s ? s.id : "all");
   const r = await fetch("/api/agent/prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ screen_id: s.id, prompt, pin_ids: pinIds, include_open_pins: includeOpenPins, console_errors: consoleErrors }),
+    body: JSON.stringify({
+      screen_id,
+      prompt,
+      pin_ids: pinIds,
+      include_open_pins: includeOpenPins,
+      console_errors: consoleErrors,
+      thread_mode: threadMode,
+      target_thread_id: targetThreadId,
+    }),
   });
   const j = await r.json();
   if (!r.ok || !j.prompt) {
     toast("Failed to format prompt: " + (j.error || r.status), "err");
     return false;
   }
-  return await copyText(j.prompt, "Agent prompt copied", "Copy Agent Prompt", triggerBtn);
+  return await copyText(j.prompt, "Handoff copied — paste into any thread", "Copy Agent Handoff", triggerBtn);
 }
 
 async function runAgentAction({
+  screenIdOverride = null,
   pinIds = [],
   includeOpenPins = false,
   prompt = "",
   includeErrors = false,
   forceCopy = false,
-  clearDraftOnSuccess = false,
+  threadMode = null,
+  targetThreadId = null,
+  targetThreadLink = null,
+  targetThreadTitle = null,
 } = {}) {
   if (agentBusy) return false;
   const s = curScreen();
-  if (!s) return false;
-  const errors = includeErrors ? getScreenErrors(s.id).slice(-10).map(e => `[${e.kind}] ${e.message}`) : [];
+  const screen_id = screenIdOverride ?? (s ? s.id : "all");
+  const errors = includeErrors && s ? getScreenErrors(s.id).slice(-10).map(e => `[${e.kind}] ${e.message}`) : [];
 
   if (forceCopy || !hasAgentDispatch()) {
-    return await copyFormattedPrompt({ pinIds, includeOpenPins, prompt, consoleErrors: errors });
+    return await copyFormattedPrompt({ screenIdOverride: screen_id, pinIds, includeOpenPins, prompt, consoleErrors: errors, threadMode, targetThreadId });
   }
 
+  const runner = getActiveRunner();
+  const { provider, model } = parseSelectedModel();
   agentBusy = true;
   renderOnboarding();
-  const runBtn = document.getElementById("runAgentBtn");
-  const openBtn = document.getElementById("openPinsAgentBtn");
-  if (runBtn) runBtn.disabled = true;
-  if (openBtn) openBtn.disabled = true;
-  toast(`Dispatching to ${getAgentDispatchLabel()}…`);
+  toast(threadMode === "new" ? `Spawning new ${getAgentDispatchLabel()} thread…` : `Sending to ${getAgentDispatchLabel()}…`);
   try {
     const r = await fetch("/api/agent/dispatch", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ screen_id: s.id, prompt, pin_ids: pinIds, include_open_pins: includeOpenPins, console_errors: errors }),
+      body: JSON.stringify({
+        screen_id,
+        prompt,
+        pin_ids: pinIds,
+        include_open_pins: includeOpenPins,
+        console_errors: errors,
+        runner,
+        provider,
+        model,
+        thread_mode: threadMode,
+        target_thread_id: targetThreadId,
+        target_thread_link: targetThreadLink,
+        target_thread_title: targetThreadTitle,
+      }),
     });
     const j = await r.json();
     if (!r.ok) {
-      toast("Agent dispatch failed: " + (j.error || r.status), "err");
-      if (j.prompt) openCopyFallback(j.prompt, "Dispatch failed — copy prompt manually");
+      toast("Thread dispatch failed: " + (j.error || r.status), "err");
+      if (j.prompt) openCopyFallback(j.prompt, "Dispatch failed — copy handoff manually");
       return false;
     }
-    if (clearDraftOnSuccess) {
-      const ta = document.getElementById("agentPrompt");
-      if (ta) ta.value = "";
-    }
-    toast(j.warning || `Dispatched to ${getAgentDispatchLabel()} ✓`, j.warning ? "err" : "ok");
+    await refreshBootstrap();
+    refreshLiveThreads();
+    const link = j.task?.link && isSafeHttpUrl(j.task.link) ? j.task.link : null;
+    const msg = j.warning || (threadMode === "new"
+      ? `New ${j.task?.adapter || getAgentDispatchLabel()} thread spawned ✓`
+      : `Sent to ${j.task?.adapter || getAgentDispatchLabel()} ✓`);
+    toast(msg, j.warning ? "err" : "ok", link ? {
+      actionLabel: "Open Thread ↗",
+      onAction: () => window.open(link, "_blank", "noopener,noreferrer"),
+    } : {});
     return true;
   } catch (err) {
     toast("Agent dispatch error: " + String(err), "err");
@@ -5849,9 +7132,21 @@ async function runAgentAction({
   } finally {
     agentBusy = false;
     renderOnboarding();
-    if (runBtn) runBtn.disabled = false;
-    if (openBtn) openBtn.disabled = getPins(s.id).filter(p => !p.resolved).length === 0;
   }
+}
+
+async function sendScopePinsToAgent() {
+  const active = getScopedVisiblePins().filter(p => !p.resolved);
+  if (!active.length) { toast("No active pins to hand off"); return; }
+  const recent = getMostRecentThread();
+  await runAgentAction({
+    screenIdOverride: pinScope === "all" ? "all" : curScreen()?.id,
+    pinIds: active.map(p => p.id),
+    includeOpenPins: false,
+    prompt: `Address these ${active.length} pins and reply or mark needs_review via Sekans MCP.`,
+    threadMode: recent ? "continue" : "new",
+    targetThreadId: recent?.task_id || null,
+  });
 }
 
 async function copyPinAgentPrompt(id, btn = null) {
@@ -5907,7 +7202,7 @@ async function togglePinResolved(id, resolved) {
     // Smooth emerald wash + grid collapse when resolving in Open view
     const card = document.getElementById("pinCard-" + id);
     const wrap = document.getElementById("pinWrap-" + id);
-    if (resolved && pinFilter === "open" && card && wrap && !prefersReducedMotion()) {
+    if (resolved && pinFilter === "active" && card && wrap && !prefersReducedMotion()) {
       card.classList.add("resolved-wash");
       const badge = card.querySelector(".pin-idx");
       if (badge) badge.textContent = "✓";
@@ -6609,7 +7904,15 @@ window.addEventListener("message", (ev) => {
     document.getElementById("pickBanner").classList.remove("on");
     document.getElementById("seqView").classList.remove("grab-active");
     pickedEl = m;
+    if (typeof m.screenshotDataUrl === "string" && m.screenshotDataUrl.startsWith("data:image/")) {
+      setTrayComposerShot(m.screenshotDataUrl);
+    }
     renderInspector();
+  } else if (m.type === "sekans:picked-shot") {
+    if (pickedEl && typeof m.screenshotDataUrl === "string" && m.screenshotDataUrl.startsWith("data:image/")) {
+      pickedEl.screenshotDataUrl = m.screenshotDataUrl;
+      setTrayComposerShot(m.screenshotDataUrl);
+    }
   } else if (m.type === "sekans:inline-submit") {
     if (typeof m.note !== "string" || !m.note.trim()) return;
     (async () => {
@@ -6617,7 +7920,15 @@ window.addEventListener("message", (ev) => {
       // save the pin and copy the structured prompt instead.
       const pin = await savePin(m.note, m);
       if (pin && m.action === "agent") {
-        await copyFormattedPrompt({ pinIds: [pin.id], prompt: pin.note });
+        if (hasAgentDispatch()) {
+          selectedPinIds.add(pin.id);
+          expandedPinId = pin.id;
+          openTray("test");
+          renderInspector();
+          toast(`Pin ready — click Send to ${getAgentDispatchLabel()} or press ⌘↵`, "ok");
+        } else {
+          await copyFormattedPrompt({ pinIds: [pin.id], prompt: pin.note });
+        }
       }
     })();
   } else if (m.type === "sekans:copy-request") {
@@ -6671,6 +7982,9 @@ window.addEventListener("message", (ev) => {
 
 /* ================= STRICT SINGLE-LAYER ESCAPE STACK & SHORTCUTS ================= */
 function handleEscape() {
+  if (document.getElementById("routePopover")?.classList.contains("open")) { closeRoutePopover(); return; }
+  if (document.getElementById("agentPopover")?.classList.contains("open")) { closeAgentPopover(); return; }
+  if (document.getElementById("shotLightboxBg")?.classList.contains("open")) { closeShotLightbox(); return; }
   if (document.getElementById("copyFallbackBg")?.classList.contains("open")) { closeCopyFallback(); return; }
   if (document.getElementById("addScreenBg")?.classList.contains("open")) { closeAddScreen(); return; }
   if (document.getElementById("cmdBg")?.classList.contains("open")) { closeCmd(true); return; }
@@ -6681,6 +7995,7 @@ function handleEscape() {
   if (document.getElementById("screenMenu")?.classList.contains("open")) { closeScreenMenu(); return; }
   if (document.getElementById("vpPopover")?.classList.contains("open")) { closeVpPopover(); return; }
   if (document.getElementById("iosPalette")?.classList.contains("open")) { closeIosPalette(); return; }
+  if (selectedPinIds.size > 0) { clearPinSelection(); return; }
   if (pickActive) { togglePick(false); return; }
   if (trayOpen) { closeTray(); return; }
 }
@@ -6700,6 +8015,12 @@ document.addEventListener("keydown", (ev) => {
   const activeEl = document.activeElement;
   const tag = activeEl?.tagName;
   if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || activeEl?.isContentEditable) return;
+
+  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    runRoutedHandoff(ev.shiftKey ? "new" : "default");
+    return;
+  }
 
   if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "z" && lastUndoAction) {
     ev.preventDefault();
@@ -6803,6 +8124,12 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
       transition: background 220ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
     }
     .__sk_pin_dot.dim { opacity: 0.35; }
+    .__sk_pin_dot.in_progress { background: #4f46e5; box-shadow: 0 0 0 3px rgba(99,102,241,0.34), 0 3px 10px rgba(0,0,0,0.4); }
+    .__sk_pin_dot.needs_review { background: #d97706; box-shadow: 0 0 0 3px rgba(245,158,11,0.38), 0 3px 10px rgba(0,0,0,0.4); }
+    .__sk_pin_dot.has_unread::after {
+      content: ""; position: absolute; top: -3px; right: -3px; width: 8px; height: 8px;
+      border-radius: 999px; background: #38bdf8; border: 1.5px solid #09090b;
+    }
     .__sk_pin_dot.resolved { background: #10b981; }
     .__sk_pin_dot.exiting { opacity: 0; pointer-events: none; }
     #__sekans_pulse {
@@ -7224,15 +8551,272 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
     return sekansRedactText(assembled);
   }
 
-  function openInlinePopover(rect, info, defaultNote = "") {
+  const SHOT_CSS_PROPS = [
+    "display", "position", "top", "right", "bottom", "left", "z-index", "box-sizing",
+    "flex", "flex-direction", "flex-wrap", "flex-grow", "flex-shrink", "flex-basis",
+    "align-items", "align-self", "align-content", "justify-content", "justify-items", "justify-self",
+    "grid-template-columns", "grid-template-rows", "grid-column", "grid-row", "grid-auto-flow", "gap", "row-gap", "column-gap",
+    "width", "height", "min-width", "min-height", "max-width", "max-height",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "overflow", "overflow-x", "overflow-y",
+    "color", "background-color", "background-image", "background-size", "background-position", "background-repeat",
+    "border-top-width", "border-right-width", "border-bottom-width", "border-left-width",
+    "border-top-style", "border-right-style", "border-bottom-style", "border-left-style",
+    "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+    "border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius",
+    "outline-width", "outline-style", "outline-color", "box-shadow", "opacity", "visibility",
+    "font-family", "font-size", "font-weight", "font-style", "font-variant-numeric",
+    "line-height", "letter-spacing", "text-align", "text-decoration-line", "text-transform",
+    "text-overflow", "white-space", "word-break", "overflow-wrap", "vertical-align",
+    "transform", "transform-origin", "object-fit", "object-position",
+    "list-style-type", "table-layout", "border-collapse", "border-spacing",
+    "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-opacity", "stroke-opacity"
+  ];
+
+  function resolveBackdropColor(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = getComputedStyle(cur).backgroundColor;
+      if (bg && bg !== "transparent" && bg !== "rgba(0, 0, 0, 0)") return bg;
+      cur = cur.parentElement;
+    }
+    const bodyBg = document.body ? getComputedStyle(document.body).backgroundColor : "";
+    if (bodyBg && bodyBg !== "transparent" && bodyBg !== "rgba(0, 0, 0, 0)") return bodyBg;
+    return "#111113";
+  }
+
+  function inlineImgToDataUrl(imgEl) {
+    try {
+      if (!imgEl.complete || !imgEl.naturalWidth || !imgEl.naturalHeight) return null;
+      const w = Math.min(imgEl.naturalWidth, 640);
+      const h = Math.max(1, Math.round(imgEl.naturalHeight * (w / imgEl.naturalWidth)));
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(imgEl, 0, 0, w, h);
+      return c.toDataURL("image/png");
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function copyVisualStyles(srcEl, dstEl, isRoot, rootRect) {
+    const cs = getComputedStyle(srcEl);
+    let css = "";
+    for (let i = 0; i < SHOT_CSS_PROPS.length; i++) {
+      const p = SHOT_CSS_PROPS[i];
+      let v = cs.getPropertyValue(p);
+      if (!v) continue;
+      if (p === "background-image" && /url\(/i.test(v) && !/url\(\s*["']?data:/i.test(v)) continue;
+      css += p + ":" + v + ";";
+    }
+    css += "transition:none!important;animation:none!important;";
+    if (isRoot) {
+      css += `margin:0!important;position:static!important;width:${rootRect.width}px!important;height:${rootRect.height}px!important;box-sizing:border-box!important;`;
+    }
+    dstEl.setAttribute("style", css);
+  }
+
+  function cloneForShot(node, isRoot, rootRect, budget) {
+    if (!node || budget.count >= 650) return null;
+    if (node.nodeType === 3) {
+      return document.createTextNode(node.nodeValue || "");
+    }
+    if (node.nodeType !== 1) return null;
+    if (node.id && String(node.id).startsWith("__sekans")) return null;
+    const tag = (node.tagName || "").toLowerCase();
+    if (tag === "script" || tag === "noscript" || tag === "style" || tag === "link") return null;
+    budget.count++;
+
+    if (tag === "iframe" || tag === "video" || tag === "audio" || tag === "object" || tag === "embed") {
+      const ph = document.createElement("div");
+      const r = node.getBoundingClientRect();
+      copyVisualStyles(node, ph, isRoot, rootRect);
+      ph.style.width = Math.max(16, r.width) + "px";
+      ph.style.height = Math.max(16, r.height) + "px";
+      ph.style.background = "rgba(255,255,255,0.04)";
+      return ph;
+    }
+    if (tag === "canvas") {
+      try {
+        const data = node.toDataURL("image/png");
+        const im = document.createElement("img");
+        im.setAttribute("src", data);
+        copyVisualStyles(node, im, isRoot, rootRect);
+        return im;
+      } catch (_) {
+        const ph = document.createElement("div");
+        copyVisualStyles(node, ph, isRoot, rootRect);
+        return ph;
+      }
+    }
+    if (tag === "img") {
+      const inlined = inlineImgToDataUrl(node);
+      if (inlined) {
+        const im = document.createElement("img");
+        im.setAttribute("src", inlined);
+        copyVisualStyles(node, im, isRoot, rootRect);
+        return im;
+      }
+      const ph = document.createElement("div");
+      const r = node.getBoundingClientRect();
+      copyVisualStyles(node, ph, isRoot, rootRect);
+      ph.style.width = Math.max(8, r.width) + "px";
+      ph.style.height = Math.max(8, r.height) + "px";
+      ph.style.background = "rgba(255,255,255,0.05)";
+      return ph;
+    }
+
+    const clone = node.cloneNode(false);
+    // Strip event handlers & unsafe attrs from clone
+    if (clone.attributes) {
+      for (const attr of Array.from(clone.attributes)) {
+        if (/^on/i.test(attr.name) || attr.name === "srcset") clone.removeAttribute(attr.name);
+      }
+    }
+    copyVisualStyles(node, clone, isRoot, rootRect);
+
+    if (tag === "input") {
+      const type = (node.type || "text").toLowerCase();
+      if (type === "checkbox" || type === "radio") {
+        if (node.checked) clone.setAttribute("checked", "checked");
+      } else if (type === "password") {
+        clone.setAttribute("value", node.value ? "••••••••" : "");
+      } else {
+        clone.setAttribute("value", sekansRedactText(String(node.value || "")));
+      }
+      return clone;
+    }
+    if (tag === "textarea") {
+      clone.textContent = sekansRedactText(String(node.value || ""));
+      return clone;
+    }
+    if (tag === "select") {
+      const selOpt = node.options?.[node.selectedIndex];
+      const div = document.createElement("div");
+      copyVisualStyles(node, div, isRoot, rootRect);
+      div.textContent = sekansRedactText(selOpt ? selOpt.textContent || "" : "");
+      return div;
+    }
+
+    for (let ch = node.firstChild; ch; ch = ch.nextSibling) {
+      if (budget.count >= 650) break;
+      const clonedChild = cloneForShot(ch, false, rootRect, budget);
+      if (clonedChild) clone.appendChild(clonedChild);
+    }
+    return clone;
+  }
+
+  function captureElementScreenshot(el) {
+    return new Promise((resolve) => {
+      try {
+        if (!el || el.nodeType !== 1) { resolve(null); return; }
+        const rect = el.getBoundingClientRect();
+        if (rect.width < 2 || rect.height < 2) { resolve(null); return; }
+        const clipW = Math.min(Math.ceil(rect.width), 1080);
+        const clipH = Math.min(Math.ceil(rect.height), 760);
+        const pad = 14;
+        const totalW = clipW + pad * 2;
+        const totalH = clipH + pad * 2;
+        const backdrop = resolveBackdropColor(el);
+        const cloned = cloneForShot(el, true, { width: clipW, height: clipH }, { count: 0 });
+        if (!cloned) { resolve(null); return; }
+
+        const wrap = document.createElement("div");
+        wrap.setAttribute("xmlns", "http://www.w3.org/1999/xhtml");
+        wrap.setAttribute(
+          "style",
+          `width:${totalW}px;height:${totalH}px;padding:${pad}px;box-sizing:border-box;background:${backdrop};overflow:hidden;margin:0;`
+        );
+        wrap.appendChild(cloned);
+
+        const xhtml = new XMLSerializer().serializeToString(wrap);
+        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${totalW}" height="${totalH}"><foreignObject width="100%" height="100%">${xhtml}</foreignObject></svg>`;
+        const svgUrl = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+
+        let settled = false;
+        const done = (val) => { if (!settled) { settled = true; resolve(val); } };
+        const timer = setTimeout(() => done(null), 1200);
+        const img = new Image();
+        img.onload = () => {
+          clearTimeout(timer);
+          try {
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const scale = Math.min(dpr, 960 / Math.max(totalW, totalH, 1));
+            const outW = Math.max(1, Math.round(totalW * scale));
+            const outH = Math.max(1, Math.round(totalH * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = outW;
+            canvas.height = outH;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) { done(null); return; }
+            ctx.fillStyle = backdrop;
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.drawImage(img, 0, 0, outW, outH);
+            let out = canvas.toDataURL("image/png");
+            if (out.length > 900000) out = canvas.toDataURL("image/jpeg", 0.88);
+            done(out);
+          } catch (_) {
+            done(null);
+          }
+        };
+        img.onerror = () => { clearTimeout(timer); done(null); };
+        img.src = svgUrl;
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function readPastedImageInFrame(ev) {
+    return new Promise((resolve) => {
+      const items = ev.clipboardData?.items;
+      if (!items) { resolve(null); return; }
+      let imgFile = null;
+      for (const item of items) {
+        if (item.kind === "file" && item.type && item.type.startsWith("image/")) {
+          imgFile = item.getAsFile();
+          break;
+        }
+      }
+      if (!imgFile) { resolve(null); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = typeof reader.result === "string" ? reader.result : null;
+        if (!raw) { resolve(null); return; }
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, 1200 / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+          const w = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+          const h = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+          const c = document.createElement("canvas");
+          c.width = w; c.height = h;
+          const ctx = c.getContext("2d");
+          if (!ctx) { resolve(raw); return; }
+          ctx.drawImage(img, 0, 0, w, h);
+          let out = c.toDataURL("image/png");
+          if (out.length > 900000) out = c.toDataURL("image/jpeg", 0.88);
+          resolve(out);
+        };
+        img.onerror = () => resolve(null);
+        img.src = raw;
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(imgFile);
+    });
+  }
+
+  function openInlinePopover(rect, info, defaultNote = "", targetEl = null) {
     closePopover(false);
     ensureMounted();
     const pop = document.createElement("div");
     pop.id = "__sekans_popover";
     const popW = Math.min(360, window.innerWidth - 20);
     const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left));
-    const preferBelow = rect.bottom + 220 < window.innerHeight;
-    const top = preferBelow ? rect.bottom + 8 : Math.max(10, rect.top - 220);
+    const preferBelow = rect.bottom + 280 < window.innerHeight;
+    const top = preferBelow ? rect.bottom + 8 : Math.max(10, rect.top - 280);
     const originX = Math.max(16, Math.min(popW - 16, (rect.left + rect.width / 2) - left));
     const originY = preferBelow ? "0%" : "100%";
     Object.assign(pop.style, {
@@ -7264,6 +8848,11 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
       </div>
       <div id="__sk_src" style="display:none;font-family:ui-monospace,monospace;font-size:10px;color:#71717a;margin-bottom:4px;overflow:hidden;text-overflow:ellipsis"></div>
       <div id="__sk_props" style="display:none;font-family:ui-monospace,monospace;font-size:10px;color:#a1a1aa;margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
+      <div id="__sk_shot_row" style="display:none;align-items:center;gap:8px;padding:5px 6px;margin-bottom:6px;background:#09090b;border:1px solid rgba(255,255,255,0.1);border-radius:7px">
+        <img id="__sk_shot_img" alt="Component shot" style="display:none;max-width:112px;max-height:58px;object-fit:contain;border-radius:4px;border:1px solid rgba(255,255,255,0.08)">
+        <div id="__sk_shot_lbl" style="flex:1;min-width:0;font-size:10.5px;color:#a1a1aa;line-height:1.35">Capturing component shot…</div>
+        <button type="button" id="__sk_shot_rm" title="Remove screenshot from this pin" style="background:transparent;border:none;color:#71717a;cursor:pointer;font-size:12px;padding:2px 5px">✕</button>
+      </div>
       <textarea id="__sk_note" spellcheck="false" style="width:100%;box-sizing:border-box;min-height:64px;resize:vertical;background:#09090b;color:#f4f4f5;border:1px solid rgba(255,255,255,0.12);border-radius:7px;padding:8px 9px;font:inherit;outline:none"></textarea>
       <div style="display:flex;gap:6px;margin-top:8px;align-items:center">
         <button type="button" id="__sk_pin" style="flex:1;background:#1c1c20;color:#f4f4f5;border:1px solid rgba(255,255,255,0.14);border-radius:6px;padding:6px 8px;cursor:pointer;font-size:11.5px;font-weight:600">Drop Pin</button>
@@ -7279,6 +8868,48 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
       pop.style.transform = "translate3d(0, 0, 0) scale(1)";
     });
 
+    const shotRow = pop.querySelector("#__sk_shot_row");
+    const shotImg = pop.querySelector("#__sk_shot_img");
+    const shotLbl = pop.querySelector("#__sk_shot_lbl");
+    const shotRm = pop.querySelector("#__sk_shot_rm");
+    let shotDataUrl = null;
+    let shotState = targetEl ? "pending" : "empty";
+    let shotLocked = false;
+
+    const showShot = (dataUrl, labelHtml) => {
+      shotDataUrl = dataUrl;
+      shotState = dataUrl ? "ready" : "empty";
+      if (dataUrl) {
+        shotImg.src = dataUrl;
+        shotImg.style.display = "block";
+        shotLbl.innerHTML = labelHtml || 'Component shot attached<br><span style="color:#71717a">⌘V to replace</span>';
+        shotRow.style.display = "flex";
+      } else {
+        shotImg.removeAttribute("src");
+        shotImg.style.display = "none";
+        shotRow.style.display = "none";
+      }
+    };
+
+    let shotPromise = Promise.resolve(null);
+    if (targetEl) {
+      shotRow.style.display = "flex";
+      shotPromise = captureElementScreenshot(targetEl).then((dataUrl) => {
+        if (shotLocked) return shotDataUrl;
+        if (activePopover === pop) {
+          showShot(dataUrl);
+        }
+        if (dataUrl) {
+          post({ type: "sekans:picked-shot", screenshotDataUrl: dataUrl });
+        }
+        return dataUrl;
+      });
+    }
+    shotRm.onclick = () => {
+      shotLocked = true;
+      showShot(null);
+    };
+
     const compEl = pop.querySelector("#__sk_comp");
     compEl.textContent = compLine;
     compEl.title = compLine;
@@ -7293,17 +8924,29 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
       propsEl.textContent = info.componentProps;
     }
     const ta = pop.querySelector("#__sk_note");
-    ta.placeholder = `Your note… (Enter: Pin · ⌘Enter: ${dispatchActionLabel})`;
+    ta.placeholder = `Your note… (Enter: Pin · ⌘Enter: ${dispatchActionLabel} · ⌘V: image)`;
     const agentBtn = pop.querySelector("#__sk_agent");
     agentBtn.textContent = dispatchActionLabel;
     const savedDraft = draftNotes.get(activePopoverKey) || "";
     if (defaultNote) ta.value = defaultNote;
     else if (savedDraft) ta.value = savedDraft;
-    const submit = (action) => {
+    ta.addEventListener("paste", async (e) => {
+      const pasted = await readPastedImageInFrame(e);
+      if (pasted) {
+        e.preventDefault();
+        shotLocked = true;
+        showShot(pasted, 'Pasted screenshot attached<br><span style="color:#71717a">⌘V to replace</span>');
+      }
+    });
+    const submit = async (action) => {
       const note = (ta.value || "").trim();
       if (!note) { ta.focus(); return; }
+      let finalShot = shotDataUrl;
+      if (!shotLocked && shotState === "pending") {
+        finalShot = await Promise.race([shotPromise, new Promise((r) => setTimeout(() => r(null), 400))]);
+      }
       draftNotes.delete(activePopoverKey);
-      post({ type: "sekans:inline-submit", action, note, ...info });
+      post({ type: "sekans:inline-submit", action, note, ...info, screenshotDataUrl: finalShot || null });
       closePopover(true);
     };
     pop.querySelector("#__sk_close").onclick = () => closePopover(false);
@@ -7387,7 +9030,7 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
       post({ type: "sekans:picked", ...info });
       const safeSel = redactAndCap(selectedText || "", 80);
       const prefix = safeSel ? `"${safeSel}" — ` : "";
-      openInlinePopover(rect, info, prefix);
+      openInlinePopover(rect, info, prefix, el);
     };
     menu.querySelector("#__sk_ctx_copy").onclick = () => {
       const grabText = formatGrabContext(info);
@@ -7558,9 +9201,12 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
         pinNodesById.set(p.id, dot);
       }
       delete dot.dataset.resolving;
-      dot.classList.remove("resolved", "exiting");
+      dot.classList.remove("resolved", "exiting", "in_progress", "needs_review", "has_unread");
+      if (p.status === "in_progress") dot.classList.add("in_progress");
+      else if (p.status === "needs_review") dot.classList.add("needs_review");
+      if (p.has_unread) dot.classList.add("has_unread");
       dot.textContent = String(idx + 1);
-      dot.title = `Pin #${idx + 1}`;
+      dot.title = p.status === "needs_review" ? `Pin #${idx + 1} · Ready to verify` : (p.status === "in_progress" ? `Pin #${idx + 1} · Working` : `Pin #${idx + 1}`);
       dot.style.transform = `translate3d(${px - 11}px, ${py - 11}px, 0)`;
     });
 
@@ -7649,7 +9295,7 @@ pub const BRIDGE_JS_TEMPLATE: str = r###"(function () {
     const info = buildInfo(el, ev.clientX, ev.clientY);
     setPickMode(false);
     post({ type: "sekans:picked", ...info });
-    openInlinePopover(rect, info);
+    openInlinePopover(rect, info, "", el);
   }, true);
 
   // Input / form breadcrumbs (redacting sensitive values)

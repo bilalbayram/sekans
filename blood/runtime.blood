@@ -4,6 +4,51 @@ pub const EVENT_RING_CAPACITY: u64 = 64u64
 pub const MAX_RUNTIME_ERRORS: u64 = 100u64
 pub const MAX_NETWORK_ENTRIES: u64 = 150u64
 pub const MAX_BREADCRUMBS: u64 = 60u64
+pub const MAX_PIN_SCREENSHOT_BYTES: u64 = 1_200_000u64
+
+pub fn decode_pin_screenshot_data_url(raw: str) -> (str, Vec<u8>) fails { sekans.util.SekansError } {
+    let trimmed = raw.trim()
+    let (ext, b64) = if trimmed.starts_with("data:image/png;base64,") {
+        ("png", trimmed["data:image/png;base64,".len()..trimmed.len()].clone())
+    } else if trimmed.starts_with("data:image/webp;base64,") {
+        ("webp", trimmed["data:image/webp;base64,".len()..trimmed.len()].clone())
+    } else if trimmed.starts_with("data:image/jpeg;base64,") {
+        ("jpg", trimmed["data:image/jpeg;base64,".len()..trimmed.len()].clone())
+    } else {
+        fail sekans.util.err("Invalid pin screenshot format (expected PNG, WebP, or JPEG base64 data URL)")
+    }
+    if b64.is_empty() || b64.len() > 1_750_000u64 {
+        fail sekans.util.err("Pin screenshot payload is empty or exceeds size limit")
+    }
+    let bytes = std.enc.base64_decode_vec(b64, .Standard) catch {
+        _ => fail sekans.util.err("Invalid base64 encoding in pin screenshot")
+    }
+    if bytes.is_empty() || bytes.len() > MAX_PIN_SCREENSHOT_BYTES {
+        fail sekans.util.err("Pin screenshot exceeds 1.2 MB limit")
+    }
+    let magic_ok = if ext == "png" {
+        bytes.len() >= 8u64
+            && bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4Eu8 && bytes[3] == 0x47u8
+            && bytes[4] == 0x0Du8 && bytes[5] == 0x0Au8 && bytes[6] == 0x1Au8 && bytes[7] == 0x0Au8
+    } else if ext == "jpg" {
+        bytes.len() >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8
+    } else {
+        bytes.len() >= 12u64
+            && bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+            && bytes[8] == 0x57u8 && bytes[9] == 0x45u8 && bytes[10] == 0x42u8 && bytes[11] == 0x50u8
+    }
+    if !magic_ok {
+        fail sekans.util.err("Pin screenshot bytes do not match declared image type")
+    }
+    (ext, bytes)
+}
+
+pub fn pin_screenshot_mime(path: str) -> str {
+    let lower = sekans.util.to_ascii_lower(path)
+    if lower.ends_with(".webp") { "image/webp" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else { "image/png" }
+}
 
 /// Shared in-memory runtime state for Studio HTTP, SSE, MCP, and iOS bridge.
 /// All fields are non-linear (`Portable`), so `AppCore` fits cleanly inside `Shared<Mutex<AppCore>>`.
@@ -16,6 +61,7 @@ pub struct AppCore {
     pub session_trust: bool,
     pub mcp_client: Option<sekans.types.McpClientInfo>,
     pub mcp_last_broadcast_ns: u64,
+    pub mcp_recent_tools: Vec<(str, str)>,
     pub ios_hub: sekans.ios.IosBridgeHub,
     pub initial_udids: Map<str, Option<str>>,
     pub events: Vec<(u64, str)>,
@@ -38,6 +84,7 @@ pub fn AppCore.new(
         session_trust,
         mcp_client: Option.None,
         mcp_last_broadcast_ns: 0u64,
+        mcp_recent_tools: [],
         ios_hub: sekans.ios.IosBridgeHub.new(),
         initial_udids: Map.new(),
         events: [],
@@ -521,9 +568,21 @@ pub fn create_pin_tx(
     if input.note.trim().is_empty() {
         fail sekans.util.err("Pin note cannot be empty")
     }
+    let decoded_shot: Option<(str, Vec<u8>)> = match input.screenshot_data_url {
+        .Some(raw) if !raw.trim().is_empty() => Option.Some(decode_pin_screenshot_data_url(raw)?),
+        _ => Option.None,
+    }
     let snapshot = core.state.clone()
     let sid = input.screen_id.clone()
     let pin = sekans.state.new_pin(input)
+    let written_shot_abs: Option<str> = Option.None
+    if decoded_shot is .Some((ext, bytes)) {
+        let rel = ".sekans/pins/${pin.id}.$ext"
+        let abs = sekans.util.safe_join(core.config.project_root, rel)?
+        sekans.util.write_atomic_file(abs, bytes.view_of())?
+        pin.screenshot_path = Option.Some(rel)
+        written_shot_abs = Option.Some(abs)
+    }
     let out_pin = pin.clone()
     core.state.pins.push(move pin)
     // Auto-flag pending screen review when a pin is created
@@ -539,6 +598,9 @@ pub fn create_pin_tx(
     sekans.state.save_state(core.state, core.config.state_path) catch {
         sekans.util.SekansError { message } => {
             core.state = snapshot
+            if written_shot_abs is .Some(abs_path) {
+                let _ = try std.sys.Fs.remove(abs_path)
+            }
             fail sekans.util.err(message)
         }
     }
@@ -548,11 +610,15 @@ pub fn create_pin_tx(
     out_pin
 }
 
-pub fn update_pin_tx(
+pub fn update_pin_full_tx(
     mut core: AppCore,
     pin_id: str,
     note: Option<str>,
+    status: Option<sekans.types.PinStatus>,
     resolved: Option<bool>,
+    thread_id: Option<str>,
+    thread_url: Option<str>,
+    thread_title: Option<str>,
     broadcast: bool,
 ) -> sekans.types.Pin needs { std.sys.Fs, std.sys.Random } fails { sekans.util.SekansError } {
     let idx_opt: Option<u64> = Option.None
@@ -575,8 +641,87 @@ pub fn update_pin_tx(
     if note is .Some(new_note) {
         updated.note = new_note.clone()
     }
-    if resolved is .Some(r) {
+    if status is .Some(st) {
+        updated.status = st
+        updated.resolved = st == sekans.types.PinStatus.Resolved
+    } else if resolved is .Some(r) {
         updated.resolved = r
+        updated.status = if r { sekans.types.PinStatus.Resolved } else { sekans.types.PinStatus.Open }
+    }
+    if thread_id is .Some(tid) {
+        let t = tid.trim()
+        updated.agent_task_id = if t.is_empty() { Option.None } else { Option.Some(t) }
+    }
+    if thread_url is .Some(turl) {
+        let u = turl.trim()
+        updated.agent_task_link = if u.is_empty() { Option.None } else { Option.Some(u) }
+    }
+    if thread_title is .Some(tt) {
+        let l = tt.trim()
+        updated.agent_task_title = if l.is_empty() { Option.None } else { Option.Some(l) }
+    }
+    sekans.state.sanitize_pin(mut updated)
+    let out_pin = updated.clone()
+    let _ = std.Vec.replace(mut core.state.pins, idx, move updated) catch {
+        NotFound { .. } => fail sekans.util.err("Unknown pin: $pin_id")
+    }
+    sekans.state.save_state(core.state, core.config.state_path) catch {
+        sekans.util.SekansError { message } => {
+            core.state = snapshot
+            fail sekans.util.err(message)
+        }
+    }
+    if broadcast {
+        publish_event(mut core, sekans.types.StudioEvent.SyncState)
+    }
+    out_pin
+}
+
+pub fn update_pin_tx(
+    mut core: AppCore,
+    pin_id: str,
+    note: Option<str>,
+    resolved: Option<bool>,
+    broadcast: bool,
+) -> sekans.types.Pin needs { std.sys.Fs, std.sys.Random } fails { sekans.util.SekansError } {
+    update_pin_full_tx(mut core, pin_id, note, Option.None, resolved, Option.None, Option.None, Option.None, broadcast)?
+}
+
+pub fn reply_pin_tx(
+    mut core: AppCore,
+    pin_id: str,
+    author: str,
+    body: str,
+    action_label: Option<str>,
+    status: Option<sekans.types.PinStatus>,
+    broadcast: bool,
+) -> sekans.types.Pin needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { sekans.util.SekansError } {
+    if body.trim().is_empty() {
+        fail sekans.util.err("Reply body cannot be empty")
+    }
+    let idx_opt: Option<u64> = Option.None
+    for i in 0..core.state.pins.len() {
+        if core.state.pins[i].id == pin_id {
+            idx_opt = Option.Some(i)
+            break
+        }
+    }
+    let .Some(idx) = idx_opt else {
+        fail sekans.util.err("Unknown pin: $pin_id")
+    }
+    let snapshot = core.state.clone()
+    let updated = core.state.pins[idx].clone()
+    let clean_author = if author.trim().is_empty() { "agent" } else { author.trim() }
+    updated.replies.push(sekans.types.PinReply {
+        id: sekans.util.uuid_v4(),
+        author: clean_author,
+        body: body.clone(),
+        action_label: action_label.clone(),
+        created_at: sekans.util.utc_now_rfc3339(),
+    })
+    if status is .Some(st) {
+        updated.status = st
+        updated.resolved = st == sekans.types.PinStatus.Resolved
     }
     sekans.state.sanitize_pin(mut updated)
     let out_pin = updated.clone()
@@ -601,10 +746,12 @@ pub fn delete_pin_tx(
     broadcast: bool,
 ) -> bool needs { std.sys.Fs } fails { sekans.util.SekansError } {
     let found = false
+    let removed_shot: Option<str> = Option.None
     let kept: Vec<sekans.types.Pin> = []
     for p in core.state.pins {
         if p.id == pin_id {
             found = true
+            removed_shot = p.screenshot_path.clone()
         } else {
             kept.push(p.clone())
         }
@@ -620,6 +767,11 @@ pub fn delete_pin_tx(
             fail sekans.util.err(message)
         }
     }
+    if removed_shot is .Some(rel) {
+        if (try sekans.util.safe_join(core.config.project_root, rel)) is .Ok(abs_path) {
+            let _ = try std.sys.Fs.remove(abs_path)
+        }
+    }
     if broadcast {
         publish_event(mut core, sekans.types.StudioEvent.SyncState)
     }
@@ -632,21 +784,34 @@ pub fn delete_pin_tx(
 
 pub struct PreparedAgentTask {
     pub screen: sekans.types.ScreenConfig,
+    pub screens: Vec<sekans.types.ScreenConfig>,
     pub target_kind: sekans.types.TargetKind,
     pub pins: Vec<sekans.types.Pin>,
     pub prompt: str,
 }
 
-pub fn prepare_agent_task(
+pub fn prepare_batch_agent_task(
     core: AppCore,
-    screen_id: str,
+    screen_id: Option<str>,
     user_prompt: Option<str>,
     pin_ids: Option<Vec<str>>,
     include_open_pins: bool,
     console_errors: Vec<str>,
+    thread_mode: Option<str>,
+    target_thread_id: Option<str>,
 ) -> PreparedAgentTask fails { sekans.util.SekansError } {
-    let .Some(screen) = find_screen(core, screen_id) else {
-        fail sekans.util.err("Unknown screen: $screen_id")
+    let single_screen_id: Option<str> = match screen_id {
+        .Some(s) if !s.trim().is_empty() && s.trim() != "all" => Option.Some(s.trim()),
+        _ => Option.None,
+    }
+    let explicit_screen: Option<sekans.types.ScreenConfig> = match single_screen_id {
+        .Some(sid) => {
+            let .Some(sc) = find_screen(core, sid) else {
+                fail sekans.util.err("Unknown screen: $sid")
+            }
+            Option.Some(sc)
+        }
+        .None => Option.None,
     }
     let selected: Vec<sekans.types.Pin> = []
     match pin_ids {
@@ -662,8 +827,10 @@ pub fn prepare_agent_task(
                 let .Some(pin) = matched else {
                     fail sekans.util.err("Unknown pin: $pid")
                 }
-                if pin.screen_id != screen_id {
-                    fail sekans.util.err("Pin $pid does not belong to screen $screen_id")
+                if single_screen_id is .Some(sid) {
+                    if pin.screen_id != sid {
+                        fail sekans.util.err("Pin $pid does not belong to screen $sid")
+                    }
                 }
                 selected.push(move pin)
             }
@@ -671,35 +838,92 @@ pub fn prepare_agent_task(
         .None => {
             if include_open_pins {
                 for p in core.state.pins {
-                    if p.screen_id == screen_id && !p.resolved {
-                        selected.push(p.clone())
-                    }
+                    if p.resolved { continue }
+                    if single_screen_id is .Some(sid) && p.screen_id != sid { continue }
+                    selected.push(p.clone())
                 }
             }
         }
     }
-    // Latest 10 supplied errors in chronological order
+
+    let screens: Vec<sekans.types.ScreenConfig> = []
+    let seen: Set<str> = Set.new()
+    if explicit_screen is .Some(sc) {
+        seen.insert(sc.id.clone())
+        screens.push(sc)
+    }
+    for p in selected {
+        if !seen.contains(p.screen_id) {
+            if find_screen(core, p.screen_id) is .Some(sc) {
+                seen.insert(sc.id.clone())
+                screens.push(sc)
+            }
+        }
+    }
+    if screens.is_empty() {
+        if core.config.raw.screens.is_empty() {
+            fail sekans.util.err("No screens available for agent handoff")
+        }
+        screens.push(core.config.raw.screens[0].clone())
+    }
+
     let start_err = if console_errors.len() > 10u64 { console_errors.len() - 10u64 } else { 0u64 }
     let recent_errs: Vec<str> = []
     for i in start_err..console_errors.len() {
         recent_errs.push(console_errors[i].clone())
     }
-    let kind = target_kind_for(core, screen.target)
-    let prompt = sekans.agent.format_agent_prompt(
-        core.config.raw.project.name,
-        screen,
-        kind,
-        mcp_url(core),
-        user_prompt,
-        selected,
-        recent_errs,
-    )
+    let primary_screen = screens[0].clone()
+    let kind = target_kind_for(core, primary_screen.target)
+    let prompt = if screens.len() <= 1u64 && thread_mode.is_none() && target_thread_id.is_none() {
+        sekans.agent.format_agent_prompt(
+            core.config.raw.project.name,
+            primary_screen,
+            kind,
+            mcp_url(core),
+            user_prompt,
+            selected,
+            recent_errs,
+        )
+    } else {
+        sekans.agent.format_multi_screen_prompt(
+            core.config.raw.project.name,
+            screens,
+            kind,
+            mcp_url(core),
+            user_prompt,
+            selected,
+            recent_errs,
+            thread_mode,
+            target_thread_id,
+        )
+    }
     PreparedAgentTask {
-        screen,
+        screen: primary_screen,
+        screens,
         target_kind: kind,
         pins: selected,
         prompt,
     }
+}
+
+pub fn prepare_agent_task(
+    core: AppCore,
+    screen_id: str,
+    user_prompt: Option<str>,
+    pin_ids: Option<Vec<str>>,
+    include_open_pins: bool,
+    console_errors: Vec<str>,
+) -> PreparedAgentTask fails { sekans.util.SekansError } {
+    prepare_batch_agent_task(
+        core,
+        Option.Some(screen_id.clone()),
+        user_prompt,
+        pin_ids,
+        include_open_pins,
+        console_errors,
+        Option.None,
+        Option.None,
+    )?
 }
 
 // =========================================================================

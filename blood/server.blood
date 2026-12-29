@@ -373,8 +373,24 @@ priv struct McpView {
 }
 
 @derive(std.Json)
+priv struct RecentToolView {
+    tool: str,
+    at: str,
+}
+
+@derive(std.Json)
+priv struct RunnerView {
+    id: str,
+    label: str,
+    supports_threads: bool,
+    supports_models: bool,
+}
+
+@derive(std.Json)
 priv struct AgentView {
     mcp_url: str, mcp_client: Option<McpView>, dispatch: DispatchView,
+    recent_tools: Vec<RecentToolView>,
+    runners: Vec<RunnerView>,
 }
 
 priv fn agent_view(core: sekans.runtime.AppCore) -> AgentView needs { std.sys.Env, std.sys.Fs } {
@@ -385,6 +401,16 @@ priv fn agent_view(core: sekans.runtime.AppCore) -> AgentView needs { std.sys.En
             connected_at: c.connected_at.clone(), last_seen_at: c.last_seen_at.clone(), last_tool: c.last_tool.clone(),
         }),
     }
+    let recent_tools: Vec<RecentToolView> = []
+    for entry in core.mcp_recent_tools {
+        recent_tools.push(RecentToolView { tool: entry.0.clone(), at: entry.1.clone() })
+    }
+    let runners: Vec<RunnerView> = []
+    for r in sekans.agent.detect_local_runners() {
+        runners.push(RunnerView {
+            id: r.id.clone(), label: r.label.clone(), supports_threads: r.supports_threads, supports_models: r.supports_models,
+        })
+    }
     let d = sekans.agent.resolve_dispatch_status(core.config, core.session_trust)
     AgentView {
         mcp_url: sekans.runtime.mcp_url(core), mcp_client: client,
@@ -392,6 +418,8 @@ priv fn agent_view(core: sekans.runtime.AppCore) -> AgentView needs { std.sys.En
             available: d.available, mode: d.mode, label: d.label, configured: d.configured, trusted: d.trusted,
             command_preview: d.command_preview, fingerprint: d.fingerprint, detail: d.detail,
         },
+        recent_tools,
+        runners,
     }
 }
 
@@ -477,6 +505,33 @@ priv fn thumbnail(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> Htt
         else if lower.ends_with(".svg") { "image/svg+xml" }
         else { "application/octet-stream" }
     response(200, [("Content-Type", mime), ("Cache-Control", "public, max-age=30")], move data)
+}
+
+priv fn pin_screenshot(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> HttpResponse needs { std.sys.Fs } {
+    let resolved: Result<Option<str>, sekans.util.SekansError> = Shared.with_mutex(shared) { mut core =>
+        let found: Option<str> = Option.None
+        for pin in core.state.pins {
+            if pin.id == id {
+                found = pin.screenshot_path.clone()
+                break
+            }
+        }
+        try {
+            match found {
+                .Some(rel) => Option.Some(sekans.util.safe_join(core.config.project_root, rel)?),
+                .None => Option.None,
+            }
+        }
+    }
+    let .Ok(found) = resolved else { return error_json(403, "Forbidden screenshot path") }
+    let .Some(path) = found else { return error_json(404, "Pin screenshot not found") }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return error_json(404, "Pin screenshot not found") }
+    let mime = sekans.runtime.pin_screenshot_mime(path)
+    response(200, [
+        ("Content-Type", mime),
+        ("Cache-Control", "private, max-age=3600"),
+        ("X-Content-Type-Options", "nosniff"),
+    ], move data)
 }
 
 priv fn decode<T: std.Json>(req: HttpRequest) -> T fails { HttpResponse } {
@@ -608,12 +663,25 @@ priv struct CreatePin {
     @std.Json(default: true) viewport: Option<str>,
     @std.Json(default: true) breadcrumbs: Vec<str>,
     @std.Json(default: true) failed_requests: Vec<str>,
+    @std.Json(default: true) screenshot_data_url: Option<str>,
 }
 
 @derive(std.Json)
 priv struct PinPatch {
     @std.Json(default: true) note: Option<str>,
+    @std.Json(default: true) status: Option<str>,
     @std.Json(default: true) resolved: Option<bool>,
+    @std.Json(default: true) thread_id: Option<str>,
+    @std.Json(default: true) thread_url: Option<str>,
+    @std.Json(default: true) thread_title: Option<str>,
+}
+
+@derive(std.Json)
+priv struct PinReplyBody {
+    body: str,
+    @std.Json(default: true) author: Option<str>,
+    @std.Json(default: true) action_label: Option<str>,
+    @std.Json(default: true) status: Option<str>,
 }
 
 priv fn find_pin(core: sekans.runtime.AppCore, id: str) -> sekans.types.Pin fails { HttpResponse } {
@@ -621,6 +689,21 @@ priv fn find_pin(core: sekans.runtime.AppCore, id: str) -> sekans.types.Pin fail
         if pin.id == id { return pin.clone() }
     }
     fail error_json(404, "Pin not found: $id")
+}
+
+priv fn pin_reply(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> HttpResponse
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HttpResponse, sekans.util.SekansError } {
+    let b: PinReplyBody = decode(req)?
+    let _ = find_pin(core, id)?
+    if b.body.trim().is_empty() { fail error_json(400, "Reply body cannot be empty") }
+    let next_status: Option<sekans.types.PinStatus> = Option.None
+    if b.status is .Some(raw) {
+        next_status = sekans.types.PinStatus.from_str(raw)
+        if next_status.is_none() { fail error_json(422, "Unknown pin status") }
+    }
+    let author = b.author ?? "user"
+    let pin = sekans.runtime.reply_pin_tx(mut core, id, author, b.body, b.action_label, next_status, true)?
+    json_response(201, "{\"pin\":${sekans.state.pin_to_json(pin)}}")
 }
 
 priv fn pins(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> HttpResponse
@@ -633,17 +716,32 @@ priv fn pins(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> Htt
         let b: PinPatch = decode(req)?
         let _ = find_pin(core, id)?
         if b.note is .Some(n) && n.trim().is_empty() { fail error_json(400, "Note cannot be empty") }
-        let pin = sekans.runtime.update_pin_tx(mut core, id, b.note, b.resolved, false)?
+        let next_status: Option<sekans.types.PinStatus> = Option.None
+        if b.status is .Some(raw) {
+            next_status = sekans.types.PinStatus.from_str(raw)
+            if next_status.is_none() { fail error_json(422, "Unknown pin status") }
+        }
+        let pin = sekans.runtime.update_pin_full_tx(
+            mut core, id, b.note, next_status, b.resolved, b.thread_id, b.thread_url, b.thread_title, false,
+        )?
         return json_response(200, "{\"pin\":${sekans.state.pin_to_json(pin)}}")
     }
     let b: CreatePin = decode(req)?
     if b.note.trim().is_empty() { fail error_json(400, "Note cannot be empty") }
     if sekans.runtime.find_screen(core, b.screen_id).is_none() { fail error_json(404, "Screen not found: ${b.screen_id}") }
+    if b.screenshot_data_url is .Some(raw) {
+        if !raw.trim().is_empty() {
+            let _ = sekans.runtime.decode_pin_screenshot_data_url(raw) catch {
+                sekans.util.SekansError { message } => fail error_json(400, message)
+            }
+        }
+    }
     let input = sekans.types.NewPinInput {
         screen_id: b.screen_id, note: b.note, x: b.x, y: b.y, selector: b.selector, element_tag: b.element_tag,
         element_text: b.element_text, component_stack: b.component_stack, component_props: b.component_props,
         source_location: b.source_location, html_snippet: b.html_snippet, page_url: b.page_url,
         viewport: b.viewport, breadcrumbs: b.breadcrumbs, failed_requests: b.failed_requests,
+        screenshot_data_url: b.screenshot_data_url,
     }
     let pin = sekans.runtime.create_pin_tx(mut core, input, false)?
     json_response(201, "{\"pin\":${sekans.state.pin_to_json(pin)}}")
@@ -730,17 +828,75 @@ priv fn export_issue(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> 
 
 @derive(std.Json)
 priv struct AgentInput {
-    screen_id: str,
+    @std.Json(default: true) screen_id: str,
     @std.Json(default: true) prompt: str,
     @std.Json(default: true) pin_ids: Vec<str>,
     @std.Json(default: true) include_open_pins: bool,
     @std.Json(default: true) console_errors: Vec<str>,
+    @std.Json(default: true) thread_mode: Option<str>,
+    @std.Json(default: true) target_thread_id: Option<str>,
+    @std.Json(default: true) target_thread_link: Option<str>,
+    @std.Json(default: true) target_thread_title: Option<str>,
+    @std.Json(default: true) runner: Option<str>,
+    @std.Json(default: true) provider: Option<str>,
+    @std.Json(default: true) model: Option<str>,
+}
+
+@derive(std.Json)
+priv struct LiveThreadView {
+    id: str,
+    title: str,
+    link: Option<str>,
+    status: str,
+    provider: Option<str>,
+    model: Option<str>,
+    settled: bool,
+    updated_at: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ModelOptionView {
+    provider: str,
+    model: str,
+    label: str,
+}
+
+@derive(std.Json)
+priv struct AgentThreadsResponse {
+    threads: Vec<LiveThreadView>,
+    models: Vec<ModelOptionView>,
+}
+
+priv fn agent_threads(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = Shared.with_mutex(shared) { mut core => core.config.project_root.clone() }
+    let (live_threads, live_models) = sekans.agent.list_t3_threads_and_models(root)
+    let threads: Vec<LiveThreadView> = []
+    for t in live_threads {
+        threads.push(LiveThreadView {
+            id: t.id.clone(), title: t.title.clone(), link: t.link.clone(), status: t.status.clone(),
+            provider: t.provider.clone(), model: t.model.clone(), settled: t.settled, updated_at: t.updated_at.clone(),
+        })
+    }
+    let models: Vec<ModelOptionView> = []
+    for m in live_models {
+        models.push(ModelOptionView { provider: m.provider.clone(), model: m.model.clone(), label: m.label.clone() })
+    }
+    json_response(200, std.json.encode(AgentThreadsResponse { threads, models }))
 }
 
 priv fn prepare_task(core: sekans.runtime.AppCore, b: AgentInput) -> sekans.runtime.PreparedAgentTask fails { HttpResponse } {
-    if sekans.runtime.find_screen(core, b.screen_id).is_none() { fail error_json(404, "Screen not found") }
+    let trimmed_sid = b.screen_id.trim()
+    let scoped: Option<str> = if trimmed_sid.is_empty() || trimmed_sid == "all" {
+        Option.None
+    } else {
+        if sekans.runtime.find_screen(core, trimmed_sid).is_none() { fail error_json(404, "Screen not found") }
+        Option.Some(trimmed_sid)
+    }
     let ids: Option<Vec<str>> = if b.pin_ids.is_empty() { Option.None } else { Option.Some(b.pin_ids.clone()) }
-    sekans.runtime.prepare_agent_task(core, b.screen_id, .Some(b.prompt.clone()), ids, b.include_open_pins, b.console_errors) catch {
+    sekans.runtime.prepare_batch_agent_task(
+        core, scoped, .Some(b.prompt.clone()), ids, b.include_open_pins, b.console_errors, b.thread_mode, b.target_thread_id,
+    ) catch {
         sekans.util.SekansError { message } => fail error_json(400, message)
     }
 }
@@ -748,11 +904,23 @@ priv fn prepare_task(core: sekans.runtime.AppCore, b: AgentInput) -> sekans.runt
 priv fn record_task(mut core: sekans.runtime.AppCore, task: sekans.runtime.PreparedAgentTask,
     result: sekans.agent.DispatchResult, title: str, prompt: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let pin_ids: Vec<str> = []
+    for selected in task.pins {
+        pin_ids.push(selected.id.clone())
+    }
+    let screen_ids: Vec<str> = []
+    for sc in task.screens {
+        screen_ids.push(sc.id.clone())
+    }
     for pin in mut core.state.pins {
         for selected in task.pins {
             if pin.id == selected.id {
                 pin.agent_task_id = .Some(result.task_id.clone())
                 pin.agent_task_link = result.link.clone()
+                pin.agent_task_title = .Some(title.clone())
+                if pin.status == sekans.types.PinStatus.Open {
+                    pin.status = sekans.types.PinStatus.InProgress
+                }
                 break
             }
         }
@@ -760,8 +928,9 @@ priv fn record_task(mut core: sekans.runtime.AppCore, task: sekans.runtime.Prepa
     let summary = if !prompt.trim().is_empty() { sekans.redact.redact_text(prompt.trim()) }
         else if !task.pins.is_empty() { task.pins[0].note.clone() }
         else { title.clone() }
+    let primary_sid = if task.screens.len() > 1u64 { "multi" } else { task.screen.id.clone() }
     core.state.agent_dispatches.push(sekans.types.AgentDispatchRecord {
-        id: sekans.util.uuid_v4(), screen_id: task.screen.id.clone(), task_id: result.task_id.clone(),
+        id: sekans.util.uuid_v4(), screen_id: primary_sid, screen_ids, pin_ids, task_id: result.task_id.clone(),
         link: result.link.clone(), title: title.clone(), prompt: summary, pin_count: task.pins.len(),
         adapter: .Some(result.adapter.clone()), created_at: sekans.util.utc_now_rfc3339(),
     })
@@ -778,18 +947,55 @@ priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRe
     if req.path == "/api/agent/prompt" {
         return json_response(200, "{\"prompt\":${std.json.encode(task.prompt)},\"pin_count\":${task.pins.len()}}")
     }
-    let title = "Sekans · ${task.screen.title}"
-    let result = sekans.agent.dispatch_command(cfg, task.screen, title, task.prompt, url, session) catch {
-        sekans.util.SekansError { message } => return json_response(502,
-            "{\"error\":${std.json.encode(message)},\"prompt\":${std.json.encode(task.prompt)}}")
+    let title = match b.target_thread_title {
+        .Some(t) if !t.trim().is_empty() && b.thread_mode == Option.Some("continue") => t.trim(),
+        _ => if task.screens.len() > 1u64 {
+            "Sekans · ${task.screens.len()} screens (${task.pins.len()} pins)"
+        } else {
+            "Sekans · ${task.screen.title}"
+        },
+    }
+    let requested_runner = match b.runner {
+        .Some(r) if !r.trim().is_empty() => r.trim(),
+        _ => "",
+    }
+    let use_custom = requested_runner == "custom"
+        || (requested_runner.is_empty() && cfg.raw.agent.is_some())
+    let result = if use_custom {
+        sekans.agent.dispatch_command(cfg, task.screen, title, task.prompt, url, session) catch {
+            sekans.util.SekansError { message } => return json_response(502,
+                "{\"error\":${std.json.encode(message)},\"prompt\":${std.json.encode(task.prompt)}}")
+        }
+    } else {
+        let runner_id = if !requested_runner.is_empty() {
+            requested_runner
+        } else {
+            let detected = sekans.agent.detect_local_runners()
+            if detected.is_empty() {
+                return json_response(502,
+                    "{\"error\":\"No local agent runner (t3, claude, codex, opencode) found and no [agent] command configured.\",\"prompt\":${std.json.encode(task.prompt)}}")
+            }
+            detected[0].id.clone()
+        }
+        sekans.agent.dispatch_native_runner(
+            cfg, task.screen, runner_id, title, task.prompt, url,
+            b.thread_mode, b.target_thread_id, b.target_thread_link, b.provider, b.model,
+        ) catch {
+            sekans.util.SekansError { message } => return json_response(502,
+                "{\"error\":${std.json.encode(message)},\"prompt\":${std.json.encode(task.prompt)}}")
+        }
     }
     if result.link is .Some(link) {
         let safe = sekans.redact.sanitize_url(link)
         result.link = if safe.is_empty() { Option.None } else { Option.Some(safe) }
     }
-    let warning = Shared.with_mutex(shared) { mut core => record_task(mut core, task, result, title, b.prompt) }
+    let final_title = match result.summary {
+        .Some(s) if result.adapter == "T3 Code" && !s.is_empty() && b.thread_mode != Option.Some("continue") => s.clone(),
+        _ => title.clone(),
+    }
+    let warning = Shared.with_mutex(shared) { mut core => record_task(mut core, task, result, final_title, b.prompt) }
     let payload = "{\"task\":{\"task_id\":${std.json.encode(result.task_id)},\"link\":${std.json.encode(result.link)}"
-    payload.push(",\"summary\":${std.json.encode(result.summary)},\"adapter\":${std.json.encode(result.adapter)}}")
+    payload.push(",\"title\":${std.json.encode(final_title)},\"summary\":${std.json.encode(result.summary)},\"adapter\":${std.json.encode(result.adapter)}}")
     payload.push(",\"warning\":${std.json.encode(warning)}}")
     json_response(201, payload)
 }
@@ -1077,7 +1283,7 @@ priv fn screenshot(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, r
 // Route matching keeps path separators distinct from percent-encoded data.
 @derive(Copy, std.Eq)
 priv enum Route {
-    Index, BridgeJs, Mcp, Events, Bootstrap, Thumb, Telemetry, Config, Review, Pins, Issue, Agent, Trust,
+    Index, BridgeJs, Mcp, Events, Bootstrap, Thumb, PinScreenshot, PinReply, Telemetry, Config, Review, Pins, Issue, Agent, AgentThreads, Trust,
     Devices, Bridge, Stream, Display, Device, Tree, Input, Navigate, Settings, Screenshot,
 }
 
@@ -1107,6 +1313,7 @@ priv fn match_route(req: HttpRequest) -> (Route, str) fails { HttpResponse } {
     if path == "/api/telemetry" { return checked(req, .Telemetry, "DELETE", "")? }
     if path == "/api/screens" || path == "/api/config/save" { return checked(req, .Config, "POST", "")? }
     if path == "/api/pins" { return checked(req, .Pins, "POST", "")? }
+    if path == "/api/agent/threads" { return checked(req, .AgentThreads, "GET", "")? }
     if path == "/api/agent/prompt" || path == "/api/agent/dispatch" { return checked(req, .Agent, "POST", "")? }
     if path == "/api/trust" { return checked(req, .Trust, "POST", "")? }
     if path == "/api/ios/devices" { return checked(req, .Devices, "GET", "")? }
@@ -1121,6 +1328,8 @@ priv fn match_route(req: HttpRequest) -> (Route, str) fails { HttpResponse } {
         if p.len() == 5 {
             if p[2] == "screens" && p[4] == "review" { return checked(req, .Review, "PATCH", p[3])? }
             if p[2] == "pins" && p[4] == "forgejo" { return checked(req, .Issue, "POST", p[3])? }
+            if p[2] == "pins" && p[4] == "screenshot" { return checked(req, .PinScreenshot, "GET", p[3])? }
+            if p[2] == "pins" && p[4] == "replies" { return checked(req, .PinReply, "POST", p[3])? }
             if p[2] == "ios" {
                 if p[4] == "stream" { return checked(req, .Stream, "GET", p[3])? }
                 if p[4] == "display" { return checked(req, .Display, "GET", p[3])? }
@@ -1164,6 +1373,7 @@ priv fn local_request(mut core: sekans.runtime.AppCore, route: Route, id: str, r
         .Config => edit_config(mut core, req, id)?,
         .Review => review(mut core, req, id)?,
         .Pins => pins(mut core, req, id)?,
+        .PinReply => pin_reply(mut core, req, id)?,
         .Trust => update_trust(mut core, req)?,
         _ => error_json(404, "Not found"),
     }
@@ -1207,6 +1417,7 @@ priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Rout
                 std.bytes.of_str(sekans.assets.bridge_js(port, capture)))
         },
         .Thumb => thumbnail(shared, id),
+        .PinScreenshot => pin_screenshot(shared, id),
         .Issue => {
             let res = export_issue(shared, id)
             if res.status == 201 { sekans.runtime.wake_registry_wake_all(sse_wakers) }
@@ -1217,6 +1428,7 @@ priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Rout
             if res.status == 201 { sekans.runtime.wake_registry_wake_all(sse_wakers) }
             res
         },
+        .AgentThreads => agent_threads(shared),
         .Devices => devices(shared),
         .Device => {
             let res = select_device(shared, id, req, watchers)?

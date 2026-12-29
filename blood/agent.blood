@@ -146,6 +146,20 @@ priv fn append_pin(mut text: str, number: u64, pin: sekans.types.Pin) {
             text.push("\n- **HTML:**\n```html\n$snippet\n```")
         }
     }
+    if pin.screenshot_path is .Some(sp) {
+        if !sp.trim().is_empty() {
+            text.push("\n- **Component Screenshot:** `$sp` (call `sekans_get_pin_screenshot(pin_id=\"${pin.id}\")` via MCP to inspect visually)")
+        }
+    }
+    if pin.status != sekans.types.PinStatus.Open {
+        text.push("\n- **Status:** `${pin.status.as_str()}`")
+    }
+    if !pin.replies.is_empty() {
+        text.push("\n- **Thread Replies:**")
+        for r in pin.replies {
+            text.push("\n  - **${sekans.redact.redact_text(r.author)}:** ${sekans.redact.redact_text(r.body)}")
+        }
+    }
     if !pin.breadcrumbs.is_empty() {
         text.push("\n- **User Actions Leading Here (Breadcrumbs):**")
         for b in pin.breadcrumbs { text.push("\n  - ${sekans.redact.redact_text(b)}") }
@@ -186,8 +200,86 @@ pub fn format_agent_prompt(project_name: str, screen: sekans.types.ScreenConfig,
         text.push("\n1. Inspect the relevant Swift/SwiftUI source files above.\n2. Apply the fix and rebuild/relaunch the app in iOS Simulator if needed.")
         text.push("\n3. Confirm visually via Sekans MCP: call `sekans_navigate(screen_id=\"${screen.id}\", reload=true)` then `sekans_ios_inspect(target=\"${screen.target}\", capture_screenshot=true)`.")
     }
-    text.push("\n4. Resolve each fixed pin via `sekans_resolve_pin(pin_id=\"...\")`.")
+    text.push("\n4. Post a concise summary or answer via `sekans_reply_pin(pin_id=\"...\", body=\"...\", status=\"needs_review\")` (or `action_label` for discussion questions), or resolve directly via `sekans_resolve_pin(pin_id=\"...\")`.")
     text
+}
+
+pub fn format_multi_screen_prompt(
+    project_name: str,
+    screens: Vec<sekans.types.ScreenConfig>,
+    target_kind: sekans.types.TargetKind,
+    mcp_url: str,
+    user_prompt: Option<str>,
+    pins: Vec<sekans.types.Pin>,
+    console_errors: Vec<str>,
+    thread_mode: Option<str>,
+    target_thread_id: Option<str>,
+) -> str {
+    let kind = if target_kind.is_web() { "Web" } else { "iOS Simulator" }
+    let title = if screens.len() == 1u64 { screens[0].title.clone() } else { "${screens.len()} Screens (${pins.len()} pins)" }
+    let text = "# Sekans Visual Handoff: $title\n\n- **Project:** `$project_name`\n- **Sekans MCP:** `$mcp_url`"
+    if thread_mode is .Some(tm) {
+        if !tm.trim().is_empty() { text.push("\n- **Thread Routing:** `${tm.trim()}`") }
+    }
+    if target_thread_id is .Some(tid) {
+        if !tid.trim().is_empty() { text.push("\n- **Target Thread:** `${tid.trim()}`") }
+    }
+    if user_prompt is .Some(prompt) {
+        if !prompt.trim().is_empty() {
+            text.push("\n\n## Instructions\n${sekans.redact.redact_text(prompt.trim())}")
+        }
+    }
+    let pin_num: u64 = 1
+    for screen in screens {
+        text.push("\n\n## Screen: ${screen.title} (`${screen.id}`)\n- **Target:** `${screen.target}` ($kind)\n- **Route:** `${sekans.redact.sanitize_url(screen.path)}`")
+        if !screen.files.is_empty() {
+            let joined_files = std.text.join(screen.files, ", ")
+            text.push("\n- **Files:** $joined_files")
+        }
+        for p in pins {
+            if p.screen_id == screen.id {
+                append_pin(mut text, pin_num, p)
+                pin_num += 1
+            }
+        }
+    }
+    if !console_errors.is_empty() {
+        text.push("\n\n## Recent Console / Network Errors")
+        for e in console_errors { text.push("\n- ${sekans.redact.redact_text(e)}") }
+    }
+    text.push("\n\n## Pin → Thread Loop (MCP)")
+    text.push("\n1. Inspect any component crops via `sekans_get_pin_screenshot(pin_id=\"...\")`.")
+    text.push("\n2. For questions/discussions, reply without editing via `sekans_reply_pin(pin_id=\"...\", body=\"...\", action_label=\"...\")`.")
+    text.push("\n3. For fixes, mark `sekans_update_pin(pin_id=\"...\", status=\"in_progress\")`, apply the fix, reload via `sekans_navigate(screen_id=\"...\", reload=true)`, then call `sekans_reply_pin(pin_id=\"...\", body=\"...\", status=\"needs_review\")`.")
+    text
+}
+
+@derive(std.Eq, std.Show)
+pub struct LocalRunner {
+    pub id: str,
+    pub label: str,
+    pub bin: str,
+    pub supports_threads: bool,
+    pub supports_models: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LiveThreadInfo {
+    pub id: str,
+    pub title: str,
+    pub link: Option<str> = Option.None,
+    pub status: str = "completed",
+    pub provider: Option<str> = Option.None,
+    pub model: Option<str> = Option.None,
+    pub settled: bool = false,
+    pub updated_at: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ModelOption {
+    pub provider: str,
+    pub model: str,
+    pub label: str,
 }
 
 @derive(std.Eq, std.Show)
@@ -196,6 +288,307 @@ pub struct DispatchResult {
     pub link: Option<str>,
     pub summary: Option<str>,
     pub adapter: str,
+}
+
+priv fn find_executable(name: str, env_override: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var(env_override) is .Some(explicit) {
+        let trimmed = explicit.trim()
+        if !trimmed.is_empty() {
+            if (try std.sys.Fs.exists(trimmed)) == Result.Ok(true) {
+                return Option.Some(trimmed)
+            }
+            return Option.None
+        }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    for dir in path_var.split(":") {
+        let d = dir.trim()
+        if d.is_empty() { continue }
+        let cand = std.path.join(d, name)
+        if (try std.sys.Fs.exists(cand)) == Result.Ok(true) {
+            return Option.Some(cand)
+        }
+    }
+    Option.None
+}
+
+pub fn detect_local_runners() -> Vec<LocalRunner> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<LocalRunner> = []
+    if find_executable("t3", "SEKANS_T3_BIN") is .Some(bin) {
+        out.push(LocalRunner { id: "t3", label: "T3 Code", bin, supports_threads: true, supports_models: true })
+    }
+    if find_executable("claude", "SEKANS_CLAUDE_BIN") is .Some(bin) {
+        out.push(LocalRunner { id: "claude", label: "Claude Code", bin, supports_threads: true, supports_models: true })
+    }
+    if find_executable("codex", "SEKANS_CODEX_BIN") is .Some(bin) {
+        out.push(LocalRunner { id: "codex", label: "Codex", bin, supports_threads: true, supports_models: true })
+    }
+    if find_executable("opencode", "SEKANS_OPENCODE_BIN") is .Some(bin) {
+        out.push(LocalRunner { id: "opencode", label: "OpenCode", bin, supports_threads: true, supports_models: true })
+    }
+    out
+}
+
+priv fn find_runner_by_id(id: str) -> Option<LocalRunner> needs { std.sys.Env, std.sys.Fs } {
+    for r in detect_local_runners() {
+        if r.id == id { return Option.Some(r.clone()) }
+    }
+    Option.None
+}
+
+priv fn t3_project_arg(project_root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SEKANS_T3_PROJECT") is .Some(p) {
+        let trimmed = p.trim()
+        if !trimmed.is_empty() { return trimmed }
+    }
+    project_root.clone()
+}
+
+priv fn native_env(root: str, screen: sekans.types.ScreenConfig, title: str, mcp_url: str) -> Vec<str> needs { std.sys.Env } {
+    let env = dispatch_env(root, screen, title, mcp_url)
+    for (key, value) in std.sys.Env.vars() {
+        if key.starts_with("T3CODE_") || key == "T3_HOME" {
+            env.push("$key=$value")
+        }
+    }
+    env
+}
+
+priv fn json_str_opt(obj: std.json.Value, key: str) -> Option<str> {
+    match (try obj.get(key)) {
+        .Ok(v) => v.as_str(),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn json_bool_opt(obj: std.json.Value, key: str) -> Option<bool> {
+    match (try obj.get(key)) {
+        .Ok(v) => v.as_bool(),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn push_model_unique(mut models: Vec<ModelOption>, mut seen: Set<str>, provider: str, model: str, label: str) {
+    let key = "$provider::$model"
+    if seen.contains(key) { return }
+    seen.insert(key)
+    models.push(ModelOption { provider: provider.clone(), model: model.clone(), label: label.clone() })
+}
+
+pub fn list_t3_threads_and_models(project_root: str) -> (Vec<LiveThreadInfo>, Vec<ModelOption>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let threads: Vec<LiveThreadInfo> = []
+    let models: Vec<ModelOption> = []
+    let seen_models: Set<str> = Set.new()
+
+    if find_runner_by_id("t3") is .Some(t3) {
+        let proj = t3_project_arg(project_root)
+        let cmd = std.sys.command(t3.bin)
+        cmd.args.push("thread")
+        cmd.args.push("list")
+        cmd.args.push("--project")
+        cmd.args.push(proj.clone())
+        cmd.args.push("--json")
+        cmd.cwd = project_root.clone()
+        cmd.timeout_ns = 5_000_000_000u64
+        let stdout = Capture {}
+        let stderr = Capture {}
+        let exit_res = try run_agent(cmd, "", 5, mut stdout, mut stderr)
+        if exit_res == Result.Ok(std.sys.Exit.Code(0)) {
+            let raw = std.text.from_utf8_lossy(stdout.bytes.view_of())
+            if (try std.json.Value.parse(raw)) is .Ok(arr) {
+                if arr.is_array() {
+                    let count = arr.len()
+                    let cap = if count > 15u64 { 15u64 } else { count }
+                    for i in 0..cap {
+                        if (try arr.at(i)) is .Ok(item) {
+                            let tid = json_str_opt(item, "threadId") ?? (json_str_opt(item, "id") ?? "")
+                            if tid.is_empty() { continue }
+                            let title = json_str_opt(item, "title") ?? tid.clone()
+                            let link = json_str_opt(item, "link")
+                            let status = json_str_opt(item, "status") ?? "completed"
+                            let prov = json_str_opt(item, "providerInstanceId")
+                            let modl = json_str_opt(item, "model")
+                            let settled = json_bool_opt(item, "settled") ?? false
+                            let updated = json_str_opt(item, "updatedAt")
+                            if prov is .Some(p) {
+                                if modl is .Some(m) {
+                                    if !p.is_empty() && !m.is_empty() {
+                                        push_model_unique(mut models, mut seen_models, p.clone(), m.clone(), "$m ($p)")
+                                    }
+                                }
+                            }
+                            threads.push(LiveThreadInfo {
+                                id: tid, title, link, status, provider: prov, model: modl, settled, updated_at: updated,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Curated quick presets so users can pick models even before creating a first thread
+    push_model_unique(mut models, mut seen_models, "antigravity", "gemini-4-neon", "Gemini Neon (antigravity)")
+    push_model_unique(mut models, mut seen_models, "opencode", "opencode-go/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (opencode)")
+    push_model_unique(mut models, mut seen_models, "opencode", "opencode-go/deepseek-v4-pro", "DeepSeek V4 Pro (opencode)")
+    push_model_unique(mut models, mut seen_models, "codex", "gpt-5.4", "GPT-5.4 (codex)")
+    push_model_unique(mut models, mut seen_models, "claudeAgent", "claude-sonnet-4-6", "Claude Sonnet 4.6 (claude)")
+    (threads, models)
+}
+
+pub fn dispatch_native_runner(
+    cfg: sekans.types.ResolvedConfig,
+    screen: sekans.types.ScreenConfig,
+    runner_id: str,
+    title: str,
+    prompt: str,
+    mcp_url: str,
+    thread_mode: Option<str>,
+    target_thread_id: Option<str>,
+    target_thread_link: Option<str>,
+    provider: Option<str>,
+    model: Option<str>,
+) -> DispatchResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { sekans.util.SekansError } {
+    let .Some(runner) = find_runner_by_id(runner_id) else {
+        fail sekans.util.err("Local agent runner `$runner_id` is not installed on PATH.")
+    }
+    let is_continue = match thread_mode {
+        .Some(tm) => tm.trim() == "continue",
+        .None => false,
+    }
+    let cmd = std.sys.command(runner.bin)
+    let seconds: u64 = 30
+    let stdin_prompt = prompt.clone()
+
+    if runner.id == "t3" {
+        seconds = 20
+        let cont_id: Option<str> = match target_thread_id {
+            .Some(tid) if is_continue && !tid.trim().is_empty() => Option.Some(tid.trim()),
+            _ => Option.None,
+        }
+        if cont_id is .Some(tid) {
+            cmd.args.push("thread")
+            cmd.args.push("send")
+            cmd.args.push("--json")
+            cmd.args.push(tid)
+            cmd.args.push("-")
+        } else {
+            cmd.args.push("thread")
+            cmd.args.push("start")
+            cmd.args.push("--json")
+            cmd.args.push("--generate-title")
+            if !title.trim().is_empty() {
+                cmd.args.push("--title")
+                cmd.args.push(title.trim())
+            }
+            if provider is .Some(p) {
+                if model is .Some(m) {
+                    if !p.trim().is_empty() && !m.trim().is_empty() {
+                        cmd.args.push("--provider")
+                        cmd.args.push(p.trim())
+                        cmd.args.push("--model")
+                        cmd.args.push(m.trim())
+                    }
+                }
+            }
+            cmd.args.push(t3_project_arg(cfg.project_root))
+            cmd.args.push("-")
+        }
+    } else if runner.id == "claude" {
+        seconds = 90
+        cmd.args.push("-p")
+        if is_continue { cmd.args.push("-c") }
+        if model is .Some(m) {
+            if !m.trim().is_empty() {
+                cmd.args.push("--model")
+                cmd.args.push(m.trim())
+            }
+        }
+    } else if runner.id == "codex" {
+        seconds = 90
+        cmd.args.push("exec")
+        if is_continue {
+            cmd.args.push("resume")
+            cmd.args.push("--last")
+        }
+        if model is .Some(m) {
+            if !m.trim().is_empty() {
+                cmd.args.push("-m")
+                cmd.args.push(m.trim())
+            }
+        }
+        cmd.args.push("-")
+    } else if runner.id == "opencode" {
+        seconds = 90
+        cmd.args.push("run")
+        if is_continue { cmd.args.push("--continue") }
+        if model is .Some(m) {
+            if !m.trim().is_empty() {
+                cmd.args.push("--model")
+                cmd.args.push(m.trim())
+            }
+        }
+        cmd.args.push(prompt.clone())
+        stdin_prompt = ""
+    } else {
+        fail sekans.util.err("Unsupported native runner: ${runner.id}")
+    }
+
+    cmd.cwd = cfg.project_root.clone()
+    cmd.env = .Some(native_env(cfg.project_root, screen, title, mcp_url))
+    cmd.timeout_ns = seconds * 1_000_000_000u64
+
+    let stdout = Capture {}
+    let stderr = Capture {}
+    let exit = run_agent(cmd, stdin_prompt, seconds, mut stdout, mut stderr)?
+    let out = sekans.redact.redact_text_truncated(std.text.from_utf8_lossy(stdout.bytes.view_of()), stdout.truncated)
+    let err = sekans.redact.redact_text_truncated(std.text.from_utf8_lossy(stderr.bytes.view_of()), stderr.truncated)
+    if exit != std.sys.Exit.Code(0) {
+        let detail = if err.trim().is_empty() { out.trim() } else { err.trim() }
+        let msg = "${runner.label} dispatch failed"
+        if !detail.is_empty() { msg.push(": ${sekans.util.take_chars(detail, 320)}") }
+        fail sekans.util.err(move msg)
+    }
+
+    let id = sekans.util.uuid_v4()
+    let task_id = "${runner.id}-${id[0..8]}"
+    let link: Option<str> = target_thread_link.clone()
+    let summary: Option<str> = Option.None
+
+    if (try std.json.Value.parse(out.trim())) is .Ok(parsed) {
+        if json_str_opt(parsed, "threadId") is .Some(tid) {
+            if !tid.is_empty() { task_id = tid }
+        } else if json_str_opt(parsed, "id") is .Some(tid) {
+            if !tid.is_empty() { task_id = tid }
+        }
+        if json_str_opt(parsed, "link") is .Some(l) {
+            if !l.is_empty() { link = Option.Some(l) }
+        } else if json_str_opt(parsed, "url") is .Some(l) {
+            if !l.is_empty() { link = Option.Some(l) }
+        }
+        if json_str_opt(parsed, "title") is .Some(t) {
+            if !t.is_empty() { summary = Option.Some(sekans.util.take_chars(t, 160)) }
+        }
+    }
+    if summary.is_none() {
+        for line in out.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() {
+                summary = Option.Some(sekans.util.take_chars(trimmed, 180))
+                if link.is_none() && (trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                    link = Option.Some(trimmed)
+                }
+                break
+            }
+        }
+    }
+    if runner.id == "t3" && is_continue {
+        if target_thread_id is .Some(tid) {
+            if !tid.trim().is_empty() { task_id = tid.trim() }
+        }
+    }
+    DispatchResult { task_id, link, summary, adapter: runner.label }
 }
 
 priv fn dispatch_env(root: str, screen: sekans.types.ScreenConfig, title: str, mcp_url: str) -> Vec<str> needs { std.sys.Env } {
