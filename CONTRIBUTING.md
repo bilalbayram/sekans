@@ -35,3 +35,12 @@ swift test
 2. Add or update unit/integration tests for behavioral changes.
 3. Ensure `blood check`, `blood test`, `scripts/test-redact-parity.mjs`, and `scripts/test-blood-e2e.mjs` pass cleanly.
 4. Never commit private URLs, tokens, local absolute paths, or client-specific configurations.
+
+## Releasing & Homebrew Tap
+
+Pushing a semver tag (`vX.Y.Z`) triggers [`.github/workflows/release.yml`](./.github/workflows/release.yml), which verifies that `package.json`, `blood/package.blood`, and `blood/main.blood` all match `X.Y.Z`, builds release tarballs for `darwin-arm64`, `linux-x86_64`, and `linux-arm64`, publishes the GitHub Release + `SHA256SUMS.txt`, and renders `Formula/sekans.rb`.
+
+To enable automatic Homebrew tap updates:
+1. Create a public GitHub repository named `bilalbayram/homebrew-tap`.
+2. Add either a repo-scoped write deploy key on `bilalbayram/homebrew-tap` saved as `HOMEBREW_TAP_DEPLOY_KEY` (preferred) or a fine-grained PAT (`Contents: Read and write`) saved as `HOMEBREW_TAP_TOKEN` in `bilalbayram/sekans` Actions secrets.
+3. Push a tag (e.g. `git tag v0.5.0 && git push origin v0.5.0`), or run the `Release` workflow manually via **Actions → Release → Run workflow**.

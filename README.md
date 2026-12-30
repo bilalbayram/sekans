@@ -29,7 +29,18 @@ Reviewing UI with a coding agent usually sucks: you take a screenshot, describe 
 
 ## Install
 
-You need **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. On macOS, if you also want live iOS Simulator streaming, run `./scripts/build-axe.sh` (builds [`cameroncooke/AXe`](https://github.com/cameroncooke/AXe) `v2.4.1`).
+### Homebrew (macOS Apple Silicon & Linux)
+
+```bash
+brew install bilalbayram/tap/sekans
+
+# Optional (macOS iOS Simulator streaming):
+brew install cameroncooke/axe/axe
+```
+
+### Build from source
+
+Requires **[Blood](https://github.com/anomalyco/blood) `v0.0.19`**. On macOS, if you also want live iOS Simulator streaming without Homebrew AXe, run `./scripts/build-axe.sh` (builds [`cameroncooke/AXe`](https://github.com/cameroncooke/AXe) `v2.4.1`).
 
 ```bash
 git clone https://github.com/bilalbayram/sekans.git

@@ -1,0 +1,263 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. v0.4.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: v0.0.19
+  HOMEBREW_TAP_REPO: bilalbayram/homebrew-tap
+
+jobs:
+  prepare:
+    name: Resolve & verify version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          tag="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "error: invalid release tag '$tag' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify repo version matches tag
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.env.EXPECTED_VERSION;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const bloodPkg = fs.readFileSync("blood/package.blood", "utf8").match(/version:\s*"([^"]+)"/)?.[1];
+            const bloodMain = fs.readFileSync("blood/main.blood", "utf8").match(/pub const VERSION: str = "([^"]+)"/)?.[1];
+            const mismatches = [
+              ["package.json", pkg],
+              ["blood/package.blood", bloodPkg],
+              ["blood/main.blood", bloodMain],
+            ].filter(([, v]) => v !== expected);
+            if (mismatches.length > 0) {
+              for (const [file, v] of mismatches) {
+                console.error(`Version mismatch in ${file}: found ${v}, expected ${expected}`);
+              }
+              process.exit(1);
+            }
+            console.log(`All version declarations match ${expected}.`);
+          '
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            os: macos-15
+            blood_asset: blood-0.0.19-macos-arm64.tar.gz
+            blood_sha256: 7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128
+          - target: linux-x86_64
+            os: ubuntu-latest
+            blood_asset: blood-0.0.19-linux-x86_64.tar.gz
+            blood_sha256: 1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            blood_asset: blood-0.0.19-linux-arm64.tar.gz
+            blood_sha256: 248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+
+      - name: Install Blood toolchain (${{ env.BLOOD_VERSION }})
+        env:
+          BLOOD_ASSET: ${{ matrix.blood_asset }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -euo pipefail
+          install_dir="$HOME/.blood/toolchains/${BLOOD_VERSION}"
+          mkdir -p "$install_dir"
+          curl -fsSL -o /tmp/blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/${BLOOD_ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | sha256sum -c -
+          else
+            echo "${BLOOD_SHA256}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          fi
+          tar -xzf /tmp/blood.tar.gz -C "$install_dir"
+          rm -f /tmp/blood.tar.gz
+          echo "$install_dir" >> "$GITHUB_PATH"
+          "$install_dir/blood" --version
+
+      - name: Fetch, test & build release binary
+        working-directory: blood
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          blood test
+          blood build --release -o sekans
+
+      - name: Smoke test & package tarball
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          out="$(./blood/sekans --version)"
+          echo "Built binary reports: $out"
+          if [[ "$out" != "sekans ${VERSION}" ]]; then
+            echo "error: expected 'sekans ${VERSION}', got '${out}'" >&2
+            exit 1
+          fi
+          mkdir -p dist/stage
+          cp blood/sekans LICENSE README.md dist/stage/
+          chmod 755 dist/stage/sekans
+          tar -czf "dist/sekans-${VERSION}-${TARGET}.tar.gz" -C dist/stage sekans LICENSE README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sekans-${{ matrix.target }}
+          path: dist/sekans-${{ needs.prepare.outputs.version }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: sekans-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & Homebrew formula
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum sekans-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          node scripts/render-homebrew-formula.mjs \
+            --version "$VERSION" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums dist/SHA256SUMS.txt \
+            --out dist/sekans.rb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist/sekans.rb
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/sekans-*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            extra_flags=(--generate-notes)
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/sekans-*.tar.gz dist/SHA256SUMS.txt \
+              --title "Sekans ${TAG}" \
+              "${extra_flags[@]}"
+          fi
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [prepare, publish]
+    if: ${{ needs.prepare.outputs.is_prerelease == 'false' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: homebrew-formula
+          path: dist
+
+      - name: Push Formula/sekans.rb to Homebrew tap
+        env:
+          HOMEBREW_TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ env.HOMEBREW_TAP_REPO }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${HOMEBREW_TAP_DEPLOY_KEY}" ]]; then
+            key_file="$(mktemp)"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s\n' "${HOMEBREW_TAP_DEPLOY_KEY}" > "$key_file"
+            chmod 600 "$key_file"
+            mkdir -p ~/.ssh
+            ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+            git clone "git@github.com:${TAP_REPO}.git" tap
+          elif [[ -n "${HOMEBREW_TAP_TOKEN}" ]]; then
+            git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${TAP_REPO}.git" tap
+          else
+            echo "Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN secret is set; skipping automatic push to ${TAP_REPO}."
+            echo "Download the 'homebrew-formula' workflow artifact to commit Formula/sekans.rb manually."
+            exit 0
+          fi
+          mkdir -p tap/Formula
+          cp dist/sekans.rb tap/Formula/sekans.rb
+          cd tap
+          if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+            git checkout -B main
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/sekans.rb
+          if git diff --cached --quiet; then
+            echo "Formula/sekans.rb is already up to date for v${VERSION}."
+            exit 0
+          fi
+          git commit -m "sekans ${VERSION}"
+          git push origin HEAD

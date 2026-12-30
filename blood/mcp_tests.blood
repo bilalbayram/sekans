@@ -129,7 +129,7 @@ test "MCP protocol compliance, notifications, version negotiation and client res
         }"#)?
         assert init.get("protocolVersion")?.as_str() == Option.Some("2025-11-25")
         assert init.get("capabilities")?.encode() == r#"{"tools":{"listChanged":false}}"#
-        assert init.get("serverInfo")?.encode() == r#"{"name":"sekans","version":"0.4.0"}"#
+        assert init.get("serverInfo")?.encode() == r#"{"name":"sekans","version":"0.5.0"}"#
         assert core.mcp_client is .Some(c) && c.initialized && c.name == "Codex" && c.version == Option.Some("1.2.0")
         assert core.events.len() == 2 && core.events[1].1 == r#"{"type":"sync_state"}"#
         let _ = call(mut core, "sekans_list_screens", "{}")?

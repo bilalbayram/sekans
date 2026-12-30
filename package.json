@@ -1,6 +1,6 @@
 {
   "name": "sekans",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Screen sequence reviewer, live React-Grab & native iOS Simulator studio, and bidirectional MCP workbench",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

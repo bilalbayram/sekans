@@ -2,6 +2,16 @@
 
 All notable changes to **Sekans** are documented in this file.
 
+## [0.5.0] - 2026-12-30
+
+### Changed
+- **Blood Native Binary Rewrite:** Ported the Sekans server, proxy, MCP endpoint, and iOS Simulator controller to a single native [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) binary.
+- **Sekans Canvas Studio Redesign:** Redesigned Studio UI with smoother motion, Focus Mode, and updated AXe `v2.4.1` iOS Simulator streaming support.
+
+### Added
+- **Component Screenshots & Pin-to-Thread UX:** Automatic cropped DOM/canvas component screenshots saved to `.sekans/pins/<id>.png`, exposed via `sekans_get_pin_screenshot`, plus direct thread spawning/continuation for T3 Code, Codex, and OpenCode.
+- **Prebuilt Releases & Homebrew Tap:** Added GitHub Release builds for macOS Apple Silicon (`darwin-arm64`), Linux `x86_64`, and Linux `arm64`, with automated updates to `bilalbayram/homebrew-tap` (`brew install bilalbayram/tap/sekans`).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
