@@ -309,12 +309,16 @@ priv fn append_csp_source(sources: str, origin: str) -> str {
 }
 
 /// Relaxes an upstream Content-Security-Policy just enough so Sekans Studio can
-/// frame the proxied app and load the injected `<script src="<studio_origin>/__sekans/bridge.js">`.
-/// Handles `script-src-elem`, `script-src`, and `default-src`-only fallback policies.
+/// frame the proxied app, load `<script src="<studio_origin>/__sekans/bridge.js">`,
+/// style the injected overlay, and rasterize component crops via `data:image/svg+xml`.
+/// Handles `script-src-elem`, `script-src`, `style-src*`, `img-src`, and `default-src` fallbacks.
 pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
     let directives: Vec<str> = []
     let has_script_src = false
     let has_script_src_elem = false
+    let has_img_src = false
+    let has_style_src = false
+    let has_style_src_elem = false
     let default_src_sources: Option<str> = Option.None
 
     let raw_parts = csp.split(";")
@@ -336,7 +340,7 @@ pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
             },
         }
         let lower = sekans.util.to_ascii_lower(name)
-        if lower == "frame-ancestors" {
+        if lower == "frame-ancestors" || lower == "upgrade-insecure-requests" {
             continue
         } else if lower == "script-src-elem" {
             has_script_src_elem = true
@@ -346,6 +350,18 @@ pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
             has_script_src = true
             let updated = append_csp_source(rest, studio_origin)
             directives.push("$name $updated")
+        } else if lower == "img-src" {
+            has_img_src = true
+            let updated = append_csp_source(rest, "data:")
+            directives.push("$name $updated")
+        } else if lower == "style-src-elem" {
+            has_style_src_elem = true
+            let updated = append_csp_source(rest, "'unsafe-inline'")
+            directives.push("$name $updated")
+        } else if lower == "style-src" {
+            has_style_src = true
+            let updated = append_csp_source(rest, "'unsafe-inline'")
+            directives.push("$name $updated")
         } else if lower == "default-src" {
             default_src_sources = Option.Some(rest)
             directives.push(trimmed)
@@ -354,10 +370,18 @@ pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
         }
     }
 
-    if !has_script_src_elem && !has_script_src {
-        if default_src_sources is .Some(default_sources) {
+    if default_src_sources is .Some(default_sources) {
+        if !has_script_src_elem && !has_script_src {
             let derived = append_csp_source(default_sources, studio_origin)
             directives.push("script-src-elem $derived")
+        }
+        if !has_img_src {
+            let derived_img = append_csp_source(default_sources, "data:")
+            directives.push("img-src $derived_img")
+        }
+        if !has_style_src_elem && !has_style_src {
+            let derived_style = append_csp_source(default_sources, "'unsafe-inline'")
+            directives.push("style-src-elem $derived_style")
         }
     }
 
@@ -365,34 +389,89 @@ pub fn rewrite_csp(csp: str, studio_origin: str) -> str {
     std.text.join(directives, "; ")
 }
 
-/// Removes standalone `Secure` attribute (case-insensitive) from a `Set-Cookie` header value
-/// while preserving all other attributes and their spacing.
+/// Removes standalone `Secure` and `Partitioned` attributes (case-insensitive) from a
+/// `Set-Cookie` header value, downgrading `SameSite=None` to `SameSite=Lax` so browsers
+/// keep session cookies over loopback HTTP.
 pub fn strip_cookie_secure(cookie_val: str) -> str {
     let parts = cookie_val.split(";")
     let kept: Vec<str> = []
+    let stripped_secure = false
     for part in parts {
-        if sekans.util.to_ascii_lower(part.trim()) != "secure" {
-            kept.push(part.clone())
+        let lower = sekans.util.to_ascii_lower(part.trim())
+        if lower == "secure" {
+            stripped_secure = true
+            continue
+        }
+        if lower == "partitioned" {
+            continue
+        }
+        kept.push(part.clone())
+    }
+    if stripped_secure {
+        for i in 0..kept.len() {
+            let trimmed = kept[i].trim()
+            if sekans.util.to_ascii_lower(trimmed) == "samesite=none" {
+                let prefix = if kept[i].starts_with(" ") { " " } else { "" }
+                kept[i] = "${prefix}SameSite=Lax"
+            }
         }
     }
     std.text.join(kept, ";")
 }
 
-/// Rewrites an absolute upstream `Location` URL prefix to `proxy_origin`.
+priv fn rewrite_location_with_base(loc: str, base: str, proxy: str) -> Option<str> {
+    if base.is_empty() { return Option.None }
+    let loc_lower = sekans.util.to_ascii_lower(loc)
+    let base_lower = sekans.util.to_ascii_lower(base)
+    if loc_lower == base_lower {
+        return Option.Some(proxy.clone())
+    }
+    if loc_lower.starts_with(base_lower) && loc.len() > base.len() {
+        let next = loc.byte(base.len())
+        if next == 47u8 || next == 63u8 || next == 35u8 {
+            let tail = loc[base.len()..loc.len()].clone()
+            return Option.Some("$proxy$tail")
+        }
+    }
+    Option.None
+}
+
+/// Rewrites an absolute upstream `Location` URL prefix (including loopback host aliases
+/// `localhost` / `127.0.0.1` / `[::1]` on the same scheme+port) to `proxy_origin`.
 pub fn rewrite_location(loc: str, upstream_base: str, proxy_origin: str) -> str {
     let base = trim_trailing_slashes(upstream_base)
     let proxy = trim_trailing_slashes(proxy_origin)
     if base.is_empty() {
         return loc.clone()
     }
-    if loc == base {
-        return proxy
+    if rewrite_location_with_base(loc, base, proxy) is .Some(rewritten) {
+        return rewritten
     }
-    if loc.starts_with(base) && loc.len() > base.len() {
-        let next = loc.byte(base.len())
-        if next == 47u8 || next == 63u8 || next == 35u8 {
-            let tail = loc[base.len()..loc.len()].clone()
-            return "$proxy$tail"
+    let base_lower = sekans.util.to_ascii_lower(base)
+    let scheme_prefix = if base_lower.starts_with("http://") {
+        "http://"
+    } else if base_lower.starts_with("https://") {
+        "https://"
+    } else {
+        return loc.clone()
+    }
+    let after_scheme = base[scheme_prefix.len()..base.len()].clone()
+    let after_lower = sekans.util.to_ascii_lower(after_scheme)
+    let rest_after_host: Option<str> = if after_lower.starts_with("127.0.0.1") {
+        Option.Some(after_scheme["127.0.0.1".len()..after_scheme.len()].clone())
+    } else if after_lower.starts_with("localhost") {
+        Option.Some(after_scheme["localhost".len()..after_scheme.len()].clone())
+    } else if after_lower.starts_with("[::1]") {
+        Option.Some(after_scheme["[::1]".len()..after_scheme.len()].clone())
+    } else {
+        Option.None
+    }
+    if rest_after_host is .Some(rest) {
+        for alias in ["127.0.0.1", "localhost", "[::1]"] {
+            let candidate = "$scheme_prefix$alias$rest"
+            if rewrite_location_with_base(loc, candidate, proxy) is .Some(rewritten) {
+                return rewritten
+            }
         }
     }
     loc.clone()

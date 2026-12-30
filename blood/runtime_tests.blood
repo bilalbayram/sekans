@@ -48,16 +48,20 @@ priv fn make_test_core(root: str, state_path: str) -> AppCore {
     AppCore.new(move cfg, sekans.types.SekansState {}, move proxies, 7777u16, false)
 }
 
-test "event ring buffers up to 64 and skips lagged events" {
+test "event ring buffers up to 256 and detects lagged cursors" {
     let core = make_test_core("/tmp", "/tmp/state.json")
-    for _i in 0..70u64 {
+    for _i in 0..270u64 {
         publish_event(mut core, sekans.types.StudioEvent.SyncState)
     }
-    assert core.events.len() == 64u64
+    assert core.events.len() == 256u64
     let res = poll_events_since(core, 0u64)
-    assert res.0 == 70u64
-    assert res.1.len() == 64u64
+    assert res.0 == 270u64
+    assert res.1.len() == 256u64
     assert res.1[0] == "{\"type\":\"sync_state\"}"
+    let idx_lagged = poll_events_since_indexed(core, 5u64)
+    assert idx_lagged.0 == 270u64 && idx_lagged.2 == true
+    let idx_fresh = poll_events_since_indexed(core, 265u64)
+    assert idx_fresh.0 == 270u64 && idx_fresh.1.len() == 5u64 && idx_fresh.2 == false
 }
 
 test "create_pin_tx auto-flags pending review and prepare_agent_task rejects cross-screen pins" {

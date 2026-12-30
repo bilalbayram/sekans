@@ -1,6 +1,6 @@
 namespace sekans.runtime
 
-pub const EVENT_RING_CAPACITY: u64 = 64u64
+pub const EVENT_RING_CAPACITY: u64 = 256u64
 pub const MAX_RUNTIME_ERRORS: u64 = 100u64
 pub const MAX_NETWORK_ENTRIES: u64 = 150u64
 pub const MAX_BREADCRUMBS: u64 = 60u64
@@ -66,6 +66,8 @@ pub struct AppCore {
     pub initial_udids: Map<str, Option<str>>,
     pub events: Vec<(u64, str)>,
     pub next_event_seq: u64,
+    pub threads_cache_ns: u64,
+    pub threads_cache_json: Option<str>,
 }
 
 pub fn AppCore.new(
@@ -89,6 +91,8 @@ pub fn AppCore.new(
         initial_udids: Map.new(),
         events: [],
         next_event_seq: 1u64,
+        threads_cache_ns: 0u64,
+        threads_cache_json: Option.None,
     }
 }
 
@@ -177,16 +181,31 @@ pub fn publish_event(mut core: AppCore, ev: sekans.types.StudioEvent) {
     }
 }
 
-/// Returns `(new_cursor, payloads)` for all events with `seq > last_seq`.
-/// Lagged events older than the 64-event ring are skipped without replay.
-pub fn poll_events_since(core: AppCore, last_seq: u64) -> (u64, Vec<str>) {
-    let out: Vec<str> = []
+/// Returns `(new_cursor, entries, lagged)` where `entries` are `(seq, payload)` pairs with `seq > last_seq`.
+/// Sets `lagged = true` when `last_seq` predates the oldest retained event in the ring.
+pub fn poll_events_since_indexed(core: AppCore, last_seq: u64) -> (u64, Vec<(u64, str)>, bool) {
+    let out: Vec<(u64, str)> = []
     let cursor = last_seq
+    let lagged = false
+    if !core.events.is_empty() && last_seq > 0u64 && core.events[0].0 > last_seq + 1u64 {
+        lagged = true
+    }
     for item in core.events {
         if item.0 > cursor {
-            out.push(item.1.clone())
+            out.push((item.0, item.1.clone()))
             cursor = item.0
         }
+    }
+    (cursor, out, lagged)
+}
+
+/// Returns `(new_cursor, payloads)` for all events with `seq > last_seq`.
+/// Lagged events older than the ring are skipped without replay.
+pub fn poll_events_since(core: AppCore, last_seq: u64) -> (u64, Vec<str>) {
+    let (cursor, indexed, _) = poll_events_since_indexed(core, last_seq)
+    let out: Vec<str> = []
+    for item in indexed {
+        out.push(item.1.clone())
     }
     (cursor, out)
 }
@@ -714,7 +733,7 @@ pub fn reply_pin_tx(
     let clean_author = if author.trim().is_empty() { "agent" } else { author.trim() }
     updated.replies.push(sekans.types.PinReply {
         id: sekans.util.uuid_v4(),
-        author: clean_author,
+        author: clean_author.clone(),
         body: body.clone(),
         action_label: action_label.clone(),
         created_at: sekans.util.utc_now_rfc3339(),
@@ -722,6 +741,10 @@ pub fn reply_pin_tx(
     if status is .Some(st) {
         updated.status = st
         updated.resolved = st == sekans.types.PinStatus.Resolved
+    } else if clean_author != "user" && updated.status == sekans.types.PinStatus.InProgress {
+        // An agent reply without an explicit status ends the "Working..." state instead of leaving pins stuck.
+        updated.status = sekans.types.PinStatus.NeedsReview
+        updated.resolved = false
     }
     sekans.state.sanitize_pin(mut updated)
     let out_pin = updated.clone()
@@ -872,8 +895,28 @@ pub fn prepare_batch_agent_task(
     for i in start_err..console_errors.len() {
         recent_errs.push(console_errors[i].clone())
     }
+    if recent_errs.is_empty() && !core.telemetry.errors.is_empty() {
+        let matched_errs: Vec<str> = []
+        for err in core.telemetry.errors {
+            let matches_screen = match err.screen_id {
+                .Some(esid) => seen.contains(esid),
+                .None => true,
+            }
+            if matches_screen {
+                matched_errs.push("[${err.kind}] ${err.message}")
+            }
+        }
+        let s_idx = if matched_errs.len() > 6u64 { matched_errs.len() - 6u64 } else { 0u64 }
+        for i in s_idx..matched_errs.len() {
+            recent_errs.push(matched_errs[i].clone())
+        }
+    }
     let primary_screen = screens[0].clone()
     let kind = target_kind_for(core, primary_screen.target)
+    let screen_kinds: Vec<sekans.types.TargetKind> = []
+    for sc in screens {
+        screen_kinds.push(target_kind_for(core, sc.target))
+    }
     let prompt = if screens.len() <= 1u64 && thread_mode.is_none() && target_thread_id.is_none() {
         sekans.agent.format_agent_prompt(
             core.config.raw.project.name,
@@ -885,10 +928,11 @@ pub fn prepare_batch_agent_task(
             recent_errs,
         )
     } else {
-        sekans.agent.format_multi_screen_prompt(
+        sekans.agent.format_multi_screen_prompt_with_kinds(
             core.config.raw.project.name,
+            core.config.project_root,
             screens,
-            kind,
+            screen_kinds,
             mcp_url(core),
             user_prompt,
             selected,

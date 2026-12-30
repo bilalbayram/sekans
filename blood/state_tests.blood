@@ -126,3 +126,33 @@ test "complete state round trips checks, timestamps, Unicode and integration met
     })
     assert state_from_json(state_to_json_pretty(state))? == state
 }
+
+test "clean_replies retains the latest 24 replies and extra_elements round trips up to 6 targets" {
+    provide { std.sys.Random.Live } {
+        let replies: Vec<sekans.types.PinReply> = []
+        for i in 1..30u64 {
+            replies.push(sekans.types.PinReply {
+                id: "r$i", author: "agent", body: "reply #$i", created_at: "2026-04-12T10:00:00Z",
+            })
+        }
+        let extras: Vec<sekans.types.PinElementTarget> = []
+        for i in 1..9u64 {
+            extras.push(sekans.types.PinElementTarget {
+                selector: .Some("#el-$i"), component_stack: .Some("<Comp$i>"), source_location: .Some("src/C$i.tsx:$i"),
+            })
+        }
+        let pin = sekans.types.Pin {
+            id: "pin-multi", screen_id: "s", note: "Align these", created_at: "2026-04-12T10:00:00Z",
+            extra_elements: extras, replies,
+        }
+        sanitize_pin(mut pin)
+        assert pin.replies.len() == 24u64
+        assert pin.replies[0].body == "reply #6"
+        assert pin.replies[23].body == "reply #29"
+        assert pin.extra_elements.len() == 6u64
+        assert pin.extra_elements[5].selector == Option.Some("#el-6")
+        let st = sekans.types.SekansState { pins: [pin.clone()] }
+        let decoded = state_from_json(state_to_json_pretty(st))?
+        assert decoded.pins[0].extra_elements == pin.extra_elements
+    }
+}

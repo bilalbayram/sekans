@@ -87,14 +87,18 @@ test "rewrite_csp relaxes frame-ancestors script-src script-src-elem and default
     assert csp3.contains("frame-ancestors 'self' http://127.0.0.1:4190")
 
     let csp4 = rewrite_csp(
-        "script-src 'NONE'; img-src https://images.example.com; frame-ancestors https://other.example",
+        "script-src 'NONE'; img-src https://images.example.com; style-src 'self'; upgrade-insecure-requests; frame-ancestors https://other.example",
         "http://127.0.0.1:7777",
     )
     assert csp4.contains("script-src http://127.0.0.1:7777")
     assert !csp4.contains("'NONE'")
-    assert csp4.contains("img-src https://images.example.com")
+    assert csp4.contains("img-src https://images.example.com data:")
+    assert csp4.contains("style-src 'self' 'unsafe-inline'")
+    assert !csp4.contains("upgrade-insecure-requests")
     assert !csp4.contains("https://other.example")
     assert csp4.contains("frame-ancestors 'self' http://127.0.0.1:7777")
+    assert strip_cookie_secure("sid=abc; Path=/; Secure; SameSite=None; Partitioned") == "sid=abc; Path=/; SameSite=Lax"
+    assert rewrite_location("http://localhost:5173/login?next=1", "http://127.0.0.1:5173", "http://127.0.0.1:7778") == "http://127.0.0.1:7778/login?next=1"
 
     // Multiple upstream CSP headers must all be preserved and rewritten
     let hdrs: Vec<(str, str)> = [

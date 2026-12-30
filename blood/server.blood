@@ -236,11 +236,11 @@ pub fn parse_http_request_from_fd(fd: std.os.Fd) -> HttpRequest needs { std.sys.
 }
 
 priv fn send_buf(fd: std.os.Fd, tx: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
-    sekans.ws.ws_send_buf_poll(fd, tx, 10000000)?
+    sekans.ws.ws_send_buf_poll(fd, tx, 5000000000)?
 }
 
 priv fn send_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { sekans.util.SekansError } {
-    sekans.ws.ws_send_bytes_poll(fd, data, 10000000)?
+    sekans.ws.ws_send_bytes_poll(fd, data, 5000000000)?
 }
 
 priv fn push_response_head(mut buf: std.bytes.Bytes, res: HttpResponse, stream: bool) {
@@ -590,6 +590,7 @@ priv fn telemetry(mut core: sekans.runtime.AppCore, req: HttpRequest) -> HttpRes
         }
         sekans.runtime.clear_telemetry(mut core, sid)
     }
+    sekans.runtime.publish_event(mut core, .TelemetryUpdated)
     empty_response()
 }
 
@@ -643,8 +644,19 @@ priv fn review(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> H
         if i >= sc.checklist.len() { fail error_json(400, "Checklist index $i out of range (screen has ${sc.checklist.len()} items)") }
     }
     let idx: Option<u64> = if b.checked.is_some() { b.check_index } else { Option.None }
-    let updated = sekans.runtime.update_review_tx(mut core, id, status, idx, b.checked, false)?
+    let updated = sekans.runtime.update_review_tx(mut core, id, status, idx, b.checked, true)?
     json_response(200, "{\"review\":${sekans.state.review_to_json(updated)}}")
+}
+
+@derive(std.Json)
+priv struct CreatePinElement {
+    @std.Json(default: true) selector: Option<str>,
+    @std.Json(default: true) element_tag: Option<str>,
+    @std.Json(default: true) element_text: Option<str>,
+    @std.Json(default: true) component_stack: Option<str>,
+    @std.Json(default: true) component_props: Option<str>,
+    @std.Json(default: true) source_location: Option<str>,
+    @std.Json(default: true) html_snippet: Option<str>,
 }
 
 @derive(std.Json)
@@ -659,6 +671,7 @@ priv struct CreatePin {
     @std.Json(default: true) component_props: Option<str>,
     @std.Json(default: true) source_location: Option<str>,
     @std.Json(default: true) html_snippet: Option<str>,
+    @std.Json(default: true) extra_elements: Vec<CreatePinElement>,
     @std.Json(default: true) page_url: Option<str>,
     @std.Json(default: true) viewport: Option<str>,
     @std.Json(default: true) breadcrumbs: Vec<str>,
@@ -709,7 +722,7 @@ priv fn pin_reply(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -
 priv fn pins(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> HttpResponse
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { HttpResponse, sekans.util.SekansError } {
     if req.method == "DELETE" {
-        if !sekans.runtime.delete_pin_tx(mut core, id, false)? { fail error_json(404, "Pin not found") }
+        if !sekans.runtime.delete_pin_tx(mut core, id, true)? { fail error_json(404, "Pin not found") }
         return json_response(200, "{\"deleted\":true}")
     }
     if req.method == "PATCH" {
@@ -722,7 +735,7 @@ priv fn pins(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> Htt
             if next_status.is_none() { fail error_json(422, "Unknown pin status") }
         }
         let pin = sekans.runtime.update_pin_full_tx(
-            mut core, id, b.note, next_status, b.resolved, b.thread_id, b.thread_url, b.thread_title, false,
+            mut core, id, b.note, next_status, b.resolved, b.thread_id, b.thread_url, b.thread_title, true,
         )?
         return json_response(200, "{\"pin\":${sekans.state.pin_to_json(pin)}}")
     }
@@ -736,14 +749,22 @@ priv fn pins(mut core: sekans.runtime.AppCore, req: HttpRequest, id: str) -> Htt
             }
         }
     }
+    let extra_elements: Vec<sekans.types.PinElementTarget> = []
+    for el in move b.extra_elements {
+        extra_elements.push(sekans.types.PinElementTarget {
+            selector: el.selector, element_tag: el.element_tag, element_text: el.element_text,
+            component_stack: el.component_stack, component_props: el.component_props,
+            source_location: el.source_location, html_snippet: el.html_snippet,
+        })
+    }
     let input = sekans.types.NewPinInput {
         screen_id: b.screen_id, note: b.note, x: b.x, y: b.y, selector: b.selector, element_tag: b.element_tag,
         element_text: b.element_text, component_stack: b.component_stack, component_props: b.component_props,
-        source_location: b.source_location, html_snippet: b.html_snippet, page_url: b.page_url,
+        source_location: b.source_location, html_snippet: b.html_snippet, extra_elements, page_url: b.page_url,
         viewport: b.viewport, breadcrumbs: b.breadcrumbs, failed_requests: b.failed_requests,
         screenshot_data_url: b.screenshot_data_url,
     }
-    let pin = sekans.runtime.create_pin_tx(mut core, input, false)?
+    let pin = sekans.runtime.create_pin_tx(mut core, input, true)?
     json_response(201, "{\"pin\":${sekans.state.pin_to_json(pin)}}")
 }
 
@@ -799,7 +820,9 @@ priv fn prepare_issue(core: sekans.runtime.AppCore, id: str) -> IssueInput needs
     IssueInput { config: fg.clone(), token, screen, kind, live_url, pin }
 }
 
-priv fn save_external_result(mut core: sekans.runtime.AppCore, context: str) -> Option<str> needs { std.sys.Fs } {
+priv fn save_external_result(mut core: sekans.runtime.AppCore, _snapshot: sekans.types.SekansState, context: str) -> Option<str> needs { std.sys.Fs } {
+    // External ticket/thread creation already succeeded; preserve in-memory links and broadcast sync
+    // even if local disk persistence fails, returning a warning to the caller.
     sekans.runtime.publish_event(mut core, .SyncState)
     sekans.state.save_state(core.state, core.config.state_path) catch {
         sekans.util.SekansError { message } => return .Some("$context: $message")
@@ -815,13 +838,14 @@ priv fn export_issue(shared: Shared<Mutex<sekans.runtime.AppCore>>, id: str) -> 
         sekans.util.SekansError { message } => return error_json(502, message)
     }
     let warning = Shared.with_mutex(shared) { mut core =>
+        let snapshot = core.state.clone()
         for pin in mut core.state.pins {
             if pin.id == id {
                 pin.forgejo_issue_number = .Some(issue.number)
                 pin.forgejo_issue_url = if issue.url.is_empty() { Option.None } else { Option.Some(issue.url.clone()) }
             }
         }
-        save_external_result(mut core, "Issue created, but failed to persist local state")
+        save_external_result(mut core, snapshot, "Issue created, but failed to persist local state")
     }
     json_response(201, "{\"number\":${issue.number},\"url\":${std.json.encode(issue.url)},\"warning\":${std.json.encode(warning)}}")
 }
@@ -865,14 +889,31 @@ priv struct ModelOptionView {
 priv struct AgentThreadsResponse {
     threads: Vec<LiveThreadView>,
     models: Vec<ModelOptionView>,
+    warning: Option<str>,
 }
 
-priv fn agent_threads(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse
+priv const THREADS_CACHE_TTL_NS: u64 = 5_000_000_000u64
+
+priv fn agent_threads(shared: Shared<Mutex<sekans.runtime.AppCore>>, sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>) -> HttpResponse
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let root = Shared.with_mutex(shared) { mut core => core.config.project_root.clone() }
-    let (live_threads, live_models) = sekans.agent.list_t3_threads_and_models(root)
+    let now = std.sys.Clock.now()
+    let (cached, root) = Shared.with_mutex(shared) { mut core =>
+        let hit: Option<str> = match core.threads_cache_json {
+            .Some(raw) if now >= core.threads_cache_ns && (now - core.threads_cache_ns) < THREADS_CACHE_TTL_NS => Option.Some(raw.clone()),
+            _ => Option.None,
+        }
+        (hit, core.config.project_root.clone())
+    }
+    if cached is .Some(body) {
+        return json_response(200, body)
+    }
+    let (live_threads, live_models, warning) = sekans.agent.list_t3_threads_and_models_diag(root)
+    let completed_ids: Set<str> = Set.new()
     let threads: Vec<LiveThreadView> = []
     for t in live_threads {
+        if t.settled || t.status == "completed" {
+            completed_ids.insert(t.id.clone())
+        }
         threads.push(LiveThreadView {
             id: t.id.clone(), title: t.title.clone(), link: t.link.clone(), status: t.status.clone(),
             provider: t.provider.clone(), model: t.model.clone(), settled: t.settled, updated_at: t.updated_at.clone(),
@@ -882,7 +923,35 @@ priv fn agent_threads(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResp
     for m in live_models {
         models.push(ModelOptionView { provider: m.provider.clone(), model: m.model.clone(), label: m.label.clone() })
     }
-    json_response(200, std.json.encode(AgentThreadsResponse { threads, models }))
+    let body = std.json.encode(AgentThreadsResponse { threads, models, warning })
+    let reconciled = Shared.with_mutex(shared) { mut core =>
+        core.threads_cache_ns = std.sys.Clock.now()
+        core.threads_cache_json = Option.Some(body.clone())
+        // Reconcile pins stuck in_progress when their linked T3 thread has already completed or settled.
+        let changed = false
+        if !completed_ids.is_empty() {
+            let snapshot = core.state.clone()
+            for pin in mut core.state.pins {
+                if pin.status == sekans.types.PinStatus.InProgress {
+                    if pin.agent_task_id is .Some(tid) {
+                        if completed_ids.contains(tid) {
+                            pin.status = sekans.types.PinStatus.NeedsReview
+                            pin.resolved = false
+                            changed = true
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = save_external_result(mut core, snapshot, "Failed to persist reconciled pin status")
+            }
+        }
+        changed
+    }
+    if reconciled {
+        sekans.runtime.wake_registry_wake_all(sse_wakers)
+    }
+    json_response(200, body)
 }
 
 priv fn prepare_task(core: sekans.runtime.AppCore, b: AgentInput) -> sekans.runtime.PreparedAgentTask fails { HttpResponse } {
@@ -904,6 +973,7 @@ priv fn prepare_task(core: sekans.runtime.AppCore, b: AgentInput) -> sekans.runt
 priv fn record_task(mut core: sekans.runtime.AppCore, task: sekans.runtime.PreparedAgentTask,
     result: sekans.agent.DispatchResult, title: str, prompt: str) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let snapshot = core.state.clone()
     let pin_ids: Vec<str> = []
     for selected in task.pins {
         pin_ids.push(selected.id.clone())
@@ -915,11 +985,17 @@ priv fn record_task(mut core: sekans.runtime.AppCore, task: sekans.runtime.Prepa
     for pin in mut core.state.pins {
         for selected in task.pins {
             if pin.id == selected.id {
+                let same_task = pin.agent_task_id == Option.Some(result.task_id.clone())
                 pin.agent_task_id = .Some(result.task_id.clone())
-                pin.agent_task_link = result.link.clone()
-                pin.agent_task_title = .Some(title.clone())
-                if pin.status == sekans.types.PinStatus.Open {
+                if result.link.is_some() || !same_task {
+                    pin.agent_task_link = result.link.clone()
+                }
+                if !title.trim().is_empty() || !same_task {
+                    pin.agent_task_title = .Some(title.clone())
+                }
+                if pin.status == sekans.types.PinStatus.Open || pin.status == sekans.types.PinStatus.NeedsReview {
                     pin.status = sekans.types.PinStatus.InProgress
+                    pin.resolved = false
                 }
                 break
             }
@@ -934,10 +1010,85 @@ priv fn record_task(mut core: sekans.runtime.AppCore, task: sekans.runtime.Prepa
         link: result.link.clone(), title: title.clone(), prompt: summary, pin_count: task.pins.len(),
         adapter: .Some(result.adapter.clone()), created_at: sekans.util.utc_now_rfc3339(),
     })
-    save_external_result(mut core, "Task dispatched, but failed to persist local history")
+    core.threads_cache_json = Option.None
+    save_external_result(mut core, snapshot, "Task dispatched, but failed to persist local history")
 }
 
-priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest) -> HttpResponse
+priv fn run_agent_bg_job(
+    shared: Shared<Mutex<sekans.runtime.AppCore>>,
+    sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
+    agent_jobs: std.sync.Channel<AgentBgJob>,
+    signals: std.sync.Channel<StreamEvent>,
+    key: u64,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    defer { let _ = signals.try_send(.Finished { id: key }) }
+    let job = agent_jobs.recv() catch { std.sync.ChannelClosed {} => return }
+    let outcome = try sekans.agent.dispatch_native_runner(
+        job.cfg, job.screen, job.runner_id, job.title, job.prompt, job.mcp_url,
+        job.thread_mode, job.target_thread_id, job.target_thread_link, job.provider, job.model,
+    )
+    let woke = Shared.with_mutex(shared) { mut core =>
+        let snapshot = core.state.clone()
+        let changed = false
+        let now = sekans.util.utc_now_rfc3339()
+        match outcome {
+            .Ok(res) => {
+                let fallback_body = match res.summary {
+                    .Some(s) if !s.trim().is_empty() => s.trim(),
+                    _ => "Finished turn via ${res.adapter}. Ready to verify.",
+                }
+                for pin in mut core.state.pins {
+                    if !job.pin_ids.contains(pin.id) { continue }
+                    if pin.status == sekans.types.PinStatus.InProgress && pin.agent_task_id == Option.Some(job.task_id.clone()) {
+                        pin.status = sekans.types.PinStatus.NeedsReview
+                        pin.resolved = false
+                        let initial_replies = job.initial_reply_counts.lookup(pin.id) ?? 0u64
+                        if pin.replies.len() <= initial_replies {
+                            pin.replies.push(sekans.types.PinReply {
+                                id: sekans.util.uuid_v4(),
+                                author: res.adapter.clone(),
+                                body: fallback_body.clone(),
+                                action_label: Option.None,
+                                created_at: now.clone(),
+                            })
+                        }
+                        sekans.state.sanitize_pin(mut pin)
+                        changed = true
+                    }
+                }
+            },
+            .Err(sekans.util.SekansError { message }) => {
+                let err_body = sekans.util.take_chars("Dispatch error: $message", 280)
+                for pin in mut core.state.pins {
+                    if !job.pin_ids.contains(pin.id) { continue }
+                    if pin.status == sekans.types.PinStatus.InProgress && pin.agent_task_id == Option.Some(job.task_id.clone()) {
+                        pin.status = sekans.types.PinStatus.Open
+                        pin.resolved = false
+                        pin.replies.push(sekans.types.PinReply {
+                            id: sekans.util.uuid_v4(),
+                            author: "system",
+                            body: err_body.clone(),
+                            action_label: Option.None,
+                            created_at: now.clone(),
+                        })
+                        sekans.state.sanitize_pin(mut pin)
+                        changed = true
+                    }
+                }
+            },
+        }
+        if changed {
+            let _ = save_external_result(mut core, snapshot, "Failed to persist background agent result")
+        }
+        changed
+    }
+    if woke {
+        sekans.runtime.wake_registry_wake_all(sse_wakers)
+    }
+}
+
+priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRequest,
+    agent_jobs: std.sync.Channel<AgentBgJob>, bg_signals: std.sync.Channel<StreamEvent>, bg_enabled: bool) -> HttpResponse
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { HttpResponse } {
     let b: AgentInput = decode(req)?
     let (prepared, cfg, session, url) = Shared.with_mutex(shared) { mut core =>
@@ -961,6 +1112,58 @@ priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRe
     }
     let use_custom = requested_runner == "custom"
         || (requested_runner.is_empty() && cfg.raw.agent.is_some())
+    if !use_custom {
+        let detected = sekans.agent.detect_local_runners()
+        let runner_id = if !requested_runner.is_empty() {
+            requested_runner
+        } else {
+            if detected.is_empty() {
+                return json_response(502,
+                    "{\"error\":\"No local agent runner (t3, claude, codex, opencode) found and no [agent] command configured.\",\"prompt\":${std.json.encode(task.prompt)}}")
+            }
+            detected[0].id.clone()
+        }
+        // Run synchronous full-turn CLIs (claude/codex/opencode) asynchronously so we never block HTTP workers or kill turns at 90s.
+        if bg_enabled && sekans.agent.is_sync_turn_runner(runner_id) {
+            let installed = false
+            for r in detected {
+                if r.id == runner_id { installed = true; break }
+            }
+            if !installed {
+                return json_response(502,
+                    "{\"error\":${std.json.encode("Local agent runner `$runner_id` is not installed on PATH.")},\"prompt\":${std.json.encode(task.prompt)}}")
+            }
+            let uid = sekans.util.uuid_v4()
+            let task_id = "$runner_id-${uid[0..8]}"
+            let adapter = sekans.agent.runner_label_for(runner_id)
+            let initial_reply_counts: Map<str, u64> = Map.new()
+            let pin_ids: Vec<str> = []
+            for p in task.pins {
+                pin_ids.push(p.id.clone())
+                initial_reply_counts.insert(p.id.clone(), p.replies.len())
+            }
+            let result = sekans.agent.DispatchResult {
+                task_id: task_id.clone(),
+                link: b.target_thread_link.clone(),
+                summary: Option.Some("Running in background via $adapter…"),
+                adapter: adapter.clone(),
+            }
+            let warning = Shared.with_mutex(shared) { mut core => record_task(mut core, task, result, title, b.prompt) }
+            let bg_job = AgentBgJob {
+                cfg, screen: task.screen, runner_id, task_id: task_id.clone(), pin_ids, initial_reply_counts,
+                title: title.clone(), prompt: task.prompt, mcp_url: url,
+                thread_mode: b.thread_mode, target_thread_id: b.target_thread_id,
+                target_thread_link: b.target_thread_link, provider: b.provider, model: b.model,
+            }
+            if agent_jobs.try_send(move bg_job) is .Ok(_) {
+                let _ = bg_signals.try_send(.StartAgentJob)
+            }
+            let payload = "{\"task\":{\"task_id\":${std.json.encode(task_id)},\"link\":${std.json.encode(result.link)}"
+            payload.push(",\"title\":${std.json.encode(title)},\"summary\":${std.json.encode(result.summary)},\"adapter\":${std.json.encode(adapter)},\"async\":true}")
+            payload.push(",\"warning\":${std.json.encode(warning)}}")
+            return json_response(201, payload)
+        }
+    }
     let result = if use_custom {
         sekans.agent.dispatch_command(cfg, task.screen, title, task.prompt, url, session) catch {
             sekans.util.SekansError { message } => return json_response(502,
@@ -1003,16 +1206,26 @@ priv fn agent_request(shared: Shared<Mutex<sekans.runtime.AppCore>>, req: HttpRe
 // Native routes. Resolve the active device before consulting AXe or simctl.
 priv fn resolve_udid(shared: Shared<Mutex<sekans.runtime.AppCore>>, name: str, requested: Option<str>)
     -> Option<str> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let configured = Shared.with_mutex(shared) { mut core =>
+    let (has_active, configured): (bool, Option<str>) = Shared.with_mutex(shared) { mut core =>
         match core.ios_hub.get_active_udid(name) {
-            .Some(active) => Option.Some(active),
+            .Some(active) => (true, Option.Some(active)),
             .None => match core.config.raw.targets.get_view(name) {
-                .Some(t) => t.udid.clone(),
-                .None => Option.None,
+                .Some(t) => (false, t.udid.clone()),
+                .None => (false, Option.None),
             },
         }
     }
-    sekans.ios.resolve_udid(configured, requested)
+    let resolved = sekans.ios.resolve_udid(configured, requested)
+    if !has_active && requested.is_none() {
+        if resolved is .Some(u) {
+            Shared.with_mutex(shared) { mut core =>
+                if core.ios_hub.get_active_udid(name).is_none() {
+                    core.ios_hub.set_active_udid(name, u)
+                }
+            }
+        }
+    }
+    resolved
 }
 
 priv fn devices(shared: Shared<Mutex<sekans.runtime.AppCore>>) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
@@ -1194,25 +1407,33 @@ priv fn navigate(shared: Shared<Mutex<sekans.runtime.AppCore>>, target: str, req
         id: b.screen_id ?? "custom", title: "Screen", group: "General", target: target.clone(),
         path: b.path ?? "/", viewport: .Some("mobile"),
     }
-    let message = if b.relaunch { sekans.ios.build_reload_message() } else { sekans.ios.build_navigate_message(screen.id, screen.path) }
+    if b.relaunch {
+        let udid = resolve_udid(shared, target, .None)
+        if udid is .Some(u) {
+            if t.bundle_id is .Some(bid) {
+                sekans.ios.relaunch_app(u, bid, screen.launch_args) catch {
+                    sekans.util.SekansError { message } => fail error_json(502, message)
+                }
+                return (json_response(200, "{\"ok\":true,\"via\":\"simctl_relaunch\"}"), false)
+            }
+        }
+        let queued = Shared.with_mutex(shared) { mut core => core.ios_hub.queue_to_client(t.bundle_id, sekans.ios.build_reload_message()) }
+        if queued {
+            return (json_response(200, "{\"ok\":true,\"via\":\"sekans_kit_reload\"}"), true)
+        }
+        if udid.is_none() { fail no_device() }
+        fail error_json(400, "bundle_id must be configured to relaunch the app.")
+    }
+    let message = sekans.ios.build_navigate_message(screen.id, screen.path)
     let queued = Shared.with_mutex(shared) { mut core => core.ios_hub.queue_to_client(t.bundle_id, message) }
     let via = if queued {
-        if b.relaunch { "sekans_kit_reload" } else { "sekans_kit" }
+        "sekans_kit"
     } else {
         let udid = resolve_udid(shared, target, .None)
-        if b.relaunch {
-            let .Some(u) = udid else { fail no_device() }
-            let .Some(bid) = t.bundle_id else { fail error_json(400, "bundle_id must be configured to relaunch the app.") }
-            sekans.ios.relaunch_app(u, bid, screen.launch_args) catch {
-                sekans.util.SekansError { message } => fail error_json(502, message)
-            }
-            "simctl_relaunch"
-        } else {
-            // Queueing already failed. Use the simulator fallback without holding the hub lock.
-            let offline = sekans.ios.IosBridgeHub.new()
-            sekans.ios.navigate_ios(t, udid, screen, mut offline) catch {
-                sekans.util.SekansError { message } => fail error_json(502, message)
-            }
+        // Queueing already failed. Use the simulator fallback without holding the hub lock.
+        let offline = sekans.ios.IosBridgeHub.new()
+        sekans.ios.navigate_ios(t, udid, screen, mut offline) catch {
+            sekans.util.SekansError { message } => fail error_json(502, message)
         }
     }
     (json_response(200, "{\"ok\":true,\"via\":${std.json.encode(via)}}"), queued)
@@ -1397,12 +1618,17 @@ priv fn buffered(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id
     defer sekans.runtime.wake_registry_release(move sse)
     let br = Shared.new_mutex(sekans.runtime.wake_list_new())
     defer sekans.runtime.wake_registry_release(move br)
-    buffered_live(shared, route, id, req, watchers, sse, br)?
+    let aj = std.sync.Channel.unbounded<AgentBgJob>()
+    defer std.sync.Channel.release(move aj)
+    let sig = std.sync.Channel.unbounded<StreamEvent>()
+    defer std.sync.Channel.release(move sig)
+    buffered_live(shared, route, id, req, watchers, sse, br, aj, sig, false)?
 }
 
 priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Route, id: str, req: HttpRequest,
     watchers: LogWatcherRegistry, sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
-    bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>)
+    bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>, agent_jobs: std.sync.Channel<AgentBgJob>,
+    bg_signals: std.sync.Channel<StreamEvent>, bg_enabled: bool)
     -> HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, http.Client } fails { HttpResponse } {
     require_json(req, route)?
     match route {
@@ -1413,8 +1639,11 @@ priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Rout
         ], std.bytes.of_str(sekans.assets.studio_html())),
         .BridgeJs => {
             let (port, capture) = Shared.with_mutex(shared) { mut core => (core.studio_port, core.config.raw.project.capture_response_body) }
-            response(200, [("Content-Type", "application/javascript; charset=utf-8"), ("Cache-Control", "no-store")],
-                std.bytes.of_str(sekans.assets.bridge_js(port, capture)))
+            response(200, [
+                ("Content-Type", "application/javascript; charset=utf-8"),
+                ("Cache-Control", "no-store"),
+                ("Cross-Origin-Resource-Policy", "cross-origin"),
+            ], std.bytes.of_str(sekans.assets.bridge_js(port, capture)))
         },
         .Thumb => thumbnail(shared, id),
         .PinScreenshot => pin_screenshot(shared, id),
@@ -1424,11 +1653,11 @@ priv fn buffered_live(shared: Shared<Mutex<sekans.runtime.AppCore>>, route: Rout
             res
         },
         .Agent => {
-            let res = agent_request(shared, req)?
+            let res = agent_request(shared, req, agent_jobs, bg_signals, bg_enabled)?
             if res.status == 201 { sekans.runtime.wake_registry_wake_all(sse_wakers) }
             res
         },
-        .AgentThreads => agent_threads(shared),
+        .AgentThreads => agent_threads(shared, sse_wakers),
         .Devices => devices(shared),
         .Device => {
             let res = select_device(shared, id, req, watchers)?
@@ -1511,16 +1740,30 @@ priv fn events(fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>,
     // Register the waker before reading the cursor so concurrent events never miss a wakeup.
     let wake_id = sekans.runtime.wake_registry_register(sse_wakers, move waker)
     defer sekans.runtime.wake_registry_unregister(sse_wakers, wake_id)
-    let cursor = Shared.with_mutex(shared) { mut core => sekans.runtime.current_event_cursor(core) }
+    let resumed_cursor: Option<u64> = match get_header(req.headers, "last-event-id") {
+        .Some(raw) => {
+            let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+            parsed
+        },
+        .None => Option.None,
+    }
+    let cursor = match resumed_cursor {
+        .Some(n) => n,
+        .None => Shared.with_mutex(shared) { mut core => sekans.runtime.current_event_cursor(core) },
+    }
     write_head(fd, res, true)?
     let last = std.sys.Clock.now()
     let ready: Vec<std.sys.PollEvent> = []
     while !stop.load(.Acquire) {
-        let (next, messages) = Shared.with_mutex(shared) { mut core => sekans.runtime.poll_events_since(core, cursor) }
+        let (next, messages, lagged) = Shared.with_mutex(shared) { mut core => sekans.runtime.poll_events_since_indexed(core, cursor) }
         cursor = next
+        if lagged {
+            send_chunk(fd, "id: $cursor\ndata: {\"type\":\"sync_state\"}\n\n")?
+            last = std.sys.Clock.now()
+        }
         if !messages.is_empty() {
-            for message in messages {
-                send_chunk(fd, "data: $message\n\n")?
+            for (seq, message) in messages {
+                send_chunk(fd, "id: $seq\ndata: $message\n\n")?
                 last = std.sys.Clock.now()
             }
             continue
@@ -2132,9 +2375,27 @@ priv linear struct StreamJob {
     fd: std.os.Fd, req: HttpRequest, extra: std.bytes.Bytes, route: Route, id: str, port: u16,
 }
 
+priv struct AgentBgJob {
+    cfg: sekans.types.ResolvedConfig,
+    screen: sekans.types.ScreenConfig,
+    runner_id: str,
+    task_id: str,
+    pin_ids: Vec<str>,
+    initial_reply_counts: Map<str, u64>,
+    title: str,
+    prompt: str,
+    mcp_url: str,
+    thread_mode: Option<str>,
+    target_thread_id: Option<str>,
+    target_thread_link: Option<str>,
+    provider: Option<str>,
+    model: Option<str>,
+}
+
 priv enum StreamEvent {
     Start,
     StartVideo { slot_id: u64, gen: u64 },
+    StartAgentJob,
     Finished { id: u64 },
 }
 
@@ -2234,7 +2495,8 @@ priv fn reap_stream(mut active: Vec<ActiveStream>, id: u64) needs { std.tasks.Ta
 
 // The channel owns the linear socket until a scoped task receives it. Reap on
 // completion even when no further requests arrive.
-priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>,
+priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, agent_jobs: std.sync.Channel<AgentBgJob>,
+    signals: std.sync.Channel<StreamEvent>,
     shared: Shared<Mutex<sekans.runtime.AppCore>>, video_hub: Shared<Mutex<VideoHub>>,
     sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
     stop: std.sync.Atomic<bool>)
@@ -2257,6 +2519,12 @@ priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Chan
                     let task = fork { produce_video(video_hub, signals, key, slot_id, gen, stop) }
                     active.push_linear(ActiveStream { id: key, task: move task })
                 },
+                .StartAgentJob => {
+                    let key = next
+                    next += 1
+                    let task = fork { run_agent_bg_job(shared, sse_wakers, agent_jobs, signals, key) }
+                    active.push_linear(ActiveStream { id: key, task: move task })
+                },
                 .Finished { id } => reap_stream(mut active, id),
             }
         }
@@ -2268,7 +2536,8 @@ priv fn manage_streams(jobs: std.sync.Channel<StreamJob>, signals: std.sync.Chan
 }
 
 priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry,
+    jobs: std.sync.Channel<StreamJob>, agent_jobs: std.sync.Channel<AgentBgJob>, signals: std.sync.Channel<StreamEvent>,
+    watchers: LogWatcherRegistry,
     sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
     studio_html: Shared<std.bytes.Bytes>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
@@ -2302,19 +2571,20 @@ priv fn serve_connection(move fd: std.os.Fd, shared: Shared<Mutex<sekans.runtime
         }
         return
     }
-    let res = buffered_live(shared, route, id, req, watchers, sse_wakers, bridge_wakers) catch { err => err }
+    let res = buffered_live(shared, route, id, req, watchers, sse_wakers, bridge_wakers, agent_jobs, signals, true) catch { err => err }
     cors(mut res, req, port)
     reply_and_close(move fd, move res, head_only)
 }
 
 priv fn worker(queue: std.sync.Channel<std.os.Fd>, shared: Shared<Mutex<sekans.runtime.AppCore>>, stop: std.sync.Atomic<bool>,
-    jobs: std.sync.Channel<StreamJob>, signals: std.sync.Channel<StreamEvent>, watchers: LogWatcherRegistry,
+    jobs: std.sync.Channel<StreamJob>, agent_jobs: std.sync.Channel<AgentBgJob>, signals: std.sync.Channel<StreamEvent>,
+    watchers: LogWatcherRegistry,
     sse_wakers: Shared<Mutex<sekans.runtime.WakeList>>, bridge_wakers: Shared<Mutex<sekans.runtime.WakeList>>,
     studio_html: Shared<std.bytes.Bytes>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, http.Client } {
     while !stop.load(.Acquire) {
         let fd = queue.recv() catch { std.sync.ChannelClosed {} => return }
-        serve_connection(move fd, shared, stop, jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html)
+        serve_connection(move fd, shared, stop, jobs, agent_jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html)
     }
 }
 
@@ -2351,6 +2621,7 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
     }
     let queue = std.sync.Channel.new<std.os.Fd>(32)
     let jobs = std.sync.Channel.unbounded<StreamJob>()
+    let agent_jobs = std.sync.Channel.unbounded<AgentBgJob>()
     let signals = std.sync.Channel.unbounded<StreamEvent>()
     let video_hub = Shared.new_mutex(VideoHub { next_slot_id: 1u64, slots: Vec.new_linear() })
     defer Shared.release_mutex_with(move video_hub) { move h => release_video_hub(move h) }
@@ -2372,9 +2643,9 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
                 let t = fork { watch_target(shared_core, watchers.targets[i], stop, sse_wakers) }
                 tasks.push_linear(move t)
             }
-            let manager = fork { manage_streams(jobs, signals, shared_core, video_hub, sse_wakers, bridge_wakers, stop) }
+            let manager = fork { manage_streams(jobs, agent_jobs, signals, shared_core, video_hub, sse_wakers, bridge_wakers, stop) }
             for _ in 0..16u64 {
-                let t = fork { worker(queue, shared_core, stop, jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html) }
+                let t = fork { worker(queue, shared_core, stop, jobs, agent_jobs, signals, watchers, sse_wakers, bridge_wakers, studio_html) }
                 tasks.push_linear(move t)
             }
             accept_connections(bound.listener, queue, stop, std.tasks.scope_token()) catch {
@@ -2390,11 +2661,13 @@ pub fn serve_studio_loop(move bound: BoundStudio, shared_core: Shared<Mutex<seka
             queue.close()
             signals.close()
             jobs.close()
+            agent_jobs.close()
             std.tasks.Task.join_ok(move manager)
             for task in move tasks { std.tasks.Task.join_ok(move task) }
         }
     }
     std.sync.Channel.release(move signals)
+    std.sync.Channel.release(move agent_jobs)
     for job in move std.sync.Channel.into_vec(move jobs) { close_job(move job) }
     for fd in move std.sync.Channel.into_vec(move queue) { std.sys.Net.close_quiet(move fd) }
 }

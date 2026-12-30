@@ -52,7 +52,7 @@ priv fn tool_text(mut core: sekans.runtime.AppCore, name: str, args: str, error:
     let result = request(mut core, "tools/call", params)?
     assert result.get("isError")?.as_bool() == Option.Some(error)
     let content = result.get("content")?
-    assert content.len() == 1
+    assert content.len() >= 1
     let item = content.at(0)?
     assert item.get("type")?.as_str() == Option.Some("text")
     item.get("text")?.as_str() ?? ""
@@ -204,8 +204,8 @@ test "tools/list matches all ten Rust tool names, descriptions and input schemas
             ),
             (
                 "sekans_list_pins",
-                "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, selector, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
-                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional filter by screen ID"},"only_open":{"type":"boolean","description":"If true (default), return only unresolved pins"},"status":{"type":"string","enum":["active","open","in_progress","needs_review","resolved","all"],"description":"Optional lifecycle status filter (overrides only_open)"}}}"#,
+                "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, x/y coordinates, selector, extra_elements for multi-component pins, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
+                r#"{"type":"object","properties":{"screen_id":{"type":"string","description":"Optional filter by screen ID"},"pin_id":{"type":"string","description":"Optional filter for a single pin UUID"},"only_open":{"type":"boolean","description":"If true (default), return only unresolved pins"},"status":{"type":"string","enum":["active","open","in_progress","needs_review","resolved","all"],"description":"Optional lifecycle status filter (overrides only_open)"}}}"#,
             ),
             (
                 "sekans_get_pin_screenshot",
@@ -332,29 +332,38 @@ test "MCP tools roundtrip, persist pin resolution and broadcast web navigation" 
     }
 }
 
-test "list_pins includes the review context, filters by screen and omits private links and coordinates" {
+test "list_pins includes review context, coordinates, thread link, extra_elements and filters by screen or pin_id" {
     provide { McpHost } {
         let core = test_core()
         seed_pin(mut core)
+        core.state.pins[0].extra_elements = [sekans.types.PinElementTarget {
+            selector: .Some("#secondary"), element_tag: .Some("span"), component_stack: .Some("<Badge>"),
+            source_location: .Some("src/Badge.tsx:9"),
+        }]
         core.state.pins.push(sekans.types.Pin {
             id: "orphan", screen_id: "gone", note: "old", created_at: sekans.util.utc_now_rfc3339(), resolved: true,
         })
         let open = call(mut core, "sekans_list_pins", "{}")?
+        assert open.get("project")?.as_str() == Option.Some("Demo")
+        assert open.get("project_root")?.as_str() == Option.Some("/project")
         assert open.get("count")?.as_u64() == Option.Some(1)
         let pin = open.get("pins")?.at(0)?
         assert pin.get("screen_title")?.as_str() == Option.Some("Home")
         assert pin.get("screen_files")?.encode() == r#"["src/Hero.tsx"]"#
         let full = std.json.Value.parse(sekans.state.pin_to_json(core.state.pins[0]))?
         for key in [
-            "id", "screen_id", "note", "selector", "element_tag", "element_text", "component_stack",
+            "id", "screen_id", "note", "x", "y", "selector", "element_tag", "element_text", "component_stack",
             "component_props", "source_location", "html_snippet", "page_url", "viewport", "breadcrumbs",
-            "failed_requests", "resolved", "forgejo_issue_url", "agent_task_id", "created_at",
+            "failed_requests", "resolved", "forgejo_issue_url", "agent_task_id", "agent_task_link", "created_at",
         ] {
             assert pin.get(key)? == full.get(key)?
         }
-        for key in ["x", "y", "agent_task_link", "forgejo_issue_number"] {
-            assert pin.get_view(key).is_none()
-        }
+        assert pin.get("extra_elements")?.len() == 1
+        assert pin.get("extra_elements")?.at(0)?.get("component_stack")?.as_str() == Option.Some("<Badge>")
+        assert pin.get_view("forgejo_issue_number").is_none()
+        let single = call(mut core, "sekans_list_pins", r#"{"pin_id":"orphan"}"#)?
+        assert single.get("count")?.as_u64() == Option.Some(1)
+        assert single.get("pins")?.at(0)?.get("id")?.as_str() == Option.Some("orphan")
         let old = call(mut core, "sekans_list_pins", r#"{"screen_id":"gone","only_open":false}"#)?
         assert old.get("count")?.as_u64() == Option.Some(1)
         let orphan = old.get("pins")?.at(0)?
@@ -636,6 +645,12 @@ test "iOS inspection uses active device, hits the full tree, limits returned nod
             assert result.get("tree_error")?.is_null() && result.get("screenshot_error")?.is_null()
             assert result.get("screenshot_path")?.as_str() == Option.Some(".sekans/thumbs/islem-ozeti.png")
             assert std.sys.Fs.read_text("/project/.sekans/thumbs/islem-ozeti.png")? == "PNG"
+            // Verify sekans_ios_inspect returns a native MCP image content block alongside metadata.
+            let raw_inspect = request(mut core, "tools/call", r#"{"name":"sekans_ios_inspect","arguments":{"capture_screenshot":true,"screen_id":"home"}}"#)?
+            let blocks = raw_inspect.get("content")?
+            assert blocks.len() == 2
+            assert blocks.at(1)?.get("type")?.as_str() == Option.Some("image")
+            assert blocks.at(1)?.get("mimeType")?.as_str() == Option.Some("image/png")
             std.sys.Clock.Test.advance(std.time.seconds(42))
             let capture = call(mut core, "sekans_ios_inspect", r#"{"x":1,"capture_screenshot":true}"#)?
             assert capture.get("hit")?.is_null() && capture.get("nodes")?.len() == 1

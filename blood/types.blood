@@ -191,6 +191,17 @@ pub struct PinReply {
 }
 
 @derive(std.Eq, std.Show)
+pub struct PinElementTarget {
+    pub selector: Option<str> = Option.None,
+    pub element_tag: Option<str> = Option.None,
+    pub element_text: Option<str> = Option.None,
+    pub component_stack: Option<str> = Option.None,
+    pub component_props: Option<str> = Option.None,
+    pub source_location: Option<str> = Option.None,
+    pub html_snippet: Option<str> = Option.None,
+}
+
+@derive(std.Eq, std.Show)
 pub struct NewPinInput {
     pub screen_id: str,
     pub note: str,
@@ -203,6 +214,7 @@ pub struct NewPinInput {
     pub component_props: Option<str> = Option.None,
     pub source_location: Option<str> = Option.None,
     pub html_snippet: Option<str> = Option.None,
+    pub extra_elements: Vec<PinElementTarget> = [],
     pub page_url: Option<str> = Option.None,
     pub viewport: Option<str> = Option.None,
     pub breadcrumbs: Vec<str> = [],
@@ -224,6 +236,7 @@ pub struct Pin {
     pub component_props: Option<str> = Option.None,
     pub source_location: Option<str> = Option.None,
     pub html_snippet: Option<str> = Option.None,
+    pub extra_elements: Vec<PinElementTarget> = [],
     pub page_url: Option<str> = Option.None,
     pub viewport: Option<str> = Option.None,
     pub breadcrumbs: Vec<str> = [],

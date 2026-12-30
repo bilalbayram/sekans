@@ -38,6 +38,7 @@ public struct SekansNetworkEvent: Codable, Sendable, Equatable {
     public let durationMs: UInt64
     public let errorBody: String?
     public let errorBodyTruncated: Bool
+    public let screenID: String?
 
     public init(
         method: String,
@@ -46,7 +47,8 @@ public struct SekansNetworkEvent: Codable, Sendable, Equatable {
         ok: Bool,
         durationMs: UInt64,
         errorBody: String? = nil,
-        errorBodyTruncated: Bool = false
+        errorBodyTruncated: Bool = false,
+        screenID: String? = nil
     ) {
         self.type = "network"
         self.method = method
@@ -56,6 +58,7 @@ public struct SekansNetworkEvent: Codable, Sendable, Equatable {
         self.durationMs = durationMs
         self.errorBody = errorBody
         self.errorBodyTruncated = errorBodyTruncated
+        self.screenID = screenID
     }
 
     enum CodingKeys: String, CodingKey {
@@ -67,6 +70,7 @@ public struct SekansNetworkEvent: Codable, Sendable, Equatable {
         case durationMs = "duration_ms"
         case errorBody = "error_body"
         case errorBodyTruncated = "error_body_truncated"
+        case screenID = "screen_id"
     }
 }
 
@@ -130,12 +134,22 @@ struct SekansErrorPayload: Codable, Sendable, Equatable {
     let kind: String
     let message: String
     let source: String?
+    let screenID: String?
 
-    init(message: String, source: String?, kind: String = "ios_error") {
+    init(message: String, source: String?, kind: String = "ios_error", screenID: String? = nil) {
         self.type = "error"
         self.kind = kind
         self.message = message
         self.source = source
+        self.screenID = screenID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case kind
+        case message
+        case source
+        case screenID = "screen_id"
     }
 }
 
@@ -143,11 +157,20 @@ struct SekansBreadcrumbPayload: Codable, Sendable, Equatable {
     let type: String
     let kind: String
     let label: String
+    let screenID: String?
 
-    init(label: String, kind: String) {
+    init(label: String, kind: String, screenID: String? = nil) {
         self.type = "breadcrumb"
         self.kind = kind
         self.label = label
+        self.screenID = screenID
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case kind
+        case label
+        case screenID = "screen_id"
     }
 }
 
@@ -424,15 +447,28 @@ final class SekansRuntime: Sendable {
     }
 
     func logError(_ message: String, source: String?) {
-        enqueueEncodable(SekansErrorPayload(message: message, source: source))
+        let sid = lock.withLock { $0.currentScreenID }
+        enqueueEncodable(SekansErrorPayload(message: message, source: source, screenID: sid))
     }
 
     func breadcrumb(_ label: String, kind: String) {
-        enqueueEncodable(SekansBreadcrumbPayload(label: label, kind: kind))
+        let sid = lock.withLock { $0.currentScreenID }
+        enqueueEncodable(SekansBreadcrumbPayload(label: label, kind: kind, screenID: sid))
     }
 
     func reportNetwork(_ event: SekansNetworkEvent) {
-        enqueueEncodable(event)
+        let sid = event.screenID ?? lock.withLock { $0.currentScreenID }
+        let stamped = SekansNetworkEvent(
+            method: event.method,
+            url: event.url,
+            status: event.status,
+            ok: event.ok,
+            durationMs: event.durationMs,
+            errorBody: event.errorBody,
+            errorBodyTruncated: event.errorBodyTruncated,
+            screenID: sid
+        )
+        enqueueEncodable(stamped)
     }
 
     func sourcesSnapshot() -> [String: SekansSourceEntry] {
@@ -468,9 +504,24 @@ final class SekansRuntime: Sendable {
         if let str = Self.encodeJSONString(hello) {
             out.append(str)
         }
-        if !snapshot.2.isEmpty,
-           let str = Self.encodeJSONString(SekansSourceMapPayload(entries: snapshot.2)) {
-            out.append(str)
+        if !snapshot.2.isEmpty {
+            // Chunk source_map frames to <= 128 entries so we stay well below server's
+            // 256-entry per-message limit and 256 KB WebSocket frame limit.
+            let chunkSize = 128
+            let pairs = Array(snapshot.2)
+            var idx = 0
+            while idx < pairs.count {
+                let end = min(idx + chunkSize, pairs.count)
+                var batch: [String: SekansSourceEntry] = [:]
+                batch.reserveCapacity(end - idx)
+                for i in idx..<end {
+                    batch[pairs[i].key] = pairs[i].value
+                }
+                if let str = Self.encodeJSONString(SekansSourceMapPayload(entries: batch)) {
+                    out.append(str)
+                }
+                idx = end
+            }
         }
         if let str = Self.encodeJSONString(
             SekansRouteChangedPayload(path: snapshot.3, screenID: snapshot.4)

@@ -992,7 +992,13 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
     let config_display = cfg.config_path.clone()
 
     let core = sekans.runtime.AppCore.new(move cfg, move saved_state, proxy_infos.clone(), studio_port, args.trust)
+    for (tname, maybe_udid) in initial_udids.entries() {
+        if maybe_udid is .Some(u) {
+            core.ios_hub.set_active_udid(tname, u)
+        }
+    }
     core.initial_udids = move initial_udids
+    let local_runners = sekans.agent.detect_local_runners()
     let shared_core = Shared.new_mutex(move core)
     defer Shared.release_mutex(move shared_core)
 
@@ -1024,8 +1030,12 @@ priv fn run_studio(args: StudioArgs, cwd: str) -> u8 needs { std.sys.Host, http.
     println_out("  MCP     : $studio_url/mcp")
     if agent_status.available {
         println_out("  Agent   : ${agent_status.label} dispatch + Streamable HTTP MCP ready")
+    } else if !local_runners.is_empty() {
+        let names: Vec<str> = []
+        for r in local_runners { names.push(r.label.clone()) }
+        println_out("  Agent   : ${std.text.join(names, ", ")} detected + Streamable HTTP MCP ready")
     } else {
-        println_out("  Agent   : Streamable HTTP MCP ready (open Studio → Agent tab to connect any agent)")
+        println_out("  Agent   : Streamable HTTP MCP ready (open Studio top-right Agent pill to connect)")
     }
     println_out("")
 

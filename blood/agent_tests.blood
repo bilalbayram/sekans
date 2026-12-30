@@ -117,6 +117,18 @@ test "prompt contains sanitized context and target-specific verification" {
     let ios = format_agent_prompt("Demo", screen_fixture(), .Ios, "mcp", .None, [], [])
     assert ios.contains("sekans_ios_inspect(target=\"app\", capture_screenshot=true)")
     assert !ios.contains("## Instructions") && !ios.contains("### Pin")
+    // Deduplicate identical single-pin instructions and render multi-component extra_elements
+    let multi_pin = sekans.types.Pin {
+        id: "p-multi", screen_id: "home", note: "Align both cards", created_at: "",
+        component_stack: .Some("<CardA>"), source_location: .Some("CardA.tsx:10"),
+        extra_elements: [sekans.types.PinElementTarget {
+            selector: .Some("#card-b"), component_stack: .Some("<CardB>"), source_location: .Some("CardB.tsx:22"),
+        }],
+    }
+    let dedup = format_agent_prompt("Demo", screen_fixture(), .Web, "http://localhost/mcp", .Some("Align both cards"), [multi_pin], [])
+    assert !dedup.contains("## Instructions")
+    assert dedup.contains("Additional Selected Elements (1)")
+    assert dedup.contains("`<CardB>` (`CardB.tsx:22`)")
 }
 
 test "dispatch writes stdin, sets cwd, clears environment and returns first nonblank URL" {

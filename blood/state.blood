@@ -55,23 +55,52 @@ priv fn clean_screenshot_path(value: Option<str>) -> Option<str> {
     .Some(trimmed)
 }
 
-priv fn clean_replies(items: Vec<sekans.types.PinReply>) -> Vec<sekans.types.PinReply> needs { std.sys.Random } {
-    let out: Vec<sekans.types.PinReply> = []
+priv fn clean_extra_elements(items: Vec<sekans.types.PinElementTarget>) -> Vec<sekans.types.PinElementTarget> {
+    let out: Vec<sekans.types.PinElementTarget> = []
     for item in items {
-        if out.len() == 24 { break }
+        if out.len() == 6u64 { break }
+        let selector = clean_text(item.selector, 280)
+        let element_tag = clean_text(item.element_tag, 64)
+        let element_text = clean_text(item.element_text, 240)
+        let component_stack = clean_text(item.component_stack, 400)
+        let component_props = clean_text(item.component_props, 400)
+        let source_location = clean_text(item.source_location, 280)
+        let html_snippet = clean_text(item.html_snippet, 800)
+        if selector.is_none() && component_stack.is_none() && source_location.is_none() && element_tag.is_none() {
+            continue
+        }
+        out.push(sekans.types.PinElementTarget {
+            selector, element_tag, element_text, component_stack, component_props, source_location, html_snippet,
+        })
+    }
+    out
+}
+
+priv fn clean_replies(items: Vec<sekans.types.PinReply>) -> Vec<sekans.types.PinReply> needs { std.sys.Random } {
+    let cleaned: Vec<sekans.types.PinReply> = []
+    for item in items {
         let body = sekans.util.take_chars(sekans.redact.redact_text(item.body.trim()), 600)
         if body.is_empty() { continue }
         let raw_author = sekans.util.take_chars(sekans.redact.redact_text(item.author.trim()), 32)
         let author = if raw_author.is_empty() { "agent" } else { raw_author }
         let rid = if sekans.util.is_valid_pin_id(item.id) { item.id.clone() } else { sekans.util.uuid_v4() }
         let action_label = clean_text(item.action_label, 80)
-        out.push(sekans.types.PinReply {
+        cleaned.push(sekans.types.PinReply {
             id: rid,
             author,
             body,
             action_label,
             created_at: item.created_at.clone(),
         })
+    }
+    // Keep the most recent 24 replies instead of silently dropping newer replies.
+    if cleaned.len() <= 24u64 {
+        return cleaned
+    }
+    let out: Vec<sekans.types.PinReply> = []
+    let start = cleaned.len() - 24u64
+    for i in start..cleaned.len() {
+        out.push(cleaned[i].clone())
     }
     out
 }
@@ -90,6 +119,7 @@ pub fn sanitize_pin(mut pin: sekans.types.Pin) needs { std.sys.Random } {
     pin.component_props = clean_text(pin.component_props, 400)
     pin.source_location = clean_text(pin.source_location, 280)
     pin.html_snippet = clean_text(pin.html_snippet, 800)
+    pin.extra_elements = clean_extra_elements(pin.extra_elements)
     pin.viewport = clean_text(pin.viewport, 64)
     pin.page_url = clean_url(pin.page_url)
     pin.forgejo_issue_url = clean_url(pin.forgejo_issue_url)
@@ -120,6 +150,7 @@ pub fn new_pin(input: sekans.types.NewPinInput) -> sekans.types.Pin needs { std.
         component_props: input.component_props.clone(),
         source_location: input.source_location.clone(),
         html_snippet: input.html_snippet.clone(),
+        extra_elements: input.extra_elements.clone(),
         page_url: input.page_url.clone(),
         viewport: input.viewport.clone(),
         breadcrumbs: input.breadcrumbs.clone(),
@@ -139,6 +170,17 @@ priv struct PinReplyJson {
     created_at: str,
 }
 
+@derive(std.Json)
+priv struct PinElementTargetJson {
+    @std.Json(default: true) selector: Option<str>,
+    @std.Json(default: true) element_tag: Option<str>,
+    @std.Json(default: true) element_text: Option<str>,
+    @std.Json(default: true) component_stack: Option<str>,
+    @std.Json(default: true) component_props: Option<str>,
+    @std.Json(default: true) source_location: Option<str>,
+    @std.Json(default: true) html_snippet: Option<str>,
+}
+
 // Keep aliases and missing-field defaults local to the on-disk format.
 @derive(std.Json)
 priv struct PinJson {
@@ -154,6 +196,7 @@ priv struct PinJson {
     @std.Json(default: true) component_props: Option<str>,
     @std.Json(default: true) source_location: Option<str>,
     @std.Json(default: true) html_snippet: Option<str>,
+    @std.Json(default: true) extra_elements: Vec<PinElementTargetJson>,
     @std.Json(default: true) page_url: Option<str>,
     @std.Json(default: true) viewport: Option<str>,
     @std.Json(default: true) breadcrumbs: Vec<str>,
@@ -190,6 +233,30 @@ priv fn decode_reply(move r: PinReplyJson) -> sekans.types.PinReply {
     }
 }
 
+priv fn encode_element_target(e: sekans.types.PinElementTarget) -> PinElementTargetJson {
+    PinElementTargetJson {
+        selector: e.selector.clone(),
+        element_tag: e.element_tag.clone(),
+        element_text: e.element_text.clone(),
+        component_stack: e.component_stack.clone(),
+        component_props: e.component_props.clone(),
+        source_location: e.source_location.clone(),
+        html_snippet: e.html_snippet.clone(),
+    }
+}
+
+priv fn decode_element_target(move e: PinElementTargetJson) -> sekans.types.PinElementTarget {
+    sekans.types.PinElementTarget {
+        selector: e.selector,
+        element_tag: e.element_tag,
+        element_text: e.element_text,
+        component_stack: e.component_stack,
+        component_props: e.component_props,
+        source_location: e.source_location,
+        html_snippet: e.html_snippet,
+    }
+}
+
 priv fn encode_pin(x: sekans.types.Pin) -> PinJson {
     PinJson {
         id: x.id.clone(),
@@ -204,6 +271,7 @@ priv fn encode_pin(x: sekans.types.Pin) -> PinJson {
         component_props: x.component_props.clone(),
         source_location: x.source_location.clone(),
         html_snippet: x.html_snippet.clone(),
+        extra_elements: x.extra_elements.map { e => encode_element_target(e) },
         page_url: x.page_url.clone(),
         viewport: x.viewport.clone(),
         breadcrumbs: x.breadcrumbs.clone(),
@@ -231,6 +299,10 @@ priv fn decode_pin(move x: PinJson) -> sekans.types.Pin {
     for r in move x.replies {
         decoded_replies.push(decode_reply(move r))
     }
+    let decoded_extra: Vec<sekans.types.PinElementTarget> = []
+    for e in move x.extra_elements {
+        decoded_extra.push(decode_element_target(move e))
+    }
     sekans.types.Pin {
         id: x.id,
         screen_id: x.screen_id,
@@ -244,6 +316,7 @@ priv fn decode_pin(move x: PinJson) -> sekans.types.Pin {
         component_props: x.component_props,
         source_location: x.source_location,
         html_snippet: x.html_snippet,
+        extra_elements: decoded_extra,
         page_url: x.page_url,
         viewport: x.viewport,
         breadcrumbs: x.breadcrumbs,

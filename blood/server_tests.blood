@@ -302,7 +302,7 @@ test "prepare_agent_task_rejects_cross_screen_and_unknown_pins" {
     }
 }
 
-test "HTTP review and pin CRUD persist without broadcast and roll back on write failure" {
+test "HTTP review and pin CRUD persist with broadcast and roll back on write failure" {
     provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let tmp = std.r#test.TempDir.with_prefix("sekans-http-state-")?
         defer std.r#test.TempDir.close(move tmp)?
@@ -342,7 +342,7 @@ test "HTTP review and pin CRUD persist without broadcast and roll back on write 
             c.config.state_path = std.path.join(c.config.project_root, "state.json")
             (c.state.clone(), c.events.len())
         }
-        assert before == after && count == 0
+        assert before == after && count == 3
         assert call(shared, "DELETE", pin, "").status == 200
         assert call(shared, "DELETE", pin, "").status == 404
         assert call(shared, "PATCH", pin, "{}").status == 404
@@ -396,7 +396,7 @@ test "telemetry ingestion bounds redaction truncation and percent decoded cleari
             c.config.raw.project.capture_response_body = true
             (c.telemetry.clone(), c.events.len())
         }
-        assert t.network.len() == 150 && t.errors.len() == 100 && t.breadcrumbs.len() == 60 && events == 0
+        assert t.network.len() == 150 && t.errors.len() == 100 && t.breadcrumbs.len() == 60 && events > 0
         assert t.network[0].page_url == Option.Some("/cart") && t.network[0].url == "https://api.example.com/pay"
         assert t.network[0].error_body.is_none()
         assert call(shared, "POST", "/api/network", net).status == 204
@@ -407,7 +407,7 @@ test "telemetry ingestion bounds redaction truncation and percent decoded cleari
         let remaining = Shared.with_mutex(shared) { mut c => c.telemetry.clone() }
         assert remaining.network.is_empty() && remaining.errors.is_empty() && remaining.breadcrumbs.len() == 60
         assert call(shared, "DELETE", "/api/telemetry", "").status == 204
-        let empty = Shared.with_mutex(shared) { mut c => c.telemetry.breadcrumbs.is_empty() && c.events.is_empty() }
+        let empty = Shared.with_mutex(shared) { mut c => c.telemetry.breadcrumbs.is_empty() && !c.events.is_empty() }
         assert empty
     }
 }

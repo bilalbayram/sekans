@@ -100,8 +100,19 @@ priv struct SimulatorNavigation {
     target: sekans.types.TargetConfig, active: Option<str>, screen: Option<sekans.types.ScreenConfig>,
 }
 
+priv struct PinShotWork {
+    pin_id: str,
+    screen_id: str,
+    note: str,
+    component_stack: Option<str>,
+    source_location: Option<str>,
+    rel_path: str,
+    abs_path: str,
+}
+
 priv enum McpWork {
     Ready { response: McpHttpResponse },
+    PinShot { shot: PinShotWork },
     Devices { clients: Vec<sekans.ios.ConnectedClientInfo> },
     Inspect { snapshot: Inspection },
     Navigate {
@@ -192,7 +203,7 @@ priv fn prepare_mcp(mut core: sekans.runtime.AppCore, req: RpcRequest) -> McpWor
                 match name {
                     "sekans_navigate" => prepare_navigation(mut core, args)?,
                     "sekans_ios_inspect" => McpWork.Inspect { snapshot: prepare_inspection(core, args)? },
-                    "sekans_get_pin_screenshot" => McpWork.Ready { response: pin_screenshot_reply(core, req.id, args)? },
+                    "sekans_get_pin_screenshot" => McpWork.PinShot { shot: prepare_pin_screenshot(core, args)? },
                     _ => McpWork.Ready { response: tool_reply(req.id, call_tool(mut core, name, args)?, false) },
                 }
             } catch {
@@ -217,12 +228,21 @@ priv fn finish_mcp(req: RpcRequest, move work: McpWork) -> (McpHttpResponse, Opt
     let event: Option<sekans.types.StudioEvent> = .None
     let value = match move work {
         .Ready { response } => return (response, .None),
+        .PinShot { shot } => {
+            let res = finish_pin_screenshot_reply(req.id, move shot) catch {
+                sekans.util.SekansError { message } => tool_reply(req.id, message, true)
+            }
+            return (res, .None)
+        },
         .Devices { clients } => ios_devices(clients),
-        .Inspect { snapshot } => ios_inspect(snapshot, field(req.params, "arguments")),
+        .Inspect { snapshot } => return (ios_inspect_reply(req.id, snapshot, field(req.params, "arguments")), .None),
         .Navigate { screen_id, viewport, reload, skip_ios_action, ios, simulator } => {
             let native = match simulator {
                 .Some(plan) => navigate_native(plan, reload) catch {
-                    sekans.util.SekansError { message } => "{\"ok\":false,\"error\":${std.json.encode(message)}}"
+                    sekans.util.SekansError { message } => {
+                        if ios != "null" { ios.clone() }
+                        else { "{\"ok\":false,\"error\":${std.json.encode(message)}}" }
+                    }
                 },
                 .None => ios,
             }
@@ -333,11 +353,12 @@ priv const TOOL_LIST: str = """
         },
         {
             "name": "sekans_list_pins",
-            "description": "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, selector, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
+            "description": "List user-dropped visual pins and React-Grab feedback notes from Sekans Studio (includes status, replies, thread link, x/y coordinates, selector, extra_elements for multi-component pins, HTML snippet, React component stack & props, source location, screenshot_path if captured, recent breadcrumbs, failed HTTP requests, URL, and note).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "screen_id": { "type": "string", "description": "Optional filter by screen ID" },
+                    "pin_id": { "type": "string", "description": "Optional filter for a single pin UUID" },
                     "only_open": { "type": "boolean", "description": "If true (default), return only unresolved pins" },
                     "status": { "type": "string", "enum": ["active", "open", "in_progress", "needs_review", "resolved", "all"], "description": "Optional lifecycle status filter (overrides only_open)" }
                 }
@@ -487,7 +508,7 @@ priv fn call_tool(
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sekans.util.SekansError } {
     match name {
         "sekans_list_screens" => list_screens(core, string_field(args, "status") ?? "all"),
-        "sekans_list_pins" => list_pins(core, string_field(args, "screen_id"), bool_field(args, "only_open") ?? true, string_field(args, "status")),
+        "sekans_list_pins" => list_pins(core, string_field(args, "screen_id"), string_field(args, "pin_id"), bool_field(args, "only_open") ?? true, string_field(args, "status")),
         "sekans_reply_pin" => {
             let .Some(id) = string_field(args, "pin_id") else { fail sekans.util.err("pin_id is required") }
             let .Some(body) = string_field(args, "body") else { fail sekans.util.err("body is required") }
@@ -589,6 +610,7 @@ priv fn list_screens(core: sekans.runtime.AppCore, filter: str) -> str {
         out.field("status", status)
         out.field("open_pins", open)
         out.field("files", screen.files)
+        out.field("checklist", screen.checklist)
         out.field("checklist_total", screen.checklist.len())
         out.field("checklist_done", done)
         out.end_object()
@@ -600,14 +622,18 @@ priv fn list_screens(core: sekans.runtime.AppCore, filter: str) -> str {
     out.finish()
 }
 
-priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_open: bool, status_filter: Option<str>) -> str {
+priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, pin_id: Option<str>, only_open: bool, status_filter: Option<str>) -> str {
     let out = std.json.Writer.new()
     out.begin_object()
+    out.field("project", core.config.raw.project.name)
+    out.field("project_root", core.config.project_root)
     out.key("pins")
     out.begin_array()
     let count: u64 = 0
     for p in core.state.pins {
-        if status_filter is .Some(sf) {
+        if pin_id is .Some(pid) {
+            if p.id != pid { continue }
+        } else if status_filter is .Some(sf) {
             if sf == "active" && p.resolved { continue }
             if sf != "all" && sf != "active" && p.status.as_str() != sf { continue }
         } else if only_open && p.resolved {
@@ -626,6 +652,8 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
         }
         out.field("note", p.note)
         out.field("status", p.status.as_str())
+        out.field("x", p.x)
+        out.field("y", p.y)
         out.key("replies")
         out.begin_array()
         for r in p.replies {
@@ -645,6 +673,20 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
         out.field("component_props", p.component_props)
         out.field("source_location", p.source_location)
         out.field("html_snippet", p.html_snippet)
+        out.key("extra_elements")
+        out.begin_array()
+        for el in p.extra_elements {
+            out.begin_object()
+            out.field("selector", el.selector)
+            out.field("element_tag", el.element_tag)
+            out.field("element_text", el.element_text)
+            out.field("component_stack", el.component_stack)
+            out.field("component_props", el.component_props)
+            out.field("source_location", el.source_location)
+            out.field("html_snippet", el.html_snippet)
+            out.end_object()
+        }
+        out.end_array()
         out.field("page_url", p.page_url)
         out.field("viewport", p.viewport)
         out.field("breadcrumbs", p.breadcrumbs)
@@ -653,6 +695,7 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
         out.field("resolved", p.resolved)
         out.field("forgejo_issue_url", p.forgejo_issue_url)
         out.field("agent_task_id", p.agent_task_id)
+        out.field("agent_task_link", p.agent_task_link)
         out.field("agent_task_title", p.agent_task_title)
         out.field("created_at", p.created_at)
         out.end_object()
@@ -664,11 +707,10 @@ priv fn list_pins(core: sekans.runtime.AppCore, screen_id: Option<str>, only_ope
     out.finish()
 }
 
-priv fn pin_screenshot_reply(
+priv fn prepare_pin_screenshot(
     core: sekans.runtime.AppCore,
-    rpc_id: str,
     args: std.json.Value,
-) -> McpHttpResponse needs { std.sys.Fs } fails { sekans.util.SekansError } {
+) -> PinShotWork needs { std.sys.Fs } fails { sekans.util.SekansError } {
     let .Some(pin_id) = string_field(args, "pin_id") else {
         fail sekans.util.err("pin_id is required")
     }
@@ -686,19 +728,34 @@ priv fn pin_screenshot_reply(
         fail sekans.util.err("Pin $pin_id does not have a screenshot attached")
     }
     let abs = sekans.util.safe_join(core.config.project_root, rel)?
-    let bytes = std.sys.Fs.read(abs) catch {
-        std.sys.IoError { .. } => fail sekans.util.err("Pin screenshot file not found on disk: $rel")
+    PinShotWork {
+        pin_id: pin.id,
+        screen_id: pin.screen_id,
+        note: pin.note,
+        component_stack: pin.component_stack,
+        source_location: pin.source_location,
+        rel_path: rel,
+        abs_path: abs,
     }
-    let mime = sekans.runtime.pin_screenshot_mime(rel)
+}
+
+priv fn finish_pin_screenshot_reply(
+    rpc_id: str,
+    move shot: PinShotWork,
+) -> McpHttpResponse needs { std.sys.Fs } fails { sekans.util.SekansError } {
+    let bytes = std.sys.Fs.read(shot.abs_path) catch {
+        std.sys.IoError { .. } => fail sekans.util.err("Pin screenshot file not found on disk: ${shot.rel_path}")
+    }
+    let mime = sekans.runtime.pin_screenshot_mime(shot.rel_path)
     let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
     let meta = std.json.Writer.new()
     meta.begin_object()
-    meta.field("pin_id", pin.id)
-    meta.field("screen_id", pin.screen_id)
-    meta.field("note", pin.note)
-    meta.field("component_stack", pin.component_stack)
-    meta.field("source_location", pin.source_location)
-    meta.field("screenshot_path", rel)
+    meta.field("pin_id", shot.pin_id)
+    meta.field("screen_id", shot.screen_id)
+    meta.field("note", shot.note)
+    meta.field("component_stack", shot.component_stack)
+    meta.field("source_location", shot.source_location)
+    meta.field("screenshot_path", shot.rel_path)
     meta.field("mime_type", mime)
     meta.field("bytes", bytes.len())
     meta.end_object()
@@ -802,13 +859,21 @@ priv fn prepare_navigation(
     if native is .Some(name) && (reload || screen.is_some()) {
         if core.config.raw.targets.get_view(name) is .Some(target) {
             skip_ios_action = true
-            if core.ios_hub.find_client_id(target.bundle_id) is .Some(client) {
+            let kit_client = core.ios_hub.find_client_id(target.bundle_id)
+            if kit_client is .Some(client) {
                 if screen is .Some(sc) {
                     let _ = core.ios_hub.queue_to_client_id(client, sekans.ios.build_navigate_message(sc.id, sc.path))
                 }
                 if reload {
                     let _ = core.ios_hub.queue_to_client_id(client, sekans.ios.build_reload_message())
                     ios = native_success(if screen.is_some() { "sekans_kit_navigate_and_reload" } else { "sekans_kit_reload" })
+                    // When a real simulator UDID + bundle_id exist, also actually relaunch the app via simctl
+                    // instead of relying on the no-op SekansKit reload event.
+                    if target.bundle_id.is_some() && (target.udid.is_some() || core.ios_hub.get_active_udid(name).is_some()) {
+                        simulator = .Some(SimulatorNavigation {
+                            target: target.to_owned(), active: core.ios_hub.get_active_udid(name), screen: move screen,
+                        })
+                    }
                 } else {
                     ios = native_success("sekans_kit")
                 }
@@ -921,16 +986,17 @@ priv fn prepare_inspection(
     }
 }
 
-priv fn ios_inspect(snapshot: Inspection, args: std.json.Value)
-    -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+priv fn ios_inspect_reply(rpc_id: str, snapshot: Inspection, args: std.json.Value)
+    -> McpHttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let name = snapshot.name
     let kit = snapshot.kit
     let axe = sekans.ios.is_axe_available()
     let .Some(udid) = sekans.ios.resolve_udid(snapshot.configured, snapshot.active) else {
-        return """
+        let missing = """
             {"target":${std.json.encode(name)},"udid":null,"sekans_kit_connected":$kit,"axe_available":$axe,
              "error":"No booted iOS Simulator or connected device found."}
             """
+        return tool_reply(rpc_id, missing, false)
     }
     let display = sekans.ios.get_display_size(udid)
     let point: Option<(f64, f64)> = .None
@@ -953,6 +1019,7 @@ priv fn ios_inspect(snapshot: Inspection, args: std.json.Value)
         }
     }
     let screenshot: Option<str> = .None
+    let screenshot_abs: Option<str> = .None
     let screenshot_error: Option<str> = .None
     if bool_field(args, "capture_screenshot") ?? false {
         let rel = screenshot_path(string_field(args, "screen_id"))
@@ -960,16 +1027,29 @@ priv fn ios_inspect(snapshot: Inspection, args: std.json.Value)
             let path = sekans.util.safe_join(snapshot.root, rel)?
             sekans.ios.capture_screenshot(udid, path)?
             screenshot = .Some(move rel)
+            screenshot_abs = .Some(move path)
         } catch {
             sekans.util.SekansError { message } => screenshot_error = .Some(move message)
         }
     }
     let items = encode_array(nodes, 120, sekans.ios.encode_ax_node_json)
-    """
+    let raw_meta = """
         {"target":${std.json.encode(name)},"udid":${std.json.encode(udid)},
          "display":{"width":${std.json.encode(display.width)},"height":${std.json.encode(display.height)}},
          "sekans_kit_connected":$kit,"axe_available":$axe,"node_count":${nodes.len()},"nodes":$items,"hit":$hit,
          "tree_error":${std.json.encode(tree_error)},"screenshot_path":${std.json.encode(screenshot)},
          "screenshot_error":${std.json.encode(screenshot_error)}}
         """
+    if screenshot_abs is .Some(abs) {
+        if (try std.sys.Fs.read(abs)) is .Ok(bytes) {
+            if !bytes.is_empty() && bytes.len() <= 4_000_000u64 {
+                let b64 = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+                let pretty_meta = std.json.format_pretty(raw_meta) ?? "{}"
+                return json_response(200, """
+                    {"jsonrpc":"2.0","id":$rpc_id,"result":{"content":[{"type":"text","text":${std.json.encode(pretty_meta)}},{"type":"image","data":${std.json.encode(b64)},"mimeType":"image/png"}],"isError":false}}
+                    """)
+            }
+        }
+    }
+    tool_reply(rpc_id, raw_meta, false)
 }
